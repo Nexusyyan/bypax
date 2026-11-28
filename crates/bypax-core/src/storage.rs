@@ -792,6 +792,49 @@ impl Store {
         Ok(changed > 0)
     }
 
+    pub fn rename_node_group(&mut self, old_group: &str, new_group: &str) -> Result<usize> {
+        let old_clean = old_group.trim();
+        let new_clean = new_group.trim();
+        if old_clean.is_empty() || new_clean.is_empty() || old_clean == new_clean {
+            return Ok(0);
+        }
+        let tx = self.conn.transaction()?;
+        let rows: Vec<(String, String)> = {
+            let mut stmt = tx.prepare(
+                "SELECT id, payload FROM nodes WHERE group_name = ?1 ORDER BY sort_order ASC, rowid ASC",
+            )?;
+            let mapped = stmt.query_map(params![old_clean], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?;
+            let mut list = Vec::new();
+            for row in mapped {
+                list.push(row?);
+            }
+            list
+        };
+        let mut updated = 0usize;
+        for (id, raw) in rows {
+            if let Ok(mut node) = serde_json::from_str::<NodeIR>(&raw) {
+                node.group = new_clean.to_string();
+                let payload = serde_json::to_string(&node)?;
+                tx.execute(
+                    "UPDATE nodes SET group_name = ?2, payload = ?3 WHERE id = ?1",
+                    params![id, new_clean, payload],
+                )?;
+                updated += 1;
+            }
+        }
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    pub fn delete_group_nodes(&self, group_name: &str) -> Result<usize> {
+        let changed = self
+            .conn
+            .execute("DELETE FROM nodes WHERE group_name = ?1", params![group_name])?;
+        Ok(changed)
+    }
+
     pub fn update_node_latency(&self, id: &str, real_delay_ms: Option<i32>) -> Result<()> {
         let existing: Option<String> = self
             .conn

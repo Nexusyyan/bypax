@@ -124,7 +124,8 @@ fn parse_transport_obj(v: &Value) -> Option<TransportConfig> {
 
 fn parse_outbound_obj(item: &Value, group: &str) -> Option<NodeIR> {
     let p_type = item.get("type")?.as_str()?;
-    let protocol = match p_type {
+    let p_type_lower = p_type.to_ascii_lowercase();
+    let protocol = match p_type_lower.as_str() {
         "vless" => Protocol::Vless,
         "vmess" => Protocol::Vmess,
         "trojan" => Protocol::Trojan,
@@ -133,7 +134,7 @@ fn parse_outbound_obj(item: &Value, group: &str) -> Option<NodeIR> {
         "tuic" => Protocol::Tuic,
         "anytls" => Protocol::Anytls,
         "wireguard" => Protocol::Wireguard,
-        "http" => Protocol::Http,
+        "http" | "https" => Protocol::Http,
         "socks" => Protocol::Socks,
         _ => return None,
     };
@@ -229,6 +230,33 @@ fn parse_outbound_obj(item: &Value, group: &str) -> Option<NodeIR> {
         _ => None,
     });
     node.tls = parse_tls_obj(item);
+    if p_type_lower == "https" && node.tls.is_none() {
+        node.tls = Some(TlsConfig {
+            enabled: true,
+            server_name: Some(node.server.clone()),
+            insecure: false,
+            alpn: Vec::new(),
+            fingerprint: None,
+            reality_public_key: None,
+            reality_short_id: None,
+        });
+    }
+    if protocol == Protocol::Http {
+        node.http_path = item
+            .get("path")
+            .and_then(|s| s.as_str())
+            .filter(|s| !s.is_empty() && *s != "/")
+            .map(|s| s.to_string());
+        if let Some(hm) = item.get("headers").and_then(|h| h.as_object()) {
+            for (k, val) in hm {
+                if let Some(s) = val.as_str() {
+                    if !k.trim().is_empty() {
+                        node.http_headers.insert(k.clone(), s.to_string());
+                    }
+                }
+            }
+        }
+    }
     node.transport = parse_transport_obj(item);
     Some(node)
 }

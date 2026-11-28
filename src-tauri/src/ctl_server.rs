@@ -455,10 +455,17 @@ async fn dispatch_ctl_request(
             let mut refreshed = Vec::new();
             let mut errors = Vec::new();
             for sub in targets {
+                let effective_ua = sub
+                    .user_agent
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| format!("Bypax/{} sing-box", CURRENT_APP_VERSION));
                 match fetch_text_via_channels(
                     &sub.url,
                     proxy_port,
-                    Some(&format!("Bypax/{}", CURRENT_APP_VERSION)),
+                    Some(&effective_ua),
                     None,
                     20,
                 )

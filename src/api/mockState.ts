@@ -16,6 +16,7 @@ import type {
   AppUpdateCheckReport,
   AppUpdateState,
   ApplyStrategyResult,
+  BatchAssignRoutingPayload,
   BootstrapPayload,
   CaptureMode,
   ChainMutationResult,
@@ -211,27 +212,53 @@ const MOCK_NODES: NodeIR[] = [
   {
     id: "n-jp-02",
     protocol: "vless",
-    remark: "JP Tokyo-02 Direct-IPLC",
+    remark: "JP Tokyo-02 REALITY",
     server: "tokyo02.edge-relay.example",
     port: 443,
     group: "Studio Sub",
     region: "JP",
     wgLocalAddress: [],
     realDelayMs: 64,
-    rawUri: "vless://11111111-1111-1111-1111-111111111111@tokyo02.edge-relay.example:443?security=reality#JP%20Tokyo-02%20Direct-IPLC",
+    rawUri: "vless://11111111-1111-1111-1111-111111111111@tokyo02.edge-relay.example:443?security=reality#JP%20Tokyo-02%20REALITY",
+    createdAt: "2026-11-26T00:00:00Z",
+  },
+  {
+    id: "n-jp-02-hy2",
+    protocol: "hysteria2",
+    remark: "JP Tokyo-02 HY2-8443",
+    server: "tokyo02.edge-relay.example",
+    port: 8443,
+    group: "Studio Sub",
+    region: "JP",
+    wgLocalAddress: [],
+    realDelayMs: 58,
+    rawUri: "hysteria2://samplepass@tokyo02.edge-relay.example:8443?sni=tokyo02.edge-relay.example#JP%20Tokyo-02%20HY2-8443",
     createdAt: "2026-11-26T00:00:00Z",
   },
   {
     id: "n-hk-01",
     protocol: "hysteria2",
-    remark: "HK Kowloon-01 Ultra-Low-Latency-Gateway",
+    remark: "HK Kowloon-01 HY2-8443",
     server: "hk01.edge-relay.example",
     port: 8443,
     group: "Studio Sub",
     region: "HK",
     wgLocalAddress: [],
     realDelayMs: 42,
-    rawUri: "hysteria2://samplepass@hk01.edge-relay.example:8443?sni=hk01.edge-relay.example#HK%20Kowloon-01",
+    rawUri: "hysteria2://samplepass@hk01.edge-relay.example:8443?sni=hk01.edge-relay.example#HK%20Kowloon-01%20HY2-8443",
+    createdAt: "2026-11-26T00:00:00Z",
+  },
+  {
+    id: "n-hk-01-wss",
+    protocol: "vless",
+    remark: "HK Kowloon-01 WSS (CDN)",
+    server: "198.51.100.20",
+    port: 2053,
+    group: "Studio Sub",
+    region: "HK",
+    wgLocalAddress: [],
+    realDelayMs: 51,
+    rawUri: "vless://22222222-2222-2222-2222-222222222222@198.51.100.20:2053?type=ws&security=tls#HK%20Kowloon-01%20WSS%20(CDN)",
     createdAt: "2026-11-26T00:00:00Z",
   },
   {
@@ -706,7 +733,10 @@ function ensureInit(): void {
             url: "https://sub.example.com/bypax",
             autoUpdateHours: 24,
             lastUpdated: "2026-11-26T14:30:00Z",
-            nodeCount: 3,
+            nodeCount: 5,
+            groupBy: null,
+            groupRule: null,
+            userAgent: null,
           },
         ];
   store.rules = sc === "empty" ? [] : MOCK_ROUTING_RULES.map((r) => ({ ...r }));
@@ -1111,34 +1141,310 @@ export const mockBackend = {
 
   importNodes(payload: string, groupName = "Imported"): ImportSummary {
     ensureInit();
-    const lines = payload
+    const rawLines = payload
       .split(/\r?\n/)
       .map((l) => l.trim())
-      .filter((l) => l.includes("://"));
-    const added: NodeIR[] = lines.map((line, idx) => {
+      .filter((l) => l.length > 0 && !l.startsWith("#"));
+    const added: NodeIR[] = [];
+    const warnings: string[] = [];
+    let skipped = 0;
+
+    const inferMockRegion = (text: string): string => {
+      const up = text.toUpperCase();
+      for (const code of ["US", "JP", "HK", "SG", "AU", "DE", "UK", "TW", "KR"]) {
+        if (new RegExp(`(^|[^A-Z])${code}([^A-Z]|$)`).test(up)) return code;
+      }
+      return "OTHER";
+    };
+
+    rawLines.forEach((line, idx) => {
+      const lower = line.toLowerCase();
       const hashIdx = line.indexOf("#");
-      const remark =
-        hashIdx >= 0
-          ? decodeURIComponent(line.slice(hashIdx + 1))
-          : `Node-${store.nodes.length + idx + 1}`;
-      return {
-        id: `n-imp-${Date.now()}-${idx}`,
-        protocol: line.startsWith("hysteria2") ? "hysteria2" : "vless",
-        remark,
-        server: `edge-${idx + 1}.example.com`,
-        port: 443,
+      const bodyPart = hashIdx >= 0 ? line.slice(0, hashIdx) : line;
+      let remark = "";
+      if (hashIdx >= 0) {
+        try {
+          remark = decodeURIComponent(line.slice(hashIdx + 1)).trim();
+        } catch {
+          remark = line.slice(hashIdx + 1).trim();
+        }
+      }
+
+      let protocol: NodeIR["protocol"] | null = null;
+      let server = "";
+      let port = 443;
+      let username: string | undefined;
+      let password: string | undefined;
+      let tlsEnabled = false;
+
+      if (lower.startsWith("http://") || lower.startsWith("https://")) {
+        protocol = "http";
+        tlsEnabled = lower.startsWith("https://");
+        const rest = bodyPart.slice(tlsEnabled ? 8 : 7).split("?")[0];
+        const atIdx = rest.lastIndexOf("@");
+        const hp = (atIdx >= 0 ? rest.slice(atIdx + 1) : rest).split("/")[0];
+        if (atIdx >= 0) {
+          const ui = rest.slice(0, atIdx);
+          const ci = ui.indexOf(":");
+          username = ci >= 0 ? ui.slice(0, ci) : ui;
+          password = ci >= 0 ? ui.slice(ci + 1) : undefined;
+        }
+        const colonCount = (hp.match(/:/g) ?? []).length;
+        if (atIdx < 0 && colonCount >= 3 && !hp.startsWith("[")) {
+          const parts = hp.split(":");
+          server = parts[0];
+          port = Number.parseInt(parts[1], 10) || (tlsEnabled ? 443 : 8080);
+          username = parts[2];
+          password = parts.slice(3).join(":");
+        } else if (hp.includes(":")) {
+          const lastC = hp.lastIndexOf(":");
+          server = hp.slice(0, lastC).replace(/^\[|\]$/g, "");
+          port = Number.parseInt(hp.slice(lastC + 1), 10) || (tlsEnabled ? 443 : 8080);
+        } else {
+          server = hp;
+          port = tlsEnabled ? 443 : 8080;
+        }
+      } else if (
+        lower.startsWith("socks://") ||
+        lower.startsWith("socks5://") ||
+        lower.startsWith("socks5h://") ||
+        lower.startsWith("socks4://") ||
+        lower.startsWith("socks4a://")
+      ) {
+        protocol = "socks";
+        const rest = bodyPart.slice(bodyPart.indexOf("://") + 3).split("?")[0];
+        const atIdx = rest.lastIndexOf("@");
+        const hp = (atIdx >= 0 ? rest.slice(atIdx + 1) : rest).split("/")[0];
+        const lastC = hp.lastIndexOf(":");
+        server = (lastC >= 0 ? hp.slice(0, lastC) : hp).replace(/^\[|\]$/g, "");
+        port = lastC >= 0 ? Number.parseInt(hp.slice(lastC + 1), 10) || 1080 : 1080;
+      } else if (lower.includes("://")) {
+        if (lower.startsWith("vless://")) protocol = "vless";
+        else if (lower.startsWith("vmess://")) protocol = "vmess";
+        else if (lower.startsWith("trojan://")) protocol = "trojan";
+        else if (lower.startsWith("ss://")) protocol = "shadowsocks";
+        else if (lower.startsWith("hysteria2://") || lower.startsWith("hy2://")) protocol = "hysteria2";
+        else if (lower.startsWith("tuic://")) protocol = "tuic";
+        else if (lower.startsWith("anytls://")) protocol = "anytls";
+        else if (lower.startsWith("wg://") || lower.startsWith("wireguard://")) protocol = "wireguard";
+        if (protocol) {
+          const rest = bodyPart.slice(bodyPart.indexOf("://") + 3).split("?")[0];
+          const atIdx = rest.lastIndexOf("@");
+          const hp = (atIdx >= 0 ? rest.slice(atIdx + 1) : rest).split("/")[0];
+          const lastC = hp.lastIndexOf(":");
+          server = (lastC >= 0 ? hp.slice(0, lastC) : hp).replace(/^\[|\]$/g, "") || `edge-${idx + 1}.example.com`;
+          port = lastC >= 0 ? Number.parseInt(hp.slice(lastC + 1), 10) || 443 : 443;
+        }
+      } else if (/^[^\s/:@]+:\d{1,5}(?::[^\s]+)?$/.test(bodyPart)) {
+        const parts = bodyPart.split(":");
+        const pNum = Number.parseInt(parts[1], 10);
+        if (pNum >= 1 && pNum <= 65535 && (parts[0].includes(".") || parts[0] === "localhost")) {
+          protocol = "http";
+          server = parts[0];
+          port = pNum;
+          if (parts.length >= 4) {
+            username = parts[2];
+            password = parts.slice(3).join(":");
+          }
+        }
+      }
+
+      if (!protocol || !server) {
+        skipped += 1;
+        warnings.push(`Unsupported line: ${line.slice(0, 48)}`);
+        return;
+      }
+
+      const finalRemark = remark || `${server}:${port}`;
+      added.push({
+        id: `n-${protocol}-${Date.now()}-${idx}`,
+        protocol,
+        remark: finalRemark,
+        server,
+        port,
         group: groupName || "Imported",
-        region: remark.includes("US") ? "US" : remark.includes("HK") ? "HK" : "JP",
+        region: inferMockRegion(`${finalRemark} ${server}`),
+        username,
+        password,
+        tls: tlsEnabled ? { enabled: true, serverName: server, insecure: false, alpn: [] } : undefined,
         wgLocalAddress: [],
-        realDelayMs: 65 + idx * 42,
+        realDelayMs: 65 + idx * 24,
+        rawUri: line,
         createdAt: new Date().toISOString(),
-      };
+      });
     });
-    store.nodes = [...store.nodes, ...added];
-    if (!store.settings.mainNodeId && store.nodes.length > 0) {
-      store.settings.mainNodeId = store.nodes[0].id;
+
+    if (added.length > 0) {
+      store.nodes = [...store.nodes, ...added];
+      if (!store.settings.mainNodeId && store.nodes.length > 0) {
+        store.settings.mainNodeId = store.nodes[0].id;
+      }
     }
-    return { nodes: added, skipped: 0 };
+    return { nodes: added, skipped, warnings };
+  },
+
+  saveNode(node: NodeIR): NodeIR {
+    ensureInit();
+    const cleanServer = node.server.trim().replace(/^\[|\]$/g, "");
+    if (!cleanServer) {
+      throw new Error("Server host cannot be empty");
+    }
+    const cleanPort = Number(node.port) || 0;
+    if (cleanPort < 1 || cleanPort > 65535) {
+      throw new Error("Server port must be between 1 and 65535");
+    }
+    const saved: NodeIR = {
+      ...node,
+      id: node.id?.trim() || `n-${node.protocol}-${Date.now().toString(36)}`,
+      server: cleanServer,
+      port: cleanPort,
+      remark: node.remark?.trim() || `${cleanServer}:${cleanPort}`,
+      group: node.group?.trim() || "Manual",
+      region: node.region?.trim() ? node.region.trim().toUpperCase() : "OTHER",
+      wgLocalAddress: node.wgLocalAddress ?? [],
+      createdAt: node.createdAt || new Date().toISOString(),
+    };
+    const exists = store.nodes.some((n) => n.id === saved.id);
+    store.nodes = exists
+      ? store.nodes.map((n) => (n.id === saved.id ? saved : n))
+      : [...store.nodes, saved];
+    if (!store.settings.mainNodeId) {
+      store.settings.mainNodeId = saved.id;
+    }
+    return saved;
+  },
+
+  importSubscription(
+    name: string,
+    url: string,
+    autoUpdateHours = 24,
+    userAgent?: string,
+  ): SubscriptionGroup {
+    ensureInit();
+    const cleanName = name.trim() || "Subscription";
+    const cleanUrl = url.trim();
+    const sub: SubscriptionGroup = {
+      id: `sub-${Date.now().toString(36)}`,
+      name: cleanName,
+      url: cleanUrl,
+      autoUpdateHours,
+      lastUpdated: new Date().toISOString(),
+      nodeCount: 2,
+      groupBy: null,
+      groupRule: null,
+      userAgent: userAgent?.trim() || null,
+    };
+    store.subscriptions = [...store.subscriptions, sub];
+    const extra: NodeIR[] = [
+      {
+        id: `n-sub-${Date.now()}-1`,
+        protocol: "vless",
+        remark: `US ${cleanName}-Edge-01 REALITY`,
+        server: "edge01.sub-demo.example",
+        port: 443,
+        group: cleanName,
+        region: "US",
+        wgLocalAddress: [],
+        realDelayMs: 95,
+        createdAt: new Date().toISOString(),
+      },
+      {
+        id: `n-sub-${Date.now()}-2`,
+        protocol: "hysteria2",
+        remark: `US ${cleanName}-Edge-01 HY2-8443`,
+        server: "edge01.sub-demo.example",
+        port: 8443,
+        group: cleanName,
+        region: "US",
+        wgLocalAddress: [],
+        realDelayMs: 82,
+        createdAt: new Date().toISOString(),
+      },
+    ];
+    store.nodes = [...store.nodes, ...extra];
+    return sub;
+  },
+
+  refreshSubscription(id: string): SubscriptionGroup {
+    ensureInit();
+    const existing = store.subscriptions.find((s) => s.id === id);
+    if (!existing) throw new Error("Subscription not found");
+    const updated: SubscriptionGroup = {
+      ...existing,
+      lastUpdated: new Date().toISOString(),
+      nodeCount: store.nodes.filter((n) => n.group === existing.name).length,
+    };
+    store.subscriptions = store.subscriptions.map((s) => (s.id === id ? updated : s));
+    return updated;
+  },
+
+  updateSubscription(sub: SubscriptionGroup, refreshNow = false): SubscriptionGroup {
+    ensureInit();
+    const existing = store.subscriptions.find((s) => s.id === sub.id);
+    if (!existing) throw new Error("Subscription not found");
+    const cleanName = sub.name.trim();
+    const cleanUrl = sub.url.trim();
+    if (!cleanName) throw new Error("Subscription name cannot be empty");
+    if (!/^https?:\/\//i.test(cleanUrl)) {
+      throw new Error("Subscription URL must start with http:// or https://");
+    }
+    if (existing.name !== cleanName) {
+      store.nodes = store.nodes.map((n) =>
+        n.group === existing.name ? { ...n, group: cleanName } : n,
+      );
+    }
+    const updated: SubscriptionGroup = {
+      ...existing,
+      name: cleanName,
+      url: cleanUrl,
+      autoUpdateHours: sub.autoUpdateHours,
+      groupBy: sub.groupBy ?? null,
+      groupRule: sub.groupRule ?? null,
+      userAgent: sub.userAgent ?? null,
+      lastUpdated: refreshNow ? new Date().toISOString() : existing.lastUpdated,
+      nodeCount: store.nodes.filter((n) => n.group === cleanName).length,
+    };
+    store.subscriptions = store.subscriptions.map((s) => (s.id === sub.id ? updated : s));
+    return updated;
+  },
+
+  deleteSubscription(id: string, deleteNodes = false): void {
+    ensureInit();
+    const existing = store.subscriptions.find((s) => s.id === id);
+    store.subscriptions = store.subscriptions.filter((s) => s.id !== id);
+    if (deleteNodes && existing) {
+      store.nodes = store.nodes.filter((n) => n.group !== existing.name);
+      if (
+        store.settings.mainNodeId &&
+        !store.settings.mainNodeId.startsWith("chain:") &&
+        !store.nodes.some((n) => n.id === store.settings.mainNodeId)
+      ) {
+        store.settings.mainNodeId = store.nodes[0]?.id ?? null;
+      }
+    }
+  },
+
+  batchAssignRouting(payload: BatchAssignRoutingPayload): CompileOutput {
+    ensureInit();
+    if (payload.mainNodeId) {
+      store.settings.mainNodeId = payload.mainNodeId;
+    }
+    if (payload.dnsRemoteDetour) {
+      store.settings.dnsRemoteDetour = payload.dnsRemoteDetour;
+    }
+    if (payload.routingRules && payload.routingRules.length > 0) {
+      const byId = new Map(payload.routingRules.map((r) => [r.id, r]));
+      store.rules = store.rules.map((r) => byId.get(r.id) ?? r);
+    }
+    if (payload.appRules && payload.appRules.length > 0) {
+      const byId = new Map(payload.appRules.map((a) => [a.id, a]));
+      store.appRules = store.appRules.map((a) => byId.get(a.id) ?? a);
+    }
+    if (payload.inboundPorts && payload.inboundPorts.length > 0) {
+      const byId = new Map(payload.inboundPorts.map((p) => [p.id, p]));
+      store.extraPorts = store.extraPorts.map((p) => byId.get(p.id) ?? p);
+    }
+    return buildCompiled();
   },
 
   deleteNode(id: string): boolean {

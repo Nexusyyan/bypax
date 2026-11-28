@@ -71,6 +71,7 @@ interface RoutingViewProps {
   syncingRuleSets: boolean;
   applyingStrategy: boolean;
   onSaveRule: (rule: SimpleRoutingRule) => void;
+  onBatchSaveRules: (rules: SimpleRoutingRule[]) => void;
   onDeleteRule: (id: string) => void;
   onSyncRuleSets: (tags: string[]) => Promise<void>;
   onApplyStrategy: (strategyId: string) => Promise<void>;
@@ -99,6 +100,7 @@ export function RoutingView({
   syncingRuleSets,
   applyingStrategy,
   onSaveRule,
+  onBatchSaveRules,
   onDeleteRule,
   onSyncRuleSets,
   onApplyStrategy,
@@ -293,11 +295,16 @@ export function RoutingView({
     }
   };
 
+  const rulesSignature = useMemo(
+    () => rules.map((r) => `${r.id}:${r.enabled ? 1 : 0}:${r.target}`).join("|"),
+    [rules],
+  );
+
   useEffect(() => {
     void runRouteTest(testInput);
-    // Re-evaluate automatically when mode or rule list changes.
+    // Re-evaluate automatically when mode, rule targets, or main exit changes.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [routeMode, rules.length, mainNodeId]);
+  }, [routeMode, rulesSignature, mainNodeId]);
 
   const activeMatchedRuleId =
     testResult !== null ? (testResult.matchedRuleId ?? null) : fallbackSim.matchedRuleId;
@@ -633,6 +640,7 @@ export function RoutingView({
           displayDns={displayDns}
           onRunRouteTest={(override) => void runRouteTest(override)}
           onSaveRule={onSaveRule}
+          onBatchSaveRules={onBatchSaveRules}
           onEditRule={openEditModal}
           onOpenChains={onOpenChains}
         />

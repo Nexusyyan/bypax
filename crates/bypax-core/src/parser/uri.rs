@@ -53,6 +53,34 @@ fn query_map(url: &Url) -> HashMap<String, String> {
         .collect()
 }
 
+fn parse_query_str(query: &str) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    for pair in query.split('&') {
+        let trimmed = pair.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let (k, v) = match trimmed.split_once('=') {
+            Some((k, v)) => (k, v),
+            None => (trimmed, ""),
+        };
+        let key = percent_decode(k).to_ascii_lowercase();
+        if !key.is_empty() {
+            map.insert(key, percent_decode(v));
+        }
+    }
+    map
+}
+
+fn clean_host(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(inner) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        inner.trim().to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
 fn next_node_id(prefix: &str) -> String {
     let raw = Uuid::new_v4().simple().to_string();
     format!("n-{}-{}", prefix, &raw[..8])
@@ -105,8 +133,12 @@ fn build_tls(params: &HashMap<String, String>, server: &str, force_tls: bool) ->
         .get("security")
         .map(|s| s.to_ascii_lowercase())
         .unwrap_or_default();
+    let tls_flag = params
+        .get("tls")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
     let is_reality = sec == "reality" || params.contains_key("pbk");
-    let is_tls = force_tls || sec == "tls" || is_reality;
+    let is_tls = force_tls || sec == "tls" || tls_flag || is_reality;
     if !is_tls {
         return None;
     }
@@ -121,6 +153,8 @@ fn build_tls(params: &HashMap<String, String>, server: &str, force_tls: bool) ->
     let insecure = params
         .get("insecure")
         .or_else(|| params.get("allowinsecure"))
+        .or_else(|| params.get("skip-cert-verify"))
+        .or_else(|| params.get("skip_cert_verify"))
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
         .unwrap_or(false);
 
@@ -204,6 +238,8 @@ pub fn parse_single_uri(uri: &str, default_group: &str) -> Result<NodeIR> {
         || lower.starts_with("socks4a://")
     {
         parse_socks_proxy(uri, default_group)
+    } else if !uri.contains("://") {
+        parse_bare_http_proxy(uri, default_group)
     } else {
         Err(anyhow!("Unsupported URI scheme"))
     }
@@ -211,7 +247,7 @@ pub fn parse_single_uri(uri: &str, default_group: &str) -> Result<NodeIR> {
 
 fn parse_vless(uri: &str, group: &str) -> Result<NodeIR> {
     let url = Url::parse(uri).context("Invalid VLESS URI")?;
-    let server = url.host_str().ok_or_else(|| anyhow!("VLESS missing host"))?.to_string();
+    let server = clean_host(url.host_str().ok_or_else(|| anyhow!("VLESS missing host"))?);
     let port = url.port().unwrap_or(443);
     let uuid = percent_decode(url.username());
     if uuid.is_empty() {
@@ -298,7 +334,7 @@ fn parse_vmess(uri: &str, group: &str) -> Result<NodeIR> {
 
 fn parse_trojan(uri: &str, group: &str) -> Result<NodeIR> {
     let url = Url::parse(uri).context("Invalid Trojan URI")?;
-    let server = url.host_str().ok_or_else(|| anyhow!("Trojan missing host"))?.to_string();
+    let server = clean_host(url.host_str().ok_or_else(|| anyhow!("Trojan missing host"))?);
     let port = url.port().unwrap_or(443);
     let password = percent_decode(url.username());
     if password.is_empty() {
@@ -427,7 +463,7 @@ fn parse_hysteria2(uri: &str, group: &str) -> Result<NodeIR> {
     };
     let (parseable, inline_ports) = extract_inline_hy2_port_range(&normalized);
     let url = Url::parse(&parseable).context("Invalid Hysteria2 URI")?;
-    let server = url.host_str().ok_or_else(|| anyhow!("Hysteria2 missing host"))?.to_string();
+    let server = clean_host(url.host_str().ok_or_else(|| anyhow!("Hysteria2 missing host"))?);
     let user = percent_decode(url.username());
     let password = match url.password() {
         Some(pass) => format!("{}:{}", user, percent_decode(pass)),
@@ -484,7 +520,7 @@ fn parse_hysteria2(uri: &str, group: &str) -> Result<NodeIR> {
 
 fn parse_tuic(uri: &str, group: &str) -> Result<NodeIR> {
     let url = Url::parse(uri).context("Invalid TUIC URI")?;
-    let server = url.host_str().ok_or_else(|| anyhow!("TUIC missing host"))?.to_string();
+    let server = clean_host(url.host_str().ok_or_else(|| anyhow!("TUIC missing host"))?);
     let port = url.port().unwrap_or(443);
     let uuid = percent_decode(url.username());
     let password = url.password().map(percent_decode).unwrap_or_default();
@@ -514,7 +550,7 @@ fn parse_tuic(uri: &str, group: &str) -> Result<NodeIR> {
 
 fn parse_anytls(uri: &str, group: &str) -> Result<NodeIR> {
     let url = Url::parse(uri).context("Invalid AnyTLS URI")?;
-    let server = url.host_str().ok_or_else(|| anyhow!("AnyTLS missing host"))?.to_string();
+    let server = clean_host(url.host_str().ok_or_else(|| anyhow!("AnyTLS missing host"))?);
     let port = url.port().unwrap_or(443);
     let password = percent_decode(url.username());
     let remark = url
@@ -538,7 +574,7 @@ fn parse_wireguard(uri: &str, group: &str) -> Result<NodeIR> {
         uri.to_string()
     };
     let url = Url::parse(&normalized).context("Invalid WireGuard URI")?;
-    let server = url.host_str().ok_or_else(|| anyhow!("WireGuard missing host"))?.to_string();
+    let server = clean_host(url.host_str().ok_or_else(|| anyhow!("WireGuard missing host"))?);
     let port = url.port().unwrap_or(51820);
     let private_key = percent_decode(url.username());
     let remark = url
@@ -583,25 +619,313 @@ fn parse_wireguard(uri: &str, group: &str) -> Result<NodeIR> {
     Ok(node)
 }
 
-fn parse_http_proxy(uri: &str, group: &str) -> Result<NodeIR> {
-    let is_https = uri.to_ascii_lowercase().starts_with("https://");
-    let url = Url::parse(uri).context("Invalid HTTP(S) proxy URI")?;
-    let server = url
-        .host_str()
-        .ok_or_else(|| anyhow!("HTTP proxy missing host"))?
-        .to_string();
-    let port = url.port().unwrap_or(if is_https { 443 } else { 8080 });
-    let remark = url
-        .fragment()
-        .map(percent_decode)
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| format!("{}:{}", server, port));
-    let params = query_map(&url);
+struct ParsedProxyAuthority {
+    server: String,
+    port: u16,
+    username: Option<String>,
+    password: Option<String>,
+    path: Option<String>,
+}
 
-    let mut node = NodeIR::new(next_node_id("http"), Protocol::Http, remark, &server, port, group);
-    apply_basic_auth(&mut node, url.username(), url.password());
-    node.tls = build_tls(&params, &server, is_https);
+fn is_valid_host_token(host: &str) -> bool {
+    let h = host.trim();
+    if h.is_empty() || h.chars().any(|c| c.is_whitespace() || c == '/' || c == '@') {
+        return false;
+    }
+    if h.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    if h.parse::<std::net::IpAddr>().is_ok() {
+        return true;
+    }
+    h.contains('.')
+        && !h.starts_with('.')
+        && !h.ends_with('.')
+        && h.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.')
+}
+
+fn is_strict_bare_proxy_host(host: &str) -> bool {
+    let h = host.trim();
+    if h.eq_ignore_ascii_case("localhost") || h.parse::<std::net::IpAddr>().is_ok() {
+        return true;
+    }
+    if !is_valid_host_token(h) {
+        return false;
+    }
+    let parts: Vec<&str> = h.split('.').collect();
+    if parts.len() < 2 || parts.iter().any(|p| p.is_empty()) {
+        return false;
+    }
+    let tld = parts.last().copied().unwrap_or_default();
+    tld.len() >= 2 && tld.chars().all(|c| c.is_ascii_alphabetic())
+}
+
+fn looks_like_hostport_segment(seg: &str) -> bool {
+    if let Some(rest) = seg.strip_prefix('[') {
+        return rest
+            .split_once("]:")
+            .and_then(|(h, p)| {
+                if h.parse::<std::net::Ipv6Addr>().is_ok() {
+                    p.parse::<u16>().ok().filter(|&n| n > 0)
+                } else {
+                    None
+                }
+            })
+            .is_some();
+    }
+    if let Some((h, p)) = seg.rsplit_once(':') {
+        return is_valid_host_token(h) && p.parse::<u16>().ok().filter(|&n| n > 0).is_some();
+    }
+    false
+}
+
+fn split_userinfo_and_target(body: &str) -> (Option<&str>, &str) {
+    if let Some((left, right)) = body.rsplit_once('@') {
+        if right.is_empty() {
+            return (None, body);
+        }
+        if let Some((before_slash, _)) = left.split_once('/') {
+            if looks_like_hostport_segment(before_slash) {
+                return (None, body);
+            }
+        }
+        return (Some(left), right);
+    }
+    (None, body)
+}
+
+fn parse_userinfo_pair(raw_ui: &str) -> (Option<String>, Option<String>) {
+    if let Some((raw_u, raw_p)) = raw_ui.split_once(':') {
+        let user = percent_decode(raw_u);
+        let pass = percent_decode(raw_p);
+        return (
+            if user.is_empty() { None } else { Some(user) },
+            if pass.is_empty() { None } else { Some(pass) },
+        );
+    }
+    let decoded_ui = percent_decode(raw_ui);
+    if let Some(b64_decoded) = try_decode_base64_text(&decoded_ui) {
+        if let Some((u, p)) = b64_decoded.split_once(':') {
+            return (
+                if u.is_empty() {
+                    None
+                } else {
+                    Some(u.to_string())
+                },
+                if p.is_empty() {
+                    None
+                } else {
+                    Some(p.to_string())
+                },
+            );
+        }
+    }
+    if decoded_ui.is_empty() {
+        (None, None)
+    } else {
+        (Some(decoded_ui), None)
+    }
+}
+
+fn parse_proxy_authority(body: &str, default_port: u16, allow_base64: bool) -> Result<ParsedProxyAuthority> {
+    let clean_body = body.trim();
+    if clean_body.is_empty() {
+        return Err(anyhow!("Proxy URI missing host"));
+    }
+
+    if allow_base64 && !clean_body.contains('@') && !clean_body.contains(':') {
+        if let Some(decoded) = try_decode_base64_text(clean_body) {
+            let d = decoded.trim();
+            if (d.contains(':') || d.contains('@')) && !d.chars().any(|c| c.is_control()) {
+                return parse_proxy_authority(d, default_port, false);
+            }
+        }
+    }
+
+    let (raw_userinfo, target_and_path) = split_userinfo_and_target(clean_body);
+    let (hostport_raw, path_opt) = match target_and_path.split_once('/') {
+        Some((hp, rest)) => {
+            let trimmed_rest = rest.trim();
+            let p = if trimmed_rest.is_empty() {
+                None
+            } else {
+                Some(format!("/{}", trimmed_rest))
+            };
+            (hp.trim(), p)
+        }
+        None => (target_and_path.trim(), None),
+    };
+
+    if hostport_raw.is_empty() {
+        return Err(anyhow!("Proxy URI missing host"));
+    }
+
+    let (mut username, mut password) = match raw_userinfo {
+        Some(ui) => parse_userinfo_pair(ui),
+        None => (None, None),
+    };
+
+    let (server, port) = if let Some(after_open) = hostport_raw.strip_prefix('[') {
+        if let Some((ipv6, port_str)) = after_open.split_once("]:") {
+            let p = if port_str.is_empty() {
+                default_port
+            } else {
+                port_str
+                    .parse::<u16>()
+                    .context("Invalid IPv6 proxy port")?
+            };
+            (clean_host(ipv6), p)
+        } else if let Some(ipv6) = after_open.strip_suffix(']') {
+            (clean_host(ipv6), default_port)
+        } else {
+            return Err(anyhow!("Invalid IPv6 proxy host"));
+        }
+    } else if raw_userinfo.is_none() && hostport_raw.matches(':').count() >= 3 {
+        let mut parts = hostport_raw.splitn(4, ':');
+        let h = parts.next().unwrap_or_default().trim();
+        let p_str = parts.next().unwrap_or_default().trim();
+        let u = parts.next().unwrap_or_default();
+        let pw = parts.next().unwrap_or_default();
+        if is_valid_host_token(h) {
+            if let Ok(p) = p_str.parse::<u16>() {
+                if p > 0 {
+                    let dec_u = percent_decode(u);
+                    let dec_pw = percent_decode(pw);
+                    if !dec_u.is_empty() {
+                        username = Some(dec_u);
+                    }
+                    if !dec_pw.is_empty() {
+                        password = Some(dec_pw);
+                    }
+                    (clean_host(h), p)
+                } else {
+                    return Err(anyhow!("Invalid proxy port 0"));
+                }
+            } else if hostport_raw.parse::<std::net::Ipv6Addr>().is_ok() {
+                (clean_host(hostport_raw), default_port)
+            } else {
+                return Err(anyhow!("Invalid proxy host:port:user:pass"));
+            }
+        } else if hostport_raw.parse::<std::net::Ipv6Addr>().is_ok() {
+            (clean_host(hostport_raw), default_port)
+        } else {
+            return Err(anyhow!("Invalid proxy host"));
+        }
+    } else if let Some((h, p_str)) = hostport_raw.rsplit_once(':') {
+        if h.contains(':') {
+            if hostport_raw.parse::<std::net::Ipv6Addr>().is_ok() {
+                (clean_host(hostport_raw), default_port)
+            } else {
+                return Err(anyhow!("Invalid IPv6 proxy address"));
+            }
+        } else {
+            let p = if p_str.is_empty() {
+                default_port
+            } else {
+                p_str.parse::<u16>().context("Invalid proxy port")?
+            };
+            (clean_host(h), p)
+        }
+    } else {
+        (clean_host(hostport_raw), default_port)
+    };
+
+    if server.is_empty() || server.chars().any(|c| c.is_whitespace()) {
+        return Err(anyhow!("Proxy URI missing valid host"));
+    }
+    if port == 0 {
+        return Err(anyhow!("Proxy URI missing valid port"));
+    }
+
+    Ok(ParsedProxyAuthority {
+        server,
+        port,
+        username,
+        password,
+        path: path_opt,
+    })
+}
+
+fn parse_http_proxy(uri: &str, group: &str) -> Result<NodeIR> {
+    let lower = uri.to_ascii_lowercase();
+    let (scheme_len, is_https) = if lower.starts_with("https://") {
+        (8, true)
+    } else if lower.starts_with("http://") {
+        (7, false)
+    } else {
+        return Err(anyhow!("Invalid HTTP(S) proxy scheme"));
+    };
+
+    let rest = &uri[scheme_len..];
+    let (before_frag, frag) = match rest.split_once('#') {
+        Some((b, f)) => (b, Some(percent_decode(f))),
+        None => (rest, None),
+    };
+    let (body, params) = match before_frag.split_once('?') {
+        Some((b, q)) => (b, parse_query_str(q)),
+        None => (before_frag, HashMap::new()),
+    };
+
+    let default_port = if is_https { 443 } else { 8080 };
+    let parsed = parse_proxy_authority(body, default_port, true)
+        .context("Invalid HTTP(S) proxy URI")?;
+
+    let remark = frag
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| format!("{}:{}", parsed.server, parsed.port));
+
+    let mut node = NodeIR::new(
+        next_node_id("http"),
+        Protocol::Http,
+        remark,
+        &parsed.server,
+        parsed.port,
+        group,
+    );
+    node.username = parsed.username;
+    node.password = parsed.password;
+    let query_path = params
+        .get("path")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && s != "/");
+    node.http_path = query_path.or(parsed.path);
+    node.tls = build_tls(&params, &parsed.server, is_https);
     node.raw_uri = Some(uri.to_string());
+    Ok(node)
+}
+
+fn parse_bare_http_proxy(raw: &str, group: &str) -> Result<NodeIR> {
+    let (body, frag) = match raw.split_once('#') {
+        Some((b, f)) => (b.trim(), Some(percent_decode(f.trim()))),
+        None => (raw.trim(), None),
+    };
+    if body.is_empty()
+        || body.contains(char::is_whitespace)
+        || !body.contains(':')
+        || body.contains('?')
+    {
+        return Err(anyhow!("Unsupported URI scheme"));
+    }
+    let parsed = parse_proxy_authority(body, 0, false)
+        .map_err(|_| anyhow!("Unsupported URI scheme"))?;
+    if parsed.path.is_some() || !is_strict_bare_proxy_host(&parsed.server) {
+        return Err(anyhow!("Unsupported URI scheme"));
+    }
+    let remark = frag
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| format!("{}:{}", parsed.server, parsed.port));
+    let mut node = NodeIR::new(
+        next_node_id("http"),
+        Protocol::Http,
+        remark,
+        &parsed.server,
+        parsed.port,
+        group,
+    );
+    node.username = parsed.username;
+    node.password = parsed.password;
+    node.raw_uri = Some(raw.to_string());
     Ok(node)
 }
 
@@ -620,54 +944,33 @@ fn parse_socks_proxy(uri: &str, group: &str) -> Result<NodeIR> {
     };
 
     let rest = &uri[scheme_len..];
-    let (body, frag) = match rest.split_once('#') {
+    let (before_frag, frag) = match rest.split_once('#') {
         Some((b, f)) => (b, Some(percent_decode(f))),
         None => (rest, None),
     };
-
-    let normalized = if !body.contains(':') && !body.contains('@') {
-        if let Some(decoded) = try_decode_base64_text(body) {
-            format!("socks5://{}", decoded.trim())
-        } else {
-            format!("socks5://{}", body)
-        }
-    } else {
-        format!("socks5://{}", body)
+    let (body, _params) = match before_frag.split_once('?') {
+        Some((b, q)) => (b, parse_query_str(q)),
+        None => (before_frag, HashMap::new()),
     };
 
-    let url = Url::parse(&normalized).context("Invalid SOCKS proxy URI")?;
-    let server = url
-        .host_str()
-        .ok_or_else(|| anyhow!("SOCKS proxy missing host"))?
-        .to_string();
-    let port = url.port().unwrap_or(1080);
+    let parsed = parse_proxy_authority(body, 1080, true)
+        .context("Invalid SOCKS proxy URI")?;
+
     let remark = frag
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| format!("{}:{}", server, port));
+        .unwrap_or_else(|| format!("{}:{}", parsed.server, parsed.port));
 
-    let mut node = NodeIR::new(next_node_id("socks"), Protocol::Socks, remark, server, port, group);
+    let mut node = NodeIR::new(
+        next_node_id("socks"),
+        Protocol::Socks,
+        remark,
+        &parsed.server,
+        parsed.port,
+        group,
+    );
     node.socks_version = Some(default_ver.to_string());
-    apply_basic_auth(&mut node, url.username(), url.password());
+    node.username = parsed.username;
+    node.password = parsed.password;
     node.raw_uri = Some(uri.to_string());
     Ok(node)
-}
-
-fn apply_basic_auth(node: &mut NodeIR, raw_user: &str, raw_pass: Option<&str>) {
-    let user = percent_decode(raw_user);
-    let pass = raw_pass.map(percent_decode);
-    if !user.is_empty() && pass.is_none() {
-        if let Some(decoded) = try_decode_base64_text(&user) {
-            if let Some((u, p)) = decoded.split_once(':') {
-                node.username = Some(u.to_string());
-                node.password = Some(p.to_string());
-                return;
-            }
-        }
-        node.username = Some(user);
-    } else {
-        if !user.is_empty() {
-            node.username = Some(user);
-        }
-        node.password = pass.filter(|s| !s.is_empty());
-    }
 }

@@ -27,6 +27,16 @@ import {
 } from "./nodes";
 import { latencyTier } from "../components/SignalBars";
 import { normalizeIsoCode, parseFlagText } from "../components/RegionFlag";
+import {
+  applyGroupOrder,
+  buildNodeShareUri,
+  compileCustomGroupRule,
+  extractMachineCluster,
+  groupEntriesByDimension,
+  moveGroupByOffset,
+  renameInGroupOrder,
+  reorderGroupList,
+} from "./nodeGrouping";
 
 function collectLeafKeys(obj: Record<string, unknown>, prefix = ""): string[] {
   const keys: string[] = [];
@@ -630,5 +640,159 @@ describe("Bypax frontend utilities, brand hygiene & i18n parity", () => {
         },
       }),
     ).toBe("legacy_conflict");
+  });
+
+  it("clusters subscription nodes generically by machine, server, region, protocol, and custom rules", () => {
+    const subNodes: NodeIR[] = [
+      {
+        ...SAMPLE_NODES[0],
+        id: "n-a1",
+        protocol: "vless",
+        remark: "\u{1F1FA}\u{1F1F8} alpha-vps REALITY (cdn)",
+        server: "198.51.100.10",
+        port: 443,
+        region: "US",
+        realDelayMs: 92,
+      },
+      {
+        ...SAMPLE_NODES[0],
+        id: "n-a2",
+        protocol: "vless",
+        remark: "\u{1F1FA}\u{1F1F8} alpha-vps WSS (CDN)",
+        server: "198.51.100.10",
+        port: 2053,
+        region: "US",
+        realDelayMs: 110,
+      },
+      {
+        ...SAMPLE_NODES[0],
+        id: "n-a3",
+        protocol: "hysteria2",
+        remark: "\u{1F1FA}\u{1F1F8} alpha-vps HY2-18441",
+        server: "alpha.example.com",
+        port: 18441,
+        region: "US",
+        realDelayMs: 78,
+      },
+      {
+        ...SAMPLE_NODES[0],
+        id: "n-b1",
+        protocol: "tuic",
+        remark: "\u{1F1E6}\u{1F1FA} beta-arm TUIC-18442",
+        server: "beta.example.com",
+        port: 18442,
+        region: "AU",
+        realDelayMs: 135,
+      },
+      {
+        ...SAMPLE_NODES[0],
+        id: "n-b2",
+        protocol: "http",
+        remark: "\u{1F1E6}\u{1F1FA} beta-arm HTTP-8080",
+        server: "beta.example.com",
+        port: 8080,
+        region: "AU",
+        realDelayMs: 150,
+      },
+    ];
+
+    expect(extractMachineCluster(subNodes[0]).key).toBe("machine:alpha-vps");
+    expect(extractMachineCluster(subNodes[1]).key).toBe("machine:alpha-vps");
+    expect(extractMachineCluster(subNodes[2]).key).toBe("machine:alpha-vps");
+    expect(extractMachineCluster(subNodes[3]).key).toBe("machine:beta-arm");
+    expect(extractMachineCluster(subNodes[4]).key).toBe("machine:beta-arm");
+
+    const entries = subNodes.map((node) => ({ kind: "node" as const, node }));
+    const opts = {
+      regionNames: { US: "United States", AU: "Australia" },
+      otherLabel: "Other",
+      chainsLabel: "Proxy Chains",
+    };
+
+    const byMachine = groupEntriesByDimension(entries, "machine", "", opts);
+    expect(byMachine.ruleError).toBeNull();
+    expect(byMachine.sections).toHaveLength(2);
+    expect(byMachine.sections[0].label).toBe("alpha-vps");
+    expect(byMachine.sections[0].entries).toHaveLength(3);
+    expect(byMachine.sections[0].bestDelayMs).toBe(78);
+    expect(byMachine.sections[1].label).toBe("beta-arm");
+    expect(byMachine.sections[1].entries).toHaveLength(2);
+
+    const byServer = groupEntriesByDimension(entries, "server", "", opts);
+    expect(byServer.sections.map((s) => s.label).sort()).toEqual([
+      "198.51.100.10",
+      "alpha.example.com",
+      "beta.example.com",
+    ]);
+
+    const byProtocol = groupEntriesByDimension(entries, "protocol", "", opts);
+    expect(byProtocol.sections.map((s) => s.label).sort()).toEqual([
+      "HTTP",
+      "HY2",
+      "TUIC",
+      "VLESS",
+    ]);
+
+    const byCustomBuckets = groupEntriesByDimension(
+      entries,
+      "custom",
+      "Edge=cdn,cdn; Direct=hy2,tuic",
+      opts,
+    );
+    expect(byCustomBuckets.ruleError).toBeNull();
+    expect(byCustomBuckets.sections.map((s) => [s.label, s.entries.length])).toEqual([
+      ["Direct", 2],
+      ["Edge", 2],
+      ["Other", 1],
+    ]);
+
+    const byCustomRegex = groupEntriesByDimension(
+      entries,
+      "custom",
+      "/([a-z]+-[a-z]+)/i",
+      opts,
+    );
+    expect(byCustomRegex.ruleError).toBeNull();
+    expect(byCustomRegex.sections).toHaveLength(2);
+
+    const badRegex = compileCustomGroupRule("/([unclosed/");
+    expect(badRegex.error).not.toBeNull();
+
+    const httpUri = buildNodeShareUri({
+      ...SAMPLE_NODES[0],
+      protocol: "http",
+      remark: "Office HTTP",
+      server: "198.51.100.5",
+      port: 80,
+      username: "alice",
+      password: "secret",
+      httpPath: "/proxy",
+      rawUri: undefined,
+    });
+    expect(httpUri).toBe("http://alice:secret@198.51.100.5:80/proxy#Office%20HTTP");
+  });
+
+  it("applies, reorders, keyboard-shifts, and preserves group tab order on rename", () => {
+    const current = ["Mesh", "Edge", "SelfHosted"];
+    expect(applyGroupOrder(current, [])).toEqual(["Mesh", "Edge", "SelfHosted"]);
+    expect(applyGroupOrder(current, ["SelfHosted", "Ghost", "Mesh"])).toEqual([
+      "SelfHosted",
+      "Mesh",
+      "Edge",
+    ]);
+
+    const moved = reorderGroupList(["Mesh", "Edge", "SelfHosted"], "SelfHosted", 0);
+    expect(moved).toEqual(["SelfHosted", "Mesh", "Edge"]);
+    expect(reorderGroupList(moved, "SelfHosted", 0)).toBe(moved);
+
+    expect(moveGroupByOffset(moved, "Mesh", 1)).toEqual(["SelfHosted", "Edge", "Mesh"]);
+    expect(moveGroupByOffset(moved, "SelfHosted", -1)).toBe(moved);
+
+    expect(renameInGroupOrder(["SelfHosted", "Mesh", "Edge"], "SelfHosted", "Primary")).toEqual([
+      "Primary",
+      "Mesh",
+      "Edge",
+    ]);
+    expect(renameInGroupOrder(["SelfHosted", "Mesh"], "SelfHosted", "Mesh")).toEqual(["Mesh"]);
   });
 });
