@@ -5,6 +5,7 @@ import {
   ArrowRight,
   ArrowUp,
   Ban,
+  Check,
   ChevronDown,
   ChevronRight,
   FlaskConical,
@@ -51,6 +52,11 @@ import {
 } from "../../utils/nodes";
 import { DryRunDrawer } from "./DryRunDrawer";
 import { ProcessPickerModal } from "./ProcessPickerModal";
+import {
+  findLinkedPresetRule,
+  sortPresets,
+  summarizeRuleChips,
+} from "./presetHelpers";
 
 interface AppsViewProps {
   dict: Dict;
@@ -88,16 +94,6 @@ interface AppsViewProps {
   onIgnoreExternalChild: (ruleId: string, childPath: string) => Promise<void>;
   onTestInRouting: (host: string) => void;
 }
-
-const PRESET_ORDER = [
-  "antigravity",
-  "cursor",
-  "vscode",
-  "git-ssh",
-  "discord",
-  "telegram",
-  "steam",
-];
 
 function presetMonogram(name: string): string {
   const words = name.replace(/[^a-zA-Z0-9\s]/g, " ").trim().split(/\s+/);
@@ -194,10 +190,14 @@ export function AppsView({
 
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [drawerProcess, setDrawerProcess] = useState("node.exe");
+  const [highlightedRuleId, setHighlightedRuleId] = useState<string | null>(null);
 
   const menuRef = useRef<HTMLDivElement | null>(null);
   const editorRef = useRef<HTMLDivElement | null>(null);
   const editorNameRef = useRef<HTMLInputElement | null>(null);
+  const ruleRowRefs = useRef<Map<string, HTMLDivElement>>(new Map());
+  const pendingFocusPresetRef = useRef<string | null>(null);
+  const highlightTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
     if (editingId) {
@@ -231,18 +231,56 @@ export function AppsView({
     };
   }, [menuOpen, compactMenuRuleId]);
 
-  const sortedPresets = useMemo(() => {
-    return [...appPresets].sort((a, b) => {
-      const ia = PRESET_ORDER.indexOf(a.id);
-      const ib = PRESET_ORDER.indexOf(b.id);
-      return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib);
-    });
-  }, [appPresets]);
+  const sortedPresets = useMemo(() => sortPresets(appPresets), [appPresets]);
 
   const sortedRules = useMemo(
     () => [...appRules].sort((a, b) => a.priority - b.priority),
     [appRules],
   );
+
+  const focusRuleRow = (ruleId: string) => {
+    setHighlightedRuleId(ruleId);
+    if (highlightTimerRef.current !== null) {
+      window.clearTimeout(highlightTimerRef.current);
+    }
+    highlightTimerRef.current = window.setTimeout(() => {
+      setHighlightedRuleId((cur) => (cur === ruleId ? null : cur));
+      highlightTimerRef.current = null;
+    }, 1800);
+    window.requestAnimationFrame(() => {
+      ruleRowRefs.current.get(ruleId)?.scrollIntoView({
+        behavior: "smooth",
+        block: "nearest",
+      });
+    });
+  };
+
+  useEffect(() => {
+    return () => {
+      if (highlightTimerRef.current !== null) {
+        window.clearTimeout(highlightTimerRef.current);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    const pendingPreset = pendingFocusPresetRef.current;
+    if (!pendingPreset) return;
+    const match = sortedRules.find((r) => r.presetId === pendingPreset);
+    if (match) {
+      pendingFocusPresetRef.current = null;
+      focusRuleRow(match.id);
+    }
+  }, [sortedRules]);
+
+  const handlePresetTileClick = async (preset: AppPresetStatus, linkedRule?: AppProxyRule) => {
+    if (linkedRule) {
+      focusRuleRow(linkedRule.id);
+      return;
+    }
+    pendingFocusPresetRef.current = preset.id;
+    await onTogglePreset(preset.id, true, "follow");
+  };
 
   const missingByRule = useMemo(
     () => new Map(missingTargets.map((m) => [m.ruleId, m])),
@@ -342,33 +380,6 @@ export function AppsView({
     }
     return groups;
   }, [availableRegions, chains, dict, mainNode, nodes, regionNames]);
-
-  const resolvePresetTargetHint = (target: string): string | null => {
-    if (target === "direct" || target === "reject") return null;
-    if (target === "follow" || target === "main") {
-      if (mainNodeId?.startsWith("chain:")) {
-        return chains.find((c) => c.id === mainNodeId.slice(6))?.name ?? null;
-      }
-      if (!mainNode) return null;
-      return parseFlagText(mainNode.remark, mainNode.region).cleanText;
-    }
-    if (target.startsWith("chain:")) {
-      return chains.find((c) => c.id === target.slice(6))?.name ?? null;
-    }
-    if (target === "auto:ALL") {
-      return mainNode ? parseFlagText(mainNode.remark, mainNode.region).cleanText : null;
-    }
-    if (target.startsWith("auto:")) {
-      const code = target.slice(5).toUpperCase();
-      const candidate = nodes.find((n) => n.region.toUpperCase() === code);
-      return candidate ? parseFlagText(candidate.remark, candidate.region).cleanText : null;
-    }
-    if (target.startsWith("node:")) {
-      const found = nodes.find((n) => n.id === target.slice(5));
-      return found ? parseFlagText(found.remark, found.region).cleanText : null;
-    }
-    return null;
-  };
 
   // Quiet Recovery Banner fault detection (shared single-source-of-truth with Sidebar/TitleBar/Tray)
   const activeFaultKind = useMemo(
@@ -1223,111 +1234,98 @@ export function AppsView({
             </div>
           )}
 
-          {/* 3. 7-Card Preset App Wall (B10: items-start + full-width macOS external-child strip below) */}
+          {/* 3. Quick Preset Templates Strip (single-click add/locate; zero duplicate switches or selects) */}
           <div className="space-y-2.5">
-            <h2 className="text-[14px] font-semibold text-[var(--text-primary)]">
-              {dict.apps.presetsTitle}
-            </h2>
+            <div className="flex flex-wrap items-baseline justify-between gap-2">
+              <div className="flex flex-wrap items-baseline gap-2">
+                <h2 className="text-[14px] font-semibold text-[var(--text-primary)]">
+                  {dict.apps.presetsTitle}
+                </h2>
+                <span className="text-[11.5px] text-[var(--text-secondary)]">
+                  {dict.apps.presetsHint}
+                </span>
+              </div>
+            </div>
             <div
-              className="grid items-start gap-2.5"
-              style={{ gridTemplateColumns: "repeat(auto-fill, minmax(208px, 1fr))" }}
+              className="grid items-stretch gap-2"
+              style={{ gridTemplateColumns: "repeat(auto-fill, minmax(196px, 1fr))" }}
             >
               {sortedPresets.map((preset) => {
-                const missingWarn = preset.ruleId ? missingByRule.get(preset.ruleId) : undefined;
-                const statusLine =
-                  preset.runningCount === 1
-                    ? dict.apps.detectedRunningOne
-                    : preset.runningCount > 1
-                      ? dict.apps.detectedRunning.replace("{count}", String(preset.runningCount))
-                      : preset.installed
-                        ? dict.apps.installedIdle
-                        : preset.enabled
-                          ? dict.apps.notInstalledHint
-                          : dict.apps.notInstalled;
-                const resolvedHint = preset.enabled
-                  ? resolvePresetTargetHint(missingWarn ? "follow" : preset.target)
-                  : null;
+                const linkedRule = findLinkedPresetRule(preset, sortedRules);
+                const isAdded = Boolean(linkedRule);
+                const isPaused = Boolean(linkedRule && !linkedRule.enabled);
+                const isRunning = preset.runningCount > 0;
+                const statusShort = isRunning
+                  ? dict.apps.presetRunningShort.replace("{count}", String(preset.runningCount))
+                  : preset.installed
+                    ? dict.apps.presetInstalledShort
+                    : dict.apps.presetNotInstalledShort;
+                const tooltip = isAdded
+                  ? dict.apps.presetLocateHint
+                  : dict.apps.presetAddHint;
 
                 return (
-                  <div
+                  <button
                     key={preset.id}
-                    className="ui-card flex min-h-[104px] flex-col justify-between gap-2 p-3"
+                    type="button"
+                    onClick={() => void handlePresetTileClick(preset, linkedRule)}
+                    title={tooltip}
+                    className="apps-preset-tile flex min-h-[54px] items-center justify-between gap-2 px-2.5 py-2 text-left cursor-pointer"
                   >
-                    <div className="flex items-center justify-between gap-2">
-                      <div className="flex min-w-0 items-center gap-2">
-                        <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-[8px] border border-[var(--border-hairline)] bg-[var(--bg-subtle)] font-mono text-[11.5px] font-semibold text-[var(--text-primary)]">
-                          {presetMonogram(preset.name)}
-                        </span>
-                        <span
-                          className="truncate text-[13px] font-semibold text-[var(--text-primary)]"
-                          title={preset.name}
-                        >
+                    <div className="flex min-w-0 items-center gap-2">
+                      <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-[8px] border border-[var(--border-hairline)] bg-[var(--bg-subtle)] font-mono text-[11px] font-semibold text-[var(--text-primary)]">
+                        {presetMonogram(preset.name)}
+                      </span>
+                      <div className="min-w-0">
+                        <div className="truncate text-[12.5px] font-semibold text-[var(--text-primary)]">
                           {preset.name}
-                        </span>
-                      </div>
-                      <button
-                        type="button"
-                        role="switch"
-                        aria-checked={preset.enabled}
-                        aria-label={preset.name}
-                        onClick={() =>
-                          void onTogglePreset(preset.id, !preset.enabled, preset.target)
-                        }
-                        className="ui-switch"
-                      >
-                        <span className="ui-switch-knob" />
-                      </button>
-                    </div>
-
-                    <div
-                      className="truncate text-[11.5px] text-[var(--text-secondary)]"
-                      title={statusLine}
-                    >
-                      {statusLine}
-                    </div>
-
-                    <div className="space-y-1">
-                      <CustomSelect
-                        value={missingWarn ? "follow" : preset.target}
-                        groups={targetGroups}
-                        disabled={!preset.enabled}
-                        size="sm"
-                        className="w-full"
-                        onChange={(nextTarget) =>
-                          void onTogglePreset(preset.id, true, nextTarget)
-                        }
-                      />
-                      {resolvedHint && (
-                        <div
-                          className="truncate px-0.5 text-[11.5px] text-[var(--text-secondary)]"
-                          title={dict.apps.targetResolved.replace("{target}", resolvedHint)}
-                        >
-                          {dict.apps.targetResolved.replace("{target}", resolvedHint)}
                         </div>
-                      )}
+                        <div className="flex items-center gap-1.5 text-[11px] text-[var(--text-secondary)]">
+                          <span
+                            className="h-1.5 w-1.5 shrink-0 rounded-full"
+                            style={{
+                              backgroundColor: isRunning
+                                ? "var(--success-dot)"
+                                : preset.installed
+                                  ? "var(--text-tertiary)"
+                                  : "var(--border-strong)",
+                            }}
+                          />
+                          <span className="truncate num-tabular">{statusShort}</span>
+                        </div>
+                      </div>
                     </div>
 
-                    {missingWarn && (
-                      <div
-                        className="flex items-center gap-1.5 rounded-[6px] border px-2 py-1 text-[11.5px]"
-                        style={{
-                          borderColor: "var(--warning-border)",
-                          backgroundColor: "var(--warning-bg)",
-                          color: "var(--warning-text)",
-                        }}
-                      >
-                        <AlertTriangle className="h-3 w-3 shrink-0" strokeWidth={1.6} />
-                        <span className="truncate" title={dict.apps.targetFallback}>
-                          {dict.apps.targetFallback}
+                    {isAdded ? (
+                      isPaused ? (
+                        <span className="inline-flex shrink-0 items-center rounded-[6px] border border-[var(--border-strong)] bg-[var(--bg-subtle)] px-1.5 py-0.5 text-[11px] font-medium text-[var(--text-secondary)]">
+                          {dict.apps.presetPaused}
                         </span>
-                      </div>
+                      ) : (
+                        <span
+                          className="inline-flex shrink-0 items-center gap-1 rounded-[6px] border px-1.5 py-0.5 text-[11px] font-medium"
+                          style={{
+                            borderColor: "var(--success-border)",
+                            backgroundColor: "var(--success-bg)",
+                            color: "var(--success-text)",
+                          }}
+                        >
+                          <Check className="h-3 w-3 shrink-0" strokeWidth={2} />
+                          <span>{dict.apps.presetAdded}</span>
+                        </span>
+                      )
+                    ) : (
+                      <span className="inline-flex shrink-0 items-center gap-0.5 rounded-[6px] border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-1.5 py-0.5 text-[11px] font-medium text-[var(--text-primary)]">
+                        <Plus className="h-3 w-3 shrink-0" strokeWidth={1.8} />
+                        <span>{dict.apps.presetAdd}</span>
+                      </span>
                     )}
-                  </div>
+                  </button>
                 );
               })}
             </div>
 
-            {/* B10: Full-width macOS external-child inline bar (never stretches sibling preset cards) */}
+            {/* B10: Full-width macOS external-child inline bar (never stretches sibling preset tiles) */}
             {externalChildren.filter((a) => a.children.length > 0).length > 0 && (
               <div className="space-y-1.5">
                 {externalChildren
@@ -1376,11 +1374,21 @@ export function AppsView({
             )}
           </div>
 
-          {/* 4. Custom Rules Table (@container P1-P4, Zero Fixed min-width) */}
+          {/* 4. Unified App Rules Table (single source of truth for toggles, exits, and priority) */}
           <div className="space-y-2">
-            <h2 className="text-[14px] font-semibold text-[var(--text-primary)]">
-              {dict.apps.rulesTitle}
-            </h2>
+            <div className="flex flex-wrap items-baseline justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <h2 className="text-[14px] font-semibold text-[var(--text-primary)]">
+                  {dict.apps.rulesTitle}
+                </h2>
+                <span className="rounded-[6px] border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-1.5 py-0.5 font-mono text-[11px] font-medium num-tabular text-[var(--text-secondary)]">
+                  {sortedRules.length}
+                </span>
+                <span className="text-[11.5px] text-[var(--text-secondary)]">
+                  {dict.apps.rulesOrderHint}
+                </span>
+              </div>
+            </div>
 
             <div className="apps-rules-container ui-card overflow-hidden">
               {editingId === "__new__" && renderInlineEditor()}
@@ -1390,14 +1398,27 @@ export function AppsView({
                   <div className="text-[13.5px] font-medium text-[var(--text-primary)]">
                     {dict.apps.emptyRulesTitle}
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => void openPicker()}
-                    className="ui-btn-secondary h-8"
-                  >
-                    <ListPlus className="h-3.5 w-3.5 text-[var(--text-secondary)]" strokeWidth={1.5} />
-                    {dict.apps.btnPickRunning}
-                  </button>
+                  <div className="max-w-[360px] text-[12px] text-[var(--text-secondary)]">
+                    {dict.apps.emptyRulesDesc}
+                  </div>
+                  <div className="mt-1 flex flex-wrap items-center justify-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => void openPicker()}
+                      className="ui-btn-secondary h-8"
+                    >
+                      <ListPlus className="h-3.5 w-3.5 text-[var(--text-secondary)]" strokeWidth={1.5} />
+                      {dict.apps.btnPickRunning}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={openNewRuleEditor}
+                      className="ui-btn-primary h-8"
+                    >
+                      <Plus className="h-3.5 w-3.5" strokeWidth={1.7} />
+                      {dict.apps.btnNewRule}
+                    </button>
+                  </div>
                 </div>
               ) : (
                 <>
@@ -1415,16 +1436,22 @@ export function AppsView({
                   <div className="divide-y divide-[var(--border-hairline)]">
                     {sortedRules.map((rule, idx) => {
                       const isEditing = editingId === rule.id;
+                      const isHighlighted = highlightedRuleId === rule.id;
                       const missingWarn = missingByRule.get(rule.id);
-                      const summaryChips = [
-                        ...rule.processNames.slice(0, 2),
-                        ...(isMac
-                          ? rule.macBundlePaths.slice(0, 1)
-                          : rule.pathContains.slice(0, 1).map((p) => `path: ${p}`)),
-                      ];
+                      const { chips: summaryChips, extraProcessCount } = summarizeRuleChips(
+                        rule,
+                        isMac,
+                        2,
+                      );
 
                       return (
-                        <div key={rule.id}>
+                        <div
+                          key={rule.id}
+                          ref={(el) => {
+                            if (el) ruleRowRefs.current.set(rule.id, el);
+                            else ruleRowRefs.current.delete(rule.id);
+                          }}
+                        >
                           <div
                             draggable
                             tabIndex={0}
@@ -1451,7 +1478,9 @@ export function AppsView({
                                 void moveRule(idx, 1);
                               }
                             }}
-                            className="group apps-rules-grid min-h-[52px] px-4 py-2 text-[12.5px] transition-colors hover:bg-[var(--bg-hover)]"
+                            className={`group apps-rules-grid min-h-[52px] px-4 py-2 text-[12.5px] transition-colors hover:bg-[var(--bg-hover)] ${
+                              isHighlighted ? "apps-rule-highlight" : ""
+                            }`}
                           >
                             {/* Order / Drag */}
                             <div className="flex items-center gap-1 font-mono text-[11.5px] num-tabular text-[var(--text-secondary)]">
@@ -1463,7 +1492,7 @@ export function AppsView({
                             </div>
 
                             {/* Name + Match Summary Subline */}
-                            <div className="min-w-0">
+                            <div className={`min-w-0 ${rule.enabled ? "" : "opacity-60"}`}>
                               <div className="flex items-center gap-1.5">
                                 <span
                                   className="truncate font-medium text-[var(--text-primary)]"
@@ -1471,6 +1500,11 @@ export function AppsView({
                                 >
                                   {rule.name}
                                 </span>
+                                {rule.presetId && (
+                                  <span className="shrink-0 rounded-[5px] border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-1.5 py-0.5 text-[10.5px] font-medium text-[var(--text-secondary)]">
+                                    {dict.apps.presetBadge}
+                                  </span>
+                                )}
                                 {missingWarn && (
                                   <span
                                     title={dict.apps.targetFallback}
@@ -1495,6 +1529,14 @@ export function AppsView({
                                     {chip}
                                   </span>
                                 ))}
+                                {extraProcessCount > 0 && (
+                                  <span
+                                    title={rule.processNames.join(", ")}
+                                    className="rounded-[5px] border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-1.5 py-0.5 font-mono text-[11px] num-tabular text-[var(--text-secondary)]"
+                                  >
+                                    +{extraProcessCount}
+                                  </span>
+                                )}
                                 {rule.includeChildren && (
                                   <span className="rounded-[5px] bg-[var(--accent-soft)] px-1.5 py-0.5 font-mono text-[11.5px] text-[var(--text-secondary)]">
                                     {dict.apps.includeChildrenTag}

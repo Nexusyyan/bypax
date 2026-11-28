@@ -510,12 +510,14 @@ export const api = {
     query: string,
     page: number,
     pageSize: number,
+    sortBy?: string,
   ): Promise<ConnectionHistoryPage> {
-    if (!isTauriEnv()) return mockBackend.getConnectionHistory(query, page, pageSize);
+    if (!isTauriEnv()) return mockBackend.getConnectionHistory(query, page, pageSize, sortBy);
     return invoke<ConnectionHistoryPage>("get_connection_history", {
       query,
       page,
       pageSize,
+      sortBy: sortBy ?? null,
     });
   },
 

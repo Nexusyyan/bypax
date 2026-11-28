@@ -37,6 +37,17 @@ import {
   renameInGroupOrder,
   reorderGroupList,
 } from "./nodeGrouping";
+import {
+  findLinkedPresetRule,
+  sortPresets,
+  summarizeRuleChips,
+} from "../features/apps/presetHelpers";
+import {
+  activeSortDirection,
+  activeSortKey,
+  compareConnectionsBySort,
+  toggleConnectionSort,
+} from "../features/monitor/sortHelpers";
 
 function collectLeafKeys(obj: Record<string, unknown>, prefix = ""): string[] {
   const keys: string[] = [];
@@ -794,5 +805,94 @@ describe("Bypax frontend utilities, brand hygiene & i18n parity", () => {
       "Edge",
     ]);
     expect(renameInGroupOrder(["SelfHosted", "Mesh"], "SelfHosted", "Mesh")).toEqual(["Mesh"]);
+  });
+
+  it("orders app presets canonically, resolves linked rules, and counts overflow processes", () => {
+    const ordered = sortPresets([
+      { id: "steam" },
+      { id: "git" },
+      { id: "custom-x" },
+      { id: "antigravity" },
+      { id: "vscode" },
+    ]);
+    expect(ordered.map((p) => p.id)).toEqual([
+      "antigravity",
+      "vscode",
+      "git",
+      "steam",
+      "custom-x",
+    ]);
+
+    const rules = [
+      {
+        id: "preset-git",
+        name: "Git & SSH",
+        enabled: true,
+        priority: 10,
+        presetId: "git",
+        processNames: ["git.exe", "ssh.exe", "curl.exe", "pwsh.exe"],
+        pathPrefixes: [],
+        pathContains: ["\\Git\\"],
+        macBundlePaths: ["/Applications/Git.app"],
+        ignoredExternalChildren: [],
+        includeChildren: true,
+        domains: [],
+        dstCidrs: [],
+        dstPorts: [],
+        protocols: ["tcp"],
+        target: "follow",
+      },
+    ];
+
+    expect(findLinkedPresetRule({ id: "git", ruleId: null }, rules)?.id).toBe("preset-git");
+    expect(findLinkedPresetRule({ id: "steam", ruleId: null }, rules)).toBeUndefined();
+
+    const winSummary = summarizeRuleChips(rules[0], false, 2);
+    expect(winSummary.chips).toEqual(["git.exe", "ssh.exe", "path: \\Git\\"]);
+    expect(winSummary.extraProcessCount).toBe(2);
+
+    const macSummary = summarizeRuleChips(rules[0], true, 2);
+    expect(macSummary.chips).toEqual(["git.exe", "ssh.exe", "/Applications/Git.app"]);
+    expect(macSummary.extraProcessCount).toBe(2);
+  });
+
+  it("toggles and sorts monitor connections by traffic and timestamp cleanly", () => {
+    expect(toggleConnectionSort("traffic_desc", "traffic")).toBe("traffic_asc");
+    expect(toggleConnectionSort("traffic_asc", "traffic")).toBe("traffic_desc");
+    expect(toggleConnectionSort("time_desc", "traffic")).toBe("traffic_desc");
+    expect(toggleConnectionSort("traffic_desc", "time")).toBe("time_desc");
+    expect(toggleConnectionSort("time_desc", "time")).toBe("time_asc");
+
+    expect(activeSortKey("traffic_asc")).toBe("traffic");
+    expect(activeSortDirection("traffic_asc")).toBe("asc");
+    expect(activeSortKey("time_desc")).toBe("time");
+    expect(activeSortDirection("time_desc")).toBe("desc");
+
+    const sample = [
+      { id: "c1", totalBytes: 500, timestamp: "2026-11-29T01:00:00Z" },
+      { id: "c2", totalBytes: 5_000_000, timestamp: "2026-11-29T00:50:00Z" },
+      { id: "c3", totalBytes: 120_000, timestamp: "2026-11-29T01:10:00Z" },
+    ];
+
+    expect([...sample].sort((a, b) => compareConnectionsBySort(a, b, "traffic_desc")).map((x) => x.id)).toEqual([
+      "c2",
+      "c3",
+      "c1",
+    ]);
+    expect([...sample].sort((a, b) => compareConnectionsBySort(a, b, "traffic_asc")).map((x) => x.id)).toEqual([
+      "c1",
+      "c3",
+      "c2",
+    ]);
+    expect([...sample].sort((a, b) => compareConnectionsBySort(a, b, "time_desc")).map((x) => x.id)).toEqual([
+      "c3",
+      "c1",
+      "c2",
+    ]);
+    expect([...sample].sort((a, b) => compareConnectionsBySort(a, b, "time_asc")).map((x) => x.id)).toEqual([
+      "c2",
+      "c1",
+      "c3",
+    ]);
   });
 });
