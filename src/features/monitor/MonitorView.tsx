@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowDown,
   ArrowUp,
+  ArrowUpDown,
   ChevronLeft,
   ChevronRight,
   FolderOpen,
@@ -31,6 +32,14 @@ import {
   formatSpeed,
   humanizeLogMessage,
 } from "../../utils/nodes";
+import {
+  activeSortDirection,
+  activeSortKey,
+  compareConnectionsBySort,
+  toggleConnectionSort,
+  type ConnectionSortKey,
+  type ConnectionSortMode,
+} from "./sortHelpers";
 
 interface MonitorViewProps {
   dict: Dict;
@@ -52,6 +61,7 @@ interface MonitorViewProps {
     query: string,
     page: number,
     pageSize: number,
+    sortBy?: ConnectionSortMode,
   ) => Promise<ConnectionHistoryPage | null>;
   onFetchPlatforms: (range: string) => Promise<PlatformTrafficPayload | null>;
   onClearHistory: () => Promise<void>;
@@ -122,6 +132,8 @@ export function MonitorView({
     }
   }, [requestedSubTab, requestedSubTabNonce]);
   const [sourceFilter, setSourceFilter] = useState<SourceFilter>("all");
+  const [activeSort, setActiveSort] = useState<ConnectionSortMode>("traffic_desc");
+  const [historySort, setHistorySort] = useState<ConnectionSortMode>("time_desc");
   const [logFilter, setLogFilter] = useState<LogLevelFilter>("ALL");
   const [platformRange, setPlatformRange] = useState<RangeFilter>("today");
   const [query, setQuery] = useState("");
@@ -178,13 +190,13 @@ export function MonitorView({
 
   useEffect(() => {
     setPage(1);
-  }, [subTab, sourceFilter, query, logFilter, platformRange, pageSize]);
+  }, [subTab, sourceFilter, activeSort, historySort, query, logFilter, platformRange, pageSize]);
 
   useEffect(() => {
     if (subTab !== "history") return;
     let alive = true;
     const load = async () => {
-      const data = await onFetchHistory(query, page, pageSize);
+      const data = await onFetchHistory(query, page, pageSize, historySort);
       if (alive && data) setHistoryData(data);
     };
     void load();
@@ -193,7 +205,7 @@ export function MonitorView({
       alive = false;
       window.clearInterval(timer);
     };
-  }, [subTab, query, page, pageSize, onFetchHistory]);
+  }, [subTab, query, page, pageSize, historySort, onFetchHistory]);
 
   useEffect(() => {
     if (subTab !== "platforms") return;
@@ -311,14 +323,16 @@ export function MonitorView({
           totalBytes,
         };
       })
-      .sort(
-        (a, b) =>
-          b.totalBytes - a.totalBytes ||
-          b.conn.start.localeCompare(a.conn.start) ||
-          a.conn.id.localeCompare(b.conn.id),
+      .sort((a, b) =>
+        compareConnectionsBySort(
+          { id: a.conn.id, totalBytes: a.totalBytes, timestamp: a.conn.start },
+          { id: b.conn.id, totalBytes: b.totalBytes, timestamp: b.conn.start },
+          activeSort,
+        ),
       );
   }, [
     connections,
+    activeSort,
     dict,
     rules,
     extraPorts,
@@ -474,7 +488,7 @@ export function MonitorView({
             <canvas
               ref={canvasRef}
               height={54}
-              className="w-full rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-subtle)]"
+              className="h-[54px] w-full rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-subtle)]"
             />
           </div>
 
@@ -594,6 +608,67 @@ export function MonitorView({
               ))}
             </div>
           )}
+
+          {/* Traffic / Time Sort Pills for Active & History Connections */}
+          {(subTab === "conns" || subTab === "history") && (() => {
+            const currentSort = subTab === "conns" ? activeSort : historySort;
+            const currentKey = activeSortKey(currentSort);
+            const currentDir = activeSortDirection(currentSort);
+            const onPickSort = (key: ConnectionSortKey) => {
+              if (subTab === "conns") {
+                setActiveSort((prev) => toggleConnectionSort(prev, key));
+              } else {
+                setHistorySort((prev) => toggleConnectionSort(prev, key));
+              }
+            };
+            const options: ReadonlyArray<{
+              key: ConnectionSortKey;
+              label: string;
+              tooltip: string;
+            }> = [
+              {
+                key: "traffic",
+                label: dict.monitor.sortByTraffic,
+                tooltip: dict.monitor.sortTrafficTooltip,
+              },
+              {
+                key: "time",
+                label: dict.monitor.sortByTime,
+                tooltip: dict.monitor.sortTimeTooltip,
+              },
+            ];
+            return (
+              <div className="inline-flex items-center gap-0.5 rounded-[8px] border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-0.5 text-[11px]">
+                {options.map((opt) => {
+                  const isActive = currentKey === opt.key;
+                  return (
+                    <button
+                      key={opt.key}
+                      type="button"
+                      title={opt.tooltip}
+                      onClick={() => onPickSort(opt.key)}
+                      className={`inline-flex items-center gap-1 rounded-[6px] px-2 py-0.5 font-medium transition-colors cursor-pointer ${
+                        isActive
+                          ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-[var(--shadow-sm)]"
+                          : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                      }`}
+                    >
+                      <span>{opt.label}</span>
+                      {isActive ? (
+                        currentDir === "desc" ? (
+                          <ArrowDown className="h-3 w-3 shrink-0" strokeWidth={1.7} />
+                        ) : (
+                          <ArrowUp className="h-3 w-3 shrink-0" strokeWidth={1.7} />
+                        )
+                      ) : (
+                        <ArrowUpDown className="h-3 w-3 shrink-0 opacity-60" strokeWidth={1.5} />
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+            );
+          })()}
 
           {subTab === "platforms" && (
             <div className="inline-flex items-center gap-0.5 rounded-[8px] border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-0.5 text-[11px]">
@@ -736,7 +811,29 @@ export function MonitorView({
                 <div>{dict.monitor.colSource}</div>
                 <div className="mon-col-rule">{dict.monitor.colRule}</div>
                 <div className="mon-col-exit">{dict.monitor.colExit}</div>
-                <div className="text-right">{dict.monitor.colTraffic}</div>
+                <div className="flex justify-end">
+                  <button
+                    type="button"
+                    title={dict.monitor.sortTrafficTooltip}
+                    onClick={() => setActiveSort((prev) => toggleConnectionSort(prev, "traffic"))}
+                    className={`inline-flex items-center gap-1 font-medium transition-colors cursor-pointer ${
+                      activeSortKey(activeSort) === "traffic"
+                        ? "text-[var(--text-primary)]"
+                        : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                    }`}
+                  >
+                    <span>{dict.monitor.colTraffic}</span>
+                    {activeSortKey(activeSort) === "traffic" ? (
+                      activeSortDirection(activeSort) === "desc" ? (
+                        <ArrowDown className="h-3 w-3 shrink-0" strokeWidth={1.7} />
+                      ) : (
+                        <ArrowUp className="h-3 w-3 shrink-0" strokeWidth={1.7} />
+                      )
+                    ) : (
+                      <ArrowUpDown className="h-3 w-3 shrink-0 opacity-60" strokeWidth={1.5} />
+                    )}
+                  </button>
+                </div>
                 <div />
               </div>
 
@@ -897,18 +994,63 @@ export function MonitorView({
           ) : (
             <div>
               <div className="monitor-hist-grid sticky top-0 z-10 border-b border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-4 py-2 text-[11.5px] font-medium text-[var(--text-secondary)] lg:px-5">
-                <div className="mon-hist-time">{dict.monitor.colClosedAt}</div>
+                <div className="mon-hist-time">
+                  <button
+                    type="button"
+                    title={dict.monitor.sortTimeTooltip}
+                    onClick={() => setHistorySort((prev) => toggleConnectionSort(prev, "time"))}
+                    className={`inline-flex items-center gap-1 font-medium transition-colors cursor-pointer ${
+                      activeSortKey(historySort) === "time"
+                        ? "text-[var(--text-primary)]"
+                        : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                    }`}
+                  >
+                    <span>{dict.monitor.colClosedAt}</span>
+                    {activeSortKey(historySort) === "time" ? (
+                      activeSortDirection(historySort) === "desc" ? (
+                        <ArrowDown className="h-3 w-3 shrink-0" strokeWidth={1.7} />
+                      ) : (
+                        <ArrowUp className="h-3 w-3 shrink-0" strokeWidth={1.7} />
+                      )
+                    ) : (
+                      <ArrowUpDown className="h-3 w-3 shrink-0 opacity-60" strokeWidth={1.5} />
+                    )}
+                  </button>
+                </div>
                 <div>{dict.monitor.colPlatform}</div>
                 <div>{dict.monitor.colDest}</div>
                 <div>{dict.monitor.colProcess}</div>
                 <div className="mon-hist-exit">{dict.monitor.colExit}</div>
-                <div className="text-right">{dict.monitor.colTraffic}</div>
+                <div className="flex justify-end">
+                  <button
+                    type="button"
+                    title={dict.monitor.sortTrafficTooltip}
+                    onClick={() => setHistorySort((prev) => toggleConnectionSort(prev, "traffic"))}
+                    className={`inline-flex items-center gap-1 font-medium transition-colors cursor-pointer ${
+                      activeSortKey(historySort) === "traffic"
+                        ? "text-[var(--text-primary)]"
+                        : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                    }`}
+                  >
+                    <span>{dict.monitor.colTraffic}</span>
+                    {activeSortKey(historySort) === "traffic" ? (
+                      activeSortDirection(historySort) === "desc" ? (
+                        <ArrowDown className="h-3 w-3 shrink-0" strokeWidth={1.7} />
+                      ) : (
+                        <ArrowUp className="h-3 w-3 shrink-0" strokeWidth={1.7} />
+                      )
+                    ) : (
+                      <ArrowUpDown className="h-3 w-3 shrink-0 opacity-60" strokeWidth={1.5} />
+                    )}
+                  </button>
+                </div>
               </div>
               <div className="divide-y divide-[var(--border-hairline)] text-[12px]">
                 {historyData.items.map((rec) => {
                   const exitInfo = formatConnectionExit(rec.chain, nodeById, exitLabels, chains);
                   const total = rec.uploadBytes + rec.downloadBytes;
                   const proc = rec.process === "Local App" ? dict.monitor.localApp : rec.process;
+                  const trafficTooltip = `${dict.monitor.uploadShort}: ${formatBytes(rec.uploadBytes)} | ${dict.monitor.downloadShort}: ${formatBytes(rec.downloadBytes)}`;
                   return (
                     <div
                       key={rec.id}
@@ -937,7 +1079,10 @@ export function MonitorView({
                       <div className="mon-hist-exit min-w-0 truncate text-[var(--text-secondary)]">
                         {exitInfo.label}
                       </div>
-                      <div className="text-right font-mono text-[11.5px] num-tabular text-[var(--text-primary)]">
+                      <div
+                        className="text-right font-mono text-[11.5px] num-tabular text-[var(--text-primary)]"
+                        title={trafficTooltip}
+                      >
                         {formatBytes(total)}
                       </div>
                     </div>

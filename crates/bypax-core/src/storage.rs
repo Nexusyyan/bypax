@@ -1206,10 +1206,26 @@ impl Store {
         page: usize,
         page_size: usize,
     ) -> Result<(Vec<ConnectionHistoryRecord>, usize)> {
+        self.query_connection_history_sorted(query, page, page_size, None)
+    }
+
+    pub fn query_connection_history_sorted(
+        &self,
+        query: &str,
+        page: usize,
+        page_size: usize,
+        sort_by: Option<&str>,
+    ) -> Result<(Vec<ConnectionHistoryRecord>, usize)> {
         let safe_size = page_size.clamp(10, 200) as i64;
         let safe_page = page.max(1) as i64;
         let offset = (safe_page - 1) * safe_size;
         let q = query.trim().to_ascii_lowercase();
+        let order_clause = match sort_by.unwrap_or("time_desc") {
+            "traffic_desc" => "(upload_bytes + download_bytes) DESC, closed_at DESC, id DESC",
+            "traffic_asc" => "(upload_bytes + download_bytes) ASC, closed_at DESC, id DESC",
+            "time_asc" => "closed_at ASC, id ASC",
+            _ => "closed_at DESC, id DESC",
+        };
 
         let (total, rows_vec) = if q.is_empty() {
             let total: i64 = self.conn.query_row(
@@ -1217,13 +1233,15 @@ impl Store {
                 [],
                 |r| r.get(0),
             )?;
-            let mut stmt = self.conn.prepare(
+            let sql = format!(
                 "SELECT id, process, destination, host, platform, inbound, rule, chain_json,
                         upload_bytes, download_bytes, started_at, closed_at
                  FROM connection_history
-                 ORDER BY closed_at DESC
+                 ORDER BY {}
                  LIMIT ?1 OFFSET ?2",
-            )?;
+                order_clause
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
             let mapped = stmt.query_map(params![safe_size, offset], map_history_row)?;
             let mut items = Vec::new();
             for r in mapped {
@@ -1242,7 +1260,7 @@ impl Store {
                 params![&like],
                 |r| r.get(0),
             )?;
-            let mut stmt = self.conn.prepare(
+            let sql = format!(
                 "SELECT id, process, destination, host, platform, inbound, rule, chain_json,
                         upload_bytes, download_bytes, started_at, closed_at
                  FROM connection_history
@@ -1251,9 +1269,11 @@ impl Store {
                     OR LOWER(platform) LIKE ?1
                     OR LOWER(rule) LIKE ?1
                     OR LOWER(chain_json) LIKE ?1
-                 ORDER BY closed_at DESC
+                 ORDER BY {}
                  LIMIT ?2 OFFSET ?3",
-            )?;
+                order_clause
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
             let mapped = stmt.query_map(params![&like, safe_size, offset], map_history_row)?;
             let mut items = Vec::new();
             for r in mapped {
@@ -1640,4 +1660,76 @@ pub fn rule_preset_catalog() -> Vec<RulePresetSpec> {
         mk("r-steam", "gaming", "Steam", "geosite-steam", "geosite-steam", "main", 39),
         mk("r-paypal", "tech", "PayPal", "geosite-paypal", "geosite-paypal", "main", 39),
     ]
+}
+
+#[cfg(test)]
+mod connection_history_sort_tests {
+    use super::*;
+
+    fn mk_rec(id: &str, host: &str, up: u64, down: u64, closed_at: &str) -> ConnectionHistoryRecord {
+        let platform = if host.contains("openai") {
+            "OpenAI"
+        } else {
+            "GitHub"
+        };
+        ConnectionHistoryRecord {
+            id: id.to_string(),
+            process: "pwsh.exe".to_string(),
+            destination: format!("{host}:443"),
+            host: host.to_string(),
+            platform: platform.to_string(),
+            inbound: "app-proxy-in".to_string(),
+            rule: "Terminal".to_string(),
+            chain: vec!["main-exit".to_string()],
+            upload_bytes: up,
+            download_bytes: down,
+            started_at: closed_at.to_string(),
+            closed_at: closed_at.to_string(),
+        }
+    }
+
+    #[test]
+    fn query_connection_history_supports_traffic_and_time_sorting_with_filter() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut store = Store::open(&dir.path().join("test-sort.db")).expect("open store");
+        store
+            .insert_connection_history(&[
+                mk_rec("h1", "github.com", 100, 400, "2026-11-29T01:00:00Z"),
+                mk_rec("h2", "api.openai.com", 50_000, 950_000, "2026-11-29T00:50:00Z"),
+                mk_rec("h3", "github.com", 10_000, 90_000, "2026-11-29T01:10:00Z"),
+            ])
+            .expect("insert history");
+
+        let (by_traffic_desc, total) = store
+            .query_connection_history_sorted("", 1, 25, Some("traffic_desc"))
+            .expect("traffic_desc");
+        assert_eq!(total, 3);
+        let ids_desc: Vec<&str> = by_traffic_desc.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids_desc, vec!["h2", "h3", "h1"]);
+
+        let (by_traffic_asc, _) = store
+            .query_connection_history_sorted("", 1, 25, Some("traffic_asc"))
+            .expect("traffic_asc");
+        let ids_asc: Vec<&str> = by_traffic_asc.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids_asc, vec!["h1", "h3", "h2"]);
+
+        let (by_time_desc, _) = store
+            .query_connection_history_sorted("", 1, 25, Some("time_desc"))
+            .expect("time_desc");
+        let ids_tdesc: Vec<&str> = by_time_desc.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids_tdesc, vec!["h3", "h1", "h2"]);
+
+        let (by_time_asc, _) = store
+            .query_connection_history_sorted("", 1, 25, Some("time_asc"))
+            .expect("time_asc");
+        let ids_tasc: Vec<&str> = by_time_asc.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids_tasc, vec!["h2", "h1", "h3"]);
+
+        let (filtered_desc, ftotal) = store
+            .query_connection_history_sorted("github", 1, 25, Some("traffic_desc"))
+            .expect("filtered traffic_desc");
+        assert_eq!(ftotal, 2);
+        let ids_f: Vec<&str> = filtered_desc.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids_f, vec!["h3", "h1"]);
+    }
 }

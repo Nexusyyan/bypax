@@ -159,11 +159,11 @@ const PRESET_CATALOG: Array<{
     detectedPaths: ["C:\\Users\\demo\\AppData\\Local\\Programs\\Microsoft VS Code\\Code.exe"],
   },
   {
-    id: "git-ssh",
+    id: "git",
     name: "Git & SSH",
     category: "dev",
     description: "Git CLI, OpenSSH client, and credential helpers",
-    processNames: ["git.exe", "git-remote-https.exe", "ssh.exe"],
+    processNames: ["git.exe", "git-remote-https.exe", "ssh.exe", "curl.exe"],
     pathContains: ["\\Git\\"],
     macBundlePaths: ["/usr/bin/git", "/usr/bin/ssh"],
     installed: true,
@@ -795,7 +795,7 @@ function ensureInit(): void {
           {
             id: "app-discord",
             name: "Discord",
-            enabled: true,
+            enabled: false,
             priority: 3,
             presetId: "discord",
             processNames: ["Discord.exe"],
@@ -809,6 +809,31 @@ function ensureInit(): void {
             dstPorts: [],
             protocols: ["tcp", "udp"],
             target: "auto:US",
+          },
+          {
+            id: "custom-terminal-git-ssh",
+            name: "Terminal & Git / SSH",
+            enabled: true,
+            priority: 4,
+            presetId: null,
+            processNames: [
+              "pwsh.exe",
+              "git.exe",
+              "ssh.exe",
+              "powershell.exe",
+              "cmd.exe",
+              "curl.exe",
+            ],
+            pathPrefixes: [],
+            pathContains: [],
+            macBundlePaths: [],
+            ignoredExternalChildren: [],
+            includeChildren: true,
+            domains: [],
+            dstCidrs: [],
+            dstPorts: [],
+            protocols: ["tcp", "udp"],
+            target: "follow",
           },
         ];
 
@@ -1875,11 +1900,16 @@ export const mockBackend = {
     };
   },
 
-  getConnectionHistory(query: string, page: number, pageSize: number): ConnectionHistoryPage {
+  getConnectionHistory(
+    query: string,
+    page: number,
+    pageSize: number,
+    sortBy = "time_desc",
+  ): ConnectionHistoryPage {
     ensureInit();
-    const items = store.connections
-      .filter((c) => !query || c.destination.toLowerCase().includes(query.toLowerCase()))
-      .map((c) => ({
+    const q = query.trim().toLowerCase();
+    const allItems = store.connections
+      .map((c, idx) => ({
         id: `hist-${c.id}`,
         process: c.ancestorApp ? `${c.ancestorApp} > ${c.process}` : c.process || "App Proxy",
         destination: c.destination,
@@ -1895,9 +1925,34 @@ export const mockBackend = {
         uploadBytes: c.uploadBytes,
         downloadBytes: c.downloadBytes,
         startedAt: c.start,
-        closedAt: c.start,
-      }));
-    return { items, total: items.length, page, pageSize };
+        closedAt: new Date(Date.parse(c.start) + (idx + 1) * 18_000).toISOString(),
+      }))
+      .filter(
+        (rec) =>
+          !q ||
+          rec.process.toLowerCase().includes(q) ||
+          rec.destination.toLowerCase().includes(q) ||
+          rec.platform.toLowerCase().includes(q) ||
+          rec.rule.toLowerCase().includes(q),
+      )
+      .sort((a, b) => {
+        const ta = a.uploadBytes + a.downloadBytes;
+        const tb = b.uploadBytes + b.downloadBytes;
+        if (sortBy === "traffic_desc") {
+          return tb - ta || b.closedAt.localeCompare(a.closedAt) || a.id.localeCompare(b.id);
+        }
+        if (sortBy === "traffic_asc") {
+          return ta - tb || b.closedAt.localeCompare(a.closedAt) || a.id.localeCompare(b.id);
+        }
+        if (sortBy === "time_asc") {
+          return a.closedAt.localeCompare(b.closedAt) || a.id.localeCompare(b.id);
+        }
+        return b.closedAt.localeCompare(a.closedAt) || a.id.localeCompare(b.id);
+      });
+    const safePage = Math.max(1, page);
+    const safeSize = Math.max(1, pageSize);
+    const items = allItems.slice((safePage - 1) * safeSize, safePage * safeSize);
+    return { items, total: allItems.length, page: safePage, pageSize: safeSize };
   },
 
   getPlatformTraffic(): PlatformTrafficPayload {

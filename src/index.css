@@ -632,7 +632,29 @@
     }
   }
 
-  /* AppsView Custom Rules @container */
+  /* AppsView Quick Preset Tiles & Single-Source Rules @container */
+  .apps-preset-tile {
+    border: 1px solid var(--border-hairline);
+    border-radius: 11px;
+    background-color: var(--bg-surface);
+    box-shadow: var(--shadow-sm);
+    transition:
+      border-color 150ms ease-out,
+      background-color 150ms ease-out;
+  }
+  .apps-preset-tile:hover {
+    border-color: var(--border-strong);
+    background-color: var(--bg-subtle);
+  }
+  .apps-preset-tile:focus-visible {
+    outline: 2px solid var(--border-focus);
+    outline-offset: 2px;
+  }
+  .apps-rule-highlight {
+    background-color: var(--accent-soft) !important;
+    box-shadow: inset 2px 0 0 var(--accent-focus);
+  }
+
   .apps-rules-container {
     container-type: inline-size;
     container-name: apps-rules;

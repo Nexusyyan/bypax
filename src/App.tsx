@@ -1122,13 +1122,16 @@ export default function App() {
     }
   }, []);
 
-  const handleFetchHistory = useCallback(async (q: string, p: number, sz: number) => {
-    try {
-      return await api.getConnectionHistory(q, p, sz);
-    } catch {
-      return null;
-    }
-  }, []);
+  const handleFetchHistory = useCallback(
+    async (q: string, p: number, sz: number, sortBy?: string) => {
+      try {
+        return await api.getConnectionHistory(q, p, sz, sortBy);
+      } catch {
+        return null;
+      }
+    },
+    [],
+  );
 
   const handleFetchPlatforms = useCallback(async (range: string) => {
     try {
@@ -1366,22 +1369,8 @@ export default function App() {
       const nextPresets = await api.listAppPresets();
       setAppPresets(nextPresets);
       const presetName = nextPresets.find((p) => p.id === presetId)?.name ?? presetId;
-      if (enabled && target) {
-        const targetLabel =
-          target === "follow"
-            ? dict.apps.targetFollow
-            : target === "main"
-              ? dict.apps.targetMain
-              : target === "direct"
-                ? dict.apps.targetDirect
-                : target === "reject"
-                  ? dict.apps.targetReject
-                  : target;
-        pushToast(
-          dict.apps.toastPresetUpdated
-            .replace("{name}", presetName)
-            .replace("{target}", targetLabel),
-        );
+      if (enabled) {
+        pushToast(dict.apps.toastPresetAdded.replace("{name}", presetName));
       }
     } catch (err) {
       pushToast(String(err), "err");

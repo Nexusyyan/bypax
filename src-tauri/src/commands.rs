@@ -2639,6 +2639,7 @@ pub fn get_connection_history(
     query: String,
     page: usize,
     page_size: usize,
+    sort_by: Option<String>,
 ) -> Result<ConnectionHistoryPage, String> {
     let store = state
         .store
@@ -2647,7 +2648,7 @@ pub fn get_connection_history(
     let safe_page = page.max(1);
     let safe_size = page_size.clamp(10, 200);
     let (items, total) = store
-        .query_connection_history(&query, safe_page, safe_size)
+        .query_connection_history_sorted(&query, safe_page, safe_size, sort_by.as_deref())
         .map_err(|e| e.to_string())?;
     Ok(ConnectionHistoryPage {
         items,
