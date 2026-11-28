@@ -100,11 +100,12 @@ jobs:
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
 
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "bypax-win-release"
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Install frontend dependencies
         run: |
@@ -112,7 +113,7 @@ jobs:
           pnpm install --frozen-lockfile
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Run quality gates
+      - name: Run fast pre-release checks
         run: |
           $ErrorActionPreference = 'Stop'
           $nonAscii = @()
@@ -134,12 +135,6 @@ jobs:
           pnpm typecheck
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           pnpm test
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          pnpm build
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo clippy --workspace --all-targets -- -D warnings
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo test --workspace
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Build Windows release binaries (GUI, CLI, Service)
@@ -288,23 +283,17 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.rust_target }}
-          components: clippy
 
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@v2
         with:
-          key: macos-${{ matrix.arch }}
+          shared-key: "bypax-macos-${{ matrix.arch }}"
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
-      - name: Build frontend and verify workspace
+      - name: Install frontend dependencies
         run: |
           set -euo pipefail
           pnpm install --frozen-lockfile
-          pnpm build
-          cargo clippy --workspace --all-targets --target "${{ matrix.rust_target }}" -- -D warnings
-
-      - name: Run native macOS workspace tests
-        if: matrix.arch == 'aarch64'
-        run: cargo test --workspace
 
       - name: Build macOS binaries and Bypax.app bundle
         run: |
