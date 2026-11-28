@@ -99,6 +99,10 @@ pub struct NodeIR {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub socks_version: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http_path: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub http_headers: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub method: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub flow: Option<String>,
@@ -169,6 +173,8 @@ impl NodeIR {
             username: None,
             password: None,
             socks_version: None,
+            http_path: None,
+            http_headers: BTreeMap::new(),
             method: None,
             flow: None,
             alter_id: None,
@@ -486,6 +492,12 @@ pub struct SubscriptionGroup {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_updated: Option<String>,
     pub node_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_rule: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_agent: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

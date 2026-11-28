@@ -26,6 +26,7 @@ export type NavTab =
   | "settings";
 export type Locale = "zh-CN" | "en";
 export type ThemeMode = "system" | "light" | "dark";
+export type NodeSubGroupMode = "none" | "machine" | "server" | "region" | "protocol" | "custom";
 
 export interface TlsConfig {
   enabled: boolean;
@@ -57,6 +58,8 @@ export interface NodeIR {
   username?: string;
   password?: string;
   socksVersion?: string;
+  httpPath?: string;
+  httpHeaders?: Record<string, string>;
   method?: string;
   flow?: string;
   alterId?: number;
@@ -110,6 +113,17 @@ export interface SubscriptionGroup {
   autoUpdateHours: number;
   lastUpdated?: string | null;
   nodeCount: number;
+  groupBy?: NodeSubGroupMode | string | null;
+  groupRule?: string | null;
+  userAgent?: string | null;
+}
+
+export interface BatchAssignRoutingPayload {
+  mainNodeId?: string;
+  dnsRemoteDetour?: string;
+  routingRules?: SimpleRoutingRule[];
+  appRules?: AppProxyRule[];
+  inboundPorts?: InboundPort[];
 }
 
 export interface InboundPort {
@@ -701,6 +715,7 @@ export interface LiveMonitorPayload {
 export interface ImportSummary {
   nodes: NodeIR[];
   skipped: number;
+  warnings?: string[];
 }
 
 export interface SelectNodeResult {

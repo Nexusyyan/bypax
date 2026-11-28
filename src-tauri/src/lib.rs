@@ -427,7 +427,13 @@ pub fn run() {
                             continue;
                         }
                         let proxy_port = state.active_local_proxy_port();
-                        let ua = format!("Bypax/{}", CURRENT_APP_VERSION);
+                        let ua = sub
+                            .user_agent
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(|s| s.to_string())
+                            .unwrap_or_else(|| format!("Bypax/{} sing-box", CURRENT_APP_VERSION));
                         let Ok((body, via)) =
                             fetch_text_via_channels(&sub.url, proxy_port, Some(&ua), None, 20)
                                 .await
@@ -577,8 +583,10 @@ pub fn run() {
             commands::import_nodes,
             commands::import_subscription,
             commands::refresh_subscription,
+            commands::update_subscription,
             commands::delete_subscription,
             commands::save_node,
+            commands::batch_assign_routing,
             commands::delete_node,
             commands::select_main_node,
             commands::set_route_mode,

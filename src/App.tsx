@@ -27,6 +27,7 @@ import type {
   AppSettings,
   AppUpdateCheckReport,
   AppUpdateState,
+  BatchAssignRoutingPayload,
   CaptureMode,
   CliIntegrationInfo,
   CompileOutput,
@@ -36,6 +37,7 @@ import type {
   CoreUpdateCheckReport,
   DriverProbeDto,
   ExternalChildAlert,
+  ImportSummary,
   InboundPort,
   LatencyProgressEvent,
   Locale,
@@ -841,23 +843,59 @@ export default function App() {
     }
   };
 
-  const handleImportPayload = async (payload: string, groupName: string) => {
+  const handleImportPayload = async (
+    payload: string,
+    groupName: string,
+  ): Promise<ImportSummary> => {
     try {
       const res = await api.importNodes(payload, groupName);
-      await reloadBootstrap();
-      pushToast(`${dict.toast.imported} (${res.nodes.length})`);
+      if (res.nodes.length > 0) {
+        await reloadBootstrap();
+        if (res.skipped > 0) {
+          pushToast(
+            dict.nodes.importPartialWarn
+              .replace("{count}", String(res.nodes.length))
+              .replace("{skipped}", String(res.skipped)),
+            "warn",
+          );
+        } else {
+          pushToast(`${dict.toast.imported} (${res.nodes.length})`);
+        }
+      } else {
+        pushToast(dict.nodes.importZeroError, "err");
+      }
+      return res;
     } catch (err) {
       pushToast(String(err), "err");
+      throw err;
     }
   };
 
-  const handleImportSubscription = async (name: string, url: string) => {
+  const handleSaveNode = async (node: NodeIR): Promise<NodeIR> => {
     try {
-      const sub = await api.importSubscription(name, url);
+      const saved = await api.saveNode(node);
+      await reloadBootstrap();
+      pushToast(`${dict.toast.nodeSaved}: ${saved.remark}`);
+      return saved;
+    } catch (err) {
+      pushToast(String(err), "err");
+      throw err;
+    }
+  };
+
+  const handleImportSubscription = async (
+    name: string,
+    url: string,
+    autoUpdateHours?: number,
+    userAgent?: string,
+  ) => {
+    try {
+      const sub = await api.importSubscription(name, url, autoUpdateHours, userAgent);
       await reloadBootstrap();
       pushToast(`${dict.toast.subSynced}: ${sub.name} (${sub.nodeCount})`);
     } catch (err) {
       pushToast(String(err), "err");
+      throw err;
     }
   };
 
@@ -867,12 +905,64 @@ export default function App() {
     pushToast(`${dict.toast.subSynced}: ${sub.name} (${sub.nodeCount})`);
   };
 
-  const handleDeleteSubscription = async (id: string) => {
+  const handleUpdateSubscription = async (
+    sub: SubscriptionGroup,
+    refreshNow = false,
+    silent = false,
+  ) => {
     try {
-      await api.deleteSubscription(id);
+      const updated = await api.updateSubscription(sub, refreshNow);
+      await reloadBootstrap();
+      if (!silent) {
+        pushToast(
+          refreshNow
+            ? `${dict.toast.subSynced}: ${updated.name} (${updated.nodeCount})`
+            : `${dict.toast.subUpdated}: ${updated.name}`,
+        );
+      }
+    } catch (err) {
+      pushToast(String(err), "err");
+      throw err;
+    }
+  };
+
+  const handleDeleteSubscription = async (id: string, deleteNodes = false) => {
+    try {
+      await api.deleteSubscription(id, deleteNodes);
       await reloadBootstrap();
     } catch (err) {
       pushToast(String(err), "err");
+    }
+  };
+
+  const handleBatchAssignRouting = async (payload: BatchAssignRoutingPayload) => {
+    try {
+      const nextCompiled = await api.batchAssignRouting(payload);
+      setCompiled(nextCompiled);
+      await reloadBootstrap();
+      pushToast(dict.toast.routingAssigned);
+    } catch (err) {
+      pushToast(String(err), "err");
+      throw err;
+    }
+  };
+
+  const handleBatchSaveRules = async (updatedRules: SimpleRoutingRule[]) => {
+    if (updatedRules.length === 0) return;
+    setRules((prev) => {
+      const byId = new Map(updatedRules.map((r) => [r.id, r]));
+      return prev
+        .map((r) => byId.get(r.id) ?? r)
+        .slice()
+        .sort((a, b) => a.priority - b.priority);
+    });
+    try {
+      const nextCompiled = await api.batchAssignRouting({ routingRules: updatedRules });
+      setCompiled(nextCompiled);
+      pushToast(dict.toast.routingAssigned);
+    } catch (err) {
+      pushToast(String(err), "err");
+      void reloadBootstrap();
     }
   };
 
@@ -1489,7 +1579,10 @@ export default function App() {
               chains={chains}
               subscriptions={subscriptions}
               rules={rules}
+              appRules={appRules}
+              extraPorts={extraPorts}
               mainNodeId={settings.mainNodeId}
+              dnsRemoteDetour={settings.dnsRemoteDetour}
               testingLatency={testingLatency}
               testingChainId={testingChainId}
               testProgress={testProgress}
@@ -1503,6 +1596,7 @@ export default function App() {
               onDownloadCore={handleDownloadCore}
               onImportCoreBinary={handleImportCoreBinary}
               onSelectMainNode={(id) => void handleSelectMainNode(id)}
+              onSaveNode={handleSaveNode}
               onDeleteNode={(id) => void handleDeleteNode(id)}
               onDeleteChain={(id) => void handleDeleteChain(id)}
               onEditChain={(id) => {
@@ -1515,7 +1609,9 @@ export default function App() {
               onImportPayload={handleImportPayload}
               onImportSubscription={handleImportSubscription}
               onRefreshSubscription={handleRefreshSubscription}
+              onUpdateSubscription={handleUpdateSubscription}
               onDeleteSubscription={handleDeleteSubscription}
+              onBatchAssignRouting={handleBatchAssignRouting}
             />
           )}
 
@@ -1591,6 +1687,7 @@ export default function App() {
               syncingRuleSets={syncingRuleSets}
               applyingStrategy={applyingStrategy}
               onSaveRule={(r) => void handleSaveRule(r)}
+              onBatchSaveRules={(batch) => void handleBatchSaveRules(batch)}
               onDeleteRule={(id) => void handleDeleteRule(id)}
               onSyncRuleSets={handleSyncRuleSets}
               onApplyStrategy={handleApplyStrategy}

@@ -103,6 +103,30 @@
     border: 1px solid var(--border-strong);
     border-radius: var(--radius-modal);
     box-shadow: var(--shadow-card-lg);
+    overscroll-behavior: contain;
+  }
+
+  .visually-hidden {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip: rect(0, 0, 0, 0);
+    white-space: nowrap;
+    border: 0;
+  }
+
+  .ui-drag-handle {
+    cursor: grab;
+    touch-action: none;
+    -webkit-user-select: none;
+    user-select: none;
+  }
+  .ui-drag-handle:active,
+  .ui-drag-handle[data-dragging="true"] {
+    cursor: grabbing;
   }
 
   .ui-toast {
@@ -278,6 +302,13 @@
     border-color: var(--accent-focus);
     background: var(--bg-surface);
     box-shadow: 0 0 0 2px var(--accent-soft);
+  }
+  .ui-input:user-invalid,
+  .ui-select:user-invalid,
+  .ui-input[aria-invalid="true"],
+  .ui-select[aria-invalid="true"] {
+    border-color: var(--danger-border);
+    box-shadow: 0 0 0 2px var(--danger-bg);
   }
 
   /* Restrained Spring Segmented Control */

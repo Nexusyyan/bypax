@@ -1694,6 +1694,15 @@ pub fn compile_proxy_outbound_with_overrides(
                     obj.insert("password".to_string(), json!(pass));
                 }
             }
+            if let Some(ref path) = node.http_path {
+                let clean = path.trim();
+                if !clean.is_empty() && clean != "/" {
+                    obj.insert("path".to_string(), json!(clean));
+                }
+            }
+            if !node.http_headers.is_empty() {
+                obj.insert("headers".to_string(), json!(node.http_headers));
+            }
         }
         Protocol::Socks => {
             obj.insert(
@@ -1726,8 +1735,13 @@ pub fn compile_proxy_outbound_with_overrides(
         );
     }
 
-    if let Some(tr) = compile_transport(node) {
-        obj.insert("transport".to_string(), tr);
+    if !matches!(
+        node.protocol,
+        Protocol::Http | Protocol::Socks | Protocol::Wireguard
+    ) {
+        if let Some(tr) = compile_transport(node) {
+            obj.insert("transport".to_string(), tr);
+        }
     }
 
     let effective_detour = match detour_override {

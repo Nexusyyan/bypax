@@ -12,6 +12,7 @@ import type {
   AppUpdateCheckReport,
   AppUpdateState,
   ApplyStrategyResult,
+  BatchAssignRoutingPayload,
   BootstrapPayload,
   CaptureMode,
   ChainMutationResult,
@@ -67,42 +68,60 @@ export const api = {
     return invoke<ImportSummary>("import_nodes", { payload, groupName });
   },
 
-  async importSubscription(name: string, url: string): Promise<SubscriptionGroup> {
+  async importSubscription(
+    name: string,
+    url: string,
+    autoUpdateHours?: number,
+    userAgent?: string,
+  ): Promise<SubscriptionGroup> {
     if (!isTauriEnv()) {
-      return {
-        id: `sub-${Date.now()}`,
-        name: name || "Subscription",
-        url,
-        autoUpdateHours: 24,
-        lastUpdated: new Date().toISOString(),
-        nodeCount: 3,
-      };
+      return mockBackend.importSubscription(name, url, autoUpdateHours, userAgent);
     }
-    return invoke<SubscriptionGroup>("import_subscription", { name, url });
+    return invoke<SubscriptionGroup>("import_subscription", {
+      name,
+      url,
+      autoUpdateHours: autoUpdateHours ?? null,
+      userAgent: userAgent?.trim() || null,
+    });
   },
 
   async refreshSubscription(id: string): Promise<SubscriptionGroup> {
     if (!isTauriEnv()) {
-      return {
-        id,
-        name: "Studio Sub",
-        url: "https://sub.example.com/bypax",
-        autoUpdateHours: 24,
-        lastUpdated: new Date().toISOString(),
-        nodeCount: 3,
-      };
+      return mockBackend.refreshSubscription(id);
     }
     return invoke<SubscriptionGroup>("refresh_subscription", { id });
   },
 
-  async deleteSubscription(id: string): Promise<void> {
-    if (!isTauriEnv()) return;
-    return invoke("delete_subscription", { id });
+  async updateSubscription(
+    sub: SubscriptionGroup,
+    refreshNow = false,
+  ): Promise<SubscriptionGroup> {
+    if (!isTauriEnv()) {
+      return mockBackend.updateSubscription(sub, refreshNow);
+    }
+    return invoke<SubscriptionGroup>("update_subscription", { sub, refreshNow });
   },
 
-  async saveNode(node: NodeIR): Promise<void> {
-    if (!isTauriEnv()) return;
-    return invoke("save_node", { node });
+  async deleteSubscription(id: string, deleteNodes = false): Promise<void> {
+    if (!isTauriEnv()) {
+      mockBackend.deleteSubscription(id, deleteNodes);
+      return;
+    }
+    return invoke("delete_subscription", { id, deleteNodes });
+  },
+
+  async saveNode(node: NodeIR): Promise<NodeIR> {
+    if (!isTauriEnv()) {
+      return mockBackend.saveNode(node);
+    }
+    return invoke<NodeIR>("save_node", { node });
+  },
+
+  async batchAssignRouting(payload: BatchAssignRoutingPayload): Promise<CompileOutput> {
+    if (!isTauriEnv()) {
+      return mockBackend.batchAssignRouting(payload);
+    }
+    return invoke<CompileOutput>("batch_assign_routing", { payload });
   },
 
   async deleteNode(id: string): Promise<boolean> {

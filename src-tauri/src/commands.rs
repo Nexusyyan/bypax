@@ -27,7 +27,7 @@ use bypax_core::updater::{
     UpdateApplyResult, UpdatePlan, CURRENT_APP_VERSION,
 };
 use bypax_ipc::{AppProxyStatusDto, DriverProbeDto, ProcessInfoDto};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -128,6 +128,29 @@ pub struct PlatformTrafficPayload {
     pub total_upload: u64,
     pub total_download: u64,
     pub total_connections: u64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchAssignRoutingPayload {
+    #[serde(default)]
+    pub main_node_id: Option<String>,
+    #[serde(default)]
+    pub dns_remote_detour: Option<String>,
+    #[serde(default)]
+    pub routing_rules: Vec<SimpleRoutingRule>,
+    #[serde(default)]
+    pub app_rules: Vec<AppProxyRule>,
+    #[serde(default)]
+    pub inbound_ports: Vec<InboundPort>,
+}
+
+fn default_sub_user_agent(custom: Option<&str>) -> String {
+    custom
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| format!("Bypax/{} sing-box", CURRENT_APP_VERSION))
 }
 
 fn notify_sync(app: &AppHandle) {
@@ -344,33 +367,40 @@ pub async fn import_subscription(
     state: State<'_, AppState>,
     name: String,
     url: String,
+    auto_update_hours: Option<u32>,
+    user_agent: Option<String>,
 ) -> Result<SubscriptionGroup, String> {
     let clean_url = url.trim().to_string();
+    if !clean_url.starts_with("http://") && !clean_url.starts_with("https://") {
+        return Err("Subscription URL must start with http:// or https://".to_string());
+    }
     let clean_name = if name.trim().is_empty() {
         "Subscription".to_string()
     } else {
         name.trim().to_string()
     };
+    let clean_ua = user_agent
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let effective_ua = default_sub_user_agent(clean_ua.as_deref());
 
     let proxy_port = state.active_local_proxy_port();
-    let (body, via) = fetch_text_via_channels(
-        &clean_url,
-        proxy_port,
-        Some("Bypax/0.1 sing-box"),
-        None,
-        20,
-    )
-    .await
-    .map_err(|e| e.to_string())?;
+    let (body, via) =
+        fetch_text_via_channels(&clean_url, proxy_port, Some(&effective_ua), None, 20)
+            .await
+            .map_err(|e| e.to_string())?;
 
     let summary = parse_payload(&body, &clean_name).map_err(|e| e.to_string())?;
     let sub = SubscriptionGroup {
         id: format!("sub-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]),
         name: clean_name.clone(),
         url: clean_url,
-        auto_update_hours: 24,
+        auto_update_hours: auto_update_hours.unwrap_or(24),
         last_updated: Some(chrono::Utc::now().to_rfc3339()),
         node_count: summary.nodes.len(),
+        group_by: None,
+        group_rule: None,
+        user_agent: clean_ua,
     };
 
     let (had_nodes_before, auto_start_core) = {
@@ -439,15 +469,11 @@ pub async fn refresh_subscription(
     };
 
     let proxy_port = state.active_local_proxy_port();
-    let (body, via) = fetch_text_via_channels(
-        &existing.url,
-        proxy_port,
-        Some("Bypax/0.1 sing-box"),
-        None,
-        20,
-    )
-    .await
-    .map_err(|e| e.to_string())?;
+    let effective_ua = default_sub_user_agent(existing.user_agent.as_deref());
+    let (body, via) =
+        fetch_text_via_channels(&existing.url, proxy_port, Some(&effective_ua), None, 20)
+            .await
+            .map_err(|e| e.to_string())?;
 
     let summary = parse_payload(&body, &existing.name).map_err(|e| e.to_string())?;
     let updated = SubscriptionGroup {
@@ -482,26 +508,294 @@ pub async fn refresh_subscription(
 }
 
 #[tauri::command]
-pub fn delete_subscription(state: State<'_, AppState>, id: String) -> Result<(), String> {
-    let store = state
-        .store
-        .lock()
-        .map_err(|_| "store lock poisoned".to_string())?;
-    store.delete_subscription(&id).map_err(|e| e.to_string())
-}
+pub async fn update_subscription(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    sub: SubscriptionGroup,
+    refresh_now: Option<bool>,
+) -> Result<SubscriptionGroup, String> {
+    let clean_name = sub.name.trim().to_string();
+    let clean_url = sub.url.trim().to_string();
+    if clean_name.is_empty() {
+        return Err("Subscription name cannot be empty".to_string());
+    }
+    if !clean_url.starts_with("http://") && !clean_url.starts_with("https://") {
+        return Err("Subscription URL must start with http:// or https://".to_string());
+    }
+    let clean_group_by = sub
+        .group_by
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("none"))
+        .map(|s| s.to_string());
+    let clean_group_rule = sub
+        .group_rule
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string());
+    let clean_ua = sub
+        .user_agent
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string());
 
-#[tauri::command]
-pub async fn save_node(app: AppHandle, state: State<'_, AppState>, node: NodeIR) -> Result<(), String> {
-    {
+    let mut updated = {
         let mut store = state
             .store
             .lock()
             .map_err(|_| "store lock poisoned".to_string())?;
-        store.upsert_nodes(&[node]).map_err(|e| e.to_string())?;
+        let all_subs = store.list_subscriptions().map_err(|e| e.to_string())?;
+        let existing = all_subs
+            .iter()
+            .find(|s| s.id == sub.id)
+            .cloned()
+            .ok_or_else(|| "Subscription not found".to_string())?;
+        if all_subs
+            .iter()
+            .any(|s| s.id != sub.id && s.name.eq_ignore_ascii_case(&clean_name))
+        {
+            return Err("Another subscription already uses this name".to_string());
+        }
+        if existing.name != clean_name {
+            store
+                .rename_node_group(&existing.name, &clean_name)
+                .map_err(|e| e.to_string())?;
+        }
+        let actual_count = store
+            .list_nodes()
+            .map_err(|e| e.to_string())?
+            .iter()
+            .filter(|n| n.group == clean_name)
+            .count();
+        let next = SubscriptionGroup {
+            id: existing.id,
+            name: clean_name.clone(),
+            url: clean_url.clone(),
+            auto_update_hours: sub.auto_update_hours,
+            last_updated: existing.last_updated,
+            node_count: actual_count,
+            group_by: clean_group_by,
+            group_rule: clean_group_rule,
+            user_agent: clean_ua,
+        };
+        store
+            .upsert_subscription(&next)
+            .map_err(|e| e.to_string())?;
+        next
+    };
+
+    if refresh_now.unwrap_or(false) {
+        let proxy_port = state.active_local_proxy_port();
+        let effective_ua = default_sub_user_agent(updated.user_agent.as_deref());
+        let (body, via) =
+            fetch_text_via_channels(&updated.url, proxy_port, Some(&effective_ua), None, 20)
+                .await
+                .map_err(|e| e.to_string())?;
+        let summary = parse_payload(&body, &updated.name).map_err(|e| e.to_string())?;
+        updated.last_updated = Some(chrono::Utc::now().to_rfc3339());
+        updated.node_count = summary.nodes.len();
+        {
+            let mut store = state
+                .store
+                .lock()
+                .map_err(|_| "store lock poisoned".to_string())?;
+            store
+                .replace_group_nodes(&updated.name, &summary.nodes)
+                .map_err(|e| e.to_string())?;
+            store
+                .upsert_subscription(&updated)
+                .map_err(|e| e.to_string())?;
+        }
+        state.push_log(
+            "INFO",
+            format!(
+                "subscription: updated & refreshed [{}] ({} nodes via {})",
+                updated.name, updated.node_count, via,
+            ),
+        );
+        let _ = state.reload_core_if_running_async().await;
+    } else {
+        state.push_log(
+            "INFO",
+            format!("subscription: updated settings for [{}]", updated.name),
+        );
     }
-    let _ = state.reload_core_if_running_async().await;
+
+    notify_sync(&app);
+    Ok(updated)
+}
+
+#[tauri::command]
+pub async fn delete_subscription(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+    delete_nodes: Option<bool>,
+) -> Result<(), String> {
+    let mut removed_nodes = 0usize;
+    {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| "store lock poisoned".to_string())?;
+        let sub_name = store
+            .list_subscriptions()
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .find(|s| s.id == id)
+            .map(|s| s.name);
+        store.delete_subscription(&id).map_err(|e| e.to_string())?;
+        if delete_nodes.unwrap_or(false) {
+            if let Some(name) = sub_name {
+                removed_nodes = store
+                    .delete_group_nodes(&name)
+                    .map_err(|e| e.to_string())?;
+                let remaining = store.list_nodes().map_err(|e| e.to_string())?;
+                let mut settings = store.load_settings().map_err(|e| e.to_string())?;
+                if let Some(ref mid) = settings.main_node_id {
+                    if !mid.starts_with("chain:") && !remaining.iter().any(|n| n.id == *mid) {
+                        settings.main_node_id = remaining.first().map(|n| n.id.clone());
+                        store.save_settings(&settings).map_err(|e| e.to_string())?;
+                    }
+                }
+            }
+        }
+    }
+    if removed_nodes > 0 {
+        let _ = state.reload_core_if_running_async().await;
+    }
     notify_sync(&app);
     Ok(())
+}
+
+#[tauri::command]
+pub async fn save_node(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    mut node: NodeIR,
+) -> Result<NodeIR, String> {
+    node.server = node.server.trim().trim_start_matches('[').trim_end_matches(']').trim().to_string();
+    if node.server.is_empty() {
+        return Err("Server host cannot be empty".to_string());
+    }
+    if node.port == 0 && node.server_ports.is_empty() {
+        return Err("Server port must be between 1 and 65535".to_string());
+    }
+    node.remark = node.remark.trim().to_string();
+    if node.remark.is_empty() {
+        node.remark = format!("{}:{}", node.server, node.port);
+    }
+    node.group = node.group.trim().to_string();
+    if node.group.is_empty() {
+        node.group = "Manual".to_string();
+    }
+    if node.id.trim().is_empty() {
+        let raw = uuid::Uuid::new_v4().simple().to_string();
+        node.id = format!("n-{}-{}", node.protocol.as_singbox_type(), &raw[..8]);
+    }
+    if node.region.trim().is_empty() || node.region.eq_ignore_ascii_case("OTHER") {
+        node.region = bypax_core::model::infer_region(&node.remark, &node.server);
+    }
+    if node.created_at.trim().is_empty() {
+        node.created_at = chrono::Utc::now().to_rfc3339();
+    }
+
+    let (had_nodes_before, auto_start_core) = {
+        let mut store = state
+            .store
+            .lock()
+            .map_err(|_| "store lock poisoned".to_string())?;
+        let had_before = !store.list_nodes().map_err(|e| e.to_string())?.is_empty();
+        store
+            .upsert_nodes(std::slice::from_ref(&node))
+            .map_err(|e| e.to_string())?;
+        let mut settings = store.load_settings().map_err(|e| e.to_string())?;
+        let auto_start = settings.auto_start_core;
+        if settings.main_node_id.is_none() {
+            settings.main_node_id = Some(node.id.clone());
+            store.save_settings(&settings).map_err(|e| e.to_string())?;
+        }
+        (had_before, auto_start)
+    };
+
+    state.push_log(
+        "INFO",
+        format!(
+            "nodes: saved [{}] ({} {}:{})",
+            node.remark,
+            node.protocol.display_badge(),
+            node.server,
+            node.port
+        ),
+    );
+    post_import_sync_core(&app, &state, had_nodes_before, 1, auto_start_core).await;
+    notify_sync(&app);
+    Ok(node)
+}
+
+#[tauri::command]
+pub async fn batch_assign_routing(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    payload: BatchAssignRoutingPayload,
+) -> Result<CompileOutput, String> {
+    let app_rules_changed = !payload.app_rules.is_empty();
+    let rule_count = payload.routing_rules.len();
+    let app_count = payload.app_rules.len();
+    let port_count = payload.inbound_ports.len();
+    let main_updated = payload.main_node_id.is_some();
+    let dns_updated = payload.dns_remote_detour.is_some();
+
+    {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| "store lock poisoned".to_string())?;
+        if main_updated || dns_updated {
+            let mut settings = store.load_settings().map_err(|e| e.to_string())?;
+            if let Some(ref main_id) = payload.main_node_id {
+                let clean = main_id.trim();
+                if !clean.is_empty() {
+                    settings.main_node_id = Some(clean.to_string());
+                }
+            }
+            if let Some(ref dns_detour) = payload.dns_remote_detour {
+                let clean = dns_detour.trim();
+                if !clean.is_empty() {
+                    settings.dns_remote_detour = clean.to_string();
+                }
+            }
+            store.save_settings(&settings).map_err(|e| e.to_string())?;
+        }
+        for rule in &payload.routing_rules {
+            store.upsert_rule(rule).map_err(|e| e.to_string())?;
+        }
+        for app_rule in &payload.app_rules {
+            store
+                .upsert_app_proxy_rule(app_rule)
+                .map_err(|e| e.to_string())?;
+        }
+        for port in &payload.inbound_ports {
+            store.upsert_inbound_port(port).map_err(|e| e.to_string())?;
+        }
+    }
+
+    state.push_log(
+        "INFO",
+        format!(
+            "routing: batch-assigned (main={}, dns={}, rules={}, app_rules={}, ports={})",
+            main_updated, dns_updated, rule_count, app_count, port_count
+        ),
+    );
+    if app_rules_changed {
+        let _ = state.sync_app_proxy_if_running().await;
+    }
+    let _ = state.reload_core_if_running_async().await;
+    let compiled = state.compile_current()?;
+    notify_sync(&app);
+    Ok(compiled)
 }
 
 #[tauri::command]

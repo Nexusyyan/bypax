@@ -2177,3 +2177,217 @@ fn test_subscription_refresh_preserves_node_ids_and_signed_latency_persistence()
 
     Ok(())
 }
+
+#[test]
+fn test_http_proxy_all_formats_compile_and_singbox_check() {
+    use bypax_core::compiler::compile_proxy_outbound;
+
+    // 1. Standard, explicit :80, omitted port, https, special-char password, Shadowrocket Base64 (with / and =),
+    //    Base64 userinfo, IPv6 brackets, host:port:user:pass, bare host:port, and TLS query flags.
+    // "alice:s/e=cr@et@198.51.100.11:8888" in base64:
+    // "alice:p@ss/w:rd" -> base64
+    use base64::engine::general_purpose::STANDARD;
+    use base64::Engine;
+    let b64_full = STANDARD.encode("alice:s/e=cr@et@198.51.100.11:8888");
+    let b64_userinfo = STANDARD.encode("bob:pa/ss=123");
+
+    let lines = [
+        "http://198.51.100.1:80#HTTP-Port80",
+        "http://198.51.100.2#HTTP-Default8080",
+        "https://proxy.example.com#HTTPS-Default443",
+        "http://user1:p@ss/w:rd@198.51.100.3:3128/connect?tls=1&sni=edge.example.com&skip-cert-verify=1#HTTP-SpecialAuth",
+        &format!("http://{}#HTTP-FullBase64", b64_full),
+        &format!("http://{}@198.51.100.12:8081#HTTP-UserinfoBase64", b64_userinfo),
+        "http://user:pass@[2001:db8::1]:8080#HTTP-IPv6",
+        "http://198.51.100.4:9000:u4:p4:extra#HTTP-HostPortUserPass",
+        "198.51.100.5:8088:bareuser:barepass#Bare-HostPortUserPass",
+        "198.51.100.6:3128#Bare-HostPort",
+        "socks5://198.51.100.7:1080:suser:spass#SOCKS-HostPortUserPass",
+    ]
+    .join("\n");
+
+    let summary = parse_payload(&lines, "HttpTests").expect("parse http batch");
+    assert_eq!(
+        summary.nodes.len(),
+        11,
+        "All 11 HTTP/SOCKS formats must parse, skipped={}, warnings={:?}",
+        summary.skipped,
+        summary.warnings
+    );
+
+    assert_eq!(summary.nodes[0].protocol, Protocol::Http);
+    assert_eq!(summary.nodes[0].port, 80, "explicit :80 must NOT become 8080");
+
+    assert_eq!(summary.nodes[1].port, 8080);
+
+    assert_eq!(summary.nodes[2].port, 443);
+    assert_eq!(summary.nodes[2].tls.as_ref().map(|t| t.enabled), Some(true));
+
+    assert_eq!(summary.nodes[3].username.as_deref(), Some("user1"));
+    assert_eq!(summary.nodes[3].password.as_deref(), Some("p@ss/w:rd"));
+    assert_eq!(summary.nodes[3].http_path.as_deref(), Some("/connect"));
+    assert_eq!(summary.nodes[3].tls.as_ref().map(|t| t.enabled), Some(true));
+    assert_eq!(
+        summary.nodes[3].tls.as_ref().and_then(|t| t.server_name.as_deref()),
+        Some("edge.example.com")
+    );
+    assert_eq!(summary.nodes[3].tls.as_ref().map(|t| t.insecure), Some(true));
+
+    assert_eq!(summary.nodes[4].server, "198.51.100.11");
+    assert_eq!(summary.nodes[4].port, 8888);
+    assert_eq!(summary.nodes[4].username.as_deref(), Some("alice"));
+    assert_eq!(summary.nodes[4].password.as_deref(), Some("s/e=cr@et"));
+
+    assert_eq!(summary.nodes[5].server, "198.51.100.12");
+    assert_eq!(summary.nodes[5].port, 8081);
+    assert_eq!(summary.nodes[5].username.as_deref(), Some("bob"));
+    assert_eq!(summary.nodes[5].password.as_deref(), Some("pa/ss=123"));
+
+    assert_eq!(
+        summary.nodes[6].server, "2001:db8::1",
+        "IPv6 brackets must be stripped"
+    );
+    assert_eq!(summary.nodes[6].port, 8080);
+
+    assert_eq!(summary.nodes[7].server, "198.51.100.4");
+    assert_eq!(summary.nodes[7].port, 9000);
+    assert_eq!(summary.nodes[7].username.as_deref(), Some("u4"));
+    assert_eq!(summary.nodes[7].password.as_deref(), Some("p4:extra"));
+
+    assert_eq!(summary.nodes[8].protocol, Protocol::Http);
+    assert_eq!(summary.nodes[8].server, "198.51.100.5");
+    assert_eq!(summary.nodes[8].port, 8088);
+    assert_eq!(summary.nodes[8].username.as_deref(), Some("bareuser"));
+    assert_eq!(summary.nodes[8].password.as_deref(), Some("barepass"));
+
+    assert_eq!(summary.nodes[9].protocol, Protocol::Http);
+    assert_eq!(summary.nodes[9].port, 3128);
+
+    assert_eq!(summary.nodes[10].protocol, Protocol::Socks);
+    assert_eq!(summary.nodes[10].username.as_deref(), Some("suser"));
+    assert_eq!(summary.nodes[10].password.as_deref(), Some("spass"));
+
+    // 2. Clash YAML type: https and sing-box JSON type: https with path & headers
+    let clash_https = r#"
+proxies:
+  - name: "Corp-HTTPS"
+    type: https
+    server: corp.example.com
+    port: 443
+    username: u1
+    password: p1
+    path: /proxy
+    headers:
+      X-Proxy-Tag: alpha
+    skip-cert-verify: true
+"#;
+    let parsed_clash = parse_payload(clash_https, "ClashHttp").expect("clash https");
+    assert_eq!(parsed_clash.nodes.len(), 1);
+    assert_eq!(parsed_clash.nodes[0].protocol, Protocol::Http);
+    assert_eq!(parsed_clash.nodes[0].tls.as_ref().map(|t| t.enabled), Some(true));
+    assert_eq!(parsed_clash.nodes[0].http_path.as_deref(), Some("/proxy"));
+    assert_eq!(
+        parsed_clash.nodes[0].http_headers.get("X-Proxy-Tag").map(|s| s.as_str()),
+        Some("alpha")
+    );
+
+    let json_http = r#"{
+        "type": "https",
+        "tag": "JSON-HTTPS",
+        "server": "edge-http.example.com",
+        "server_port": 8443,
+        "username": "ju",
+        "password": "jp",
+        "path": "/tunnel",
+        "headers": { "X-Client": "bypax" }
+    }"#;
+    let parsed_json = parse_payload(json_http, "JsonHttp").expect("json https");
+    assert_eq!(parsed_json.nodes.len(), 1);
+    assert_eq!(parsed_json.nodes[0].tls.as_ref().map(|t| t.enabled), Some(true));
+    assert_eq!(parsed_json.nodes[0].http_path.as_deref(), Some("/tunnel"));
+
+    let compiled_http = compile_proxy_outbound(&parsed_json.nodes[0]);
+    assert_eq!(compiled_http["type"], "http");
+    assert_eq!(compiled_http["path"], "/tunnel");
+    assert_eq!(compiled_http["headers"]["X-Client"], "bypax");
+    assert!(compiled_http.get("transport").is_none());
+
+    // 3. Real sing-box check -c across all parsed HTTP/HTTPS/SOCKS nodes
+    if let Some(sb) = find_test_singbox() {
+        let mut all_nodes = summary.nodes;
+        all_nodes.extend(parsed_clash.nodes);
+        all_nodes.extend(parsed_json.nodes);
+        let settings = AppSettings {
+            main_node_id: Some(all_nodes[0].id.clone()),
+            ..Default::default()
+        };
+        let mut rules = default_simple_rules();
+        rules[0].target = "auto:ALL".to_string();
+        let compiled = SingBox114Compiler::compile(&CompileInput {
+            nodes: &all_nodes,
+            chains: &[],
+            rules: &rules,
+            app_rules: &[],
+            extra_ports: &[],
+            settings: &settings,
+            control_secret: "http-check",
+            cache_db_path: None,
+            rule_cache: None,
+            platform: CompilePlatform::Windows,
+        })
+        .expect("compile http nodes");
+        let report = SingBox114Compiler::preflight_check(&sb, &compiled.config)
+            .expect("preflight check on http nodes");
+        assert!(
+            report.ok,
+            "sing-box check failed on HTTP/HTTPS/SOCKS outbounds: {}",
+            report.stderr
+        );
+    }
+}
+
+#[test]
+fn test_subscription_rename_preserves_ids_and_metadata_compat() -> Result<()> {
+    use bypax_core::model::SubscriptionGroup;
+
+    // Backwards compatibility: deserialize legacy SubscriptionGroup JSON missing new optional fields
+    let legacy_json = r#"{
+        "id": "sub-legacy",
+        "name": "OldName",
+        "url": "https://sub.example.com/feed",
+        "autoUpdateHours": 24,
+        "lastUpdated": null,
+        "nodeCount": 2
+    }"#;
+    let legacy: SubscriptionGroup = serde_json::from_str(legacy_json)?;
+    assert_eq!(legacy.group_by, None);
+    assert_eq!(legacy.group_rule, None);
+    assert_eq!(legacy.user_agent, None);
+
+    let tmp = tempfile::tempdir()?;
+    let mut store = Store::open(&tmp.path().join("rename.db"))?;
+    let mut n1 = NodeIR::new("stable-1", Protocol::Http, "Node-A", "1.1.1.1", 8080, "OldName");
+    n1.real_delay_ms = Some(62);
+    let mut n2 = NodeIR::new("stable-2", Protocol::Vless, "Node-B", "2.2.2.2", 443, "OldName");
+    n2.real_delay_ms = Some(120);
+    let n3 = NodeIR::new("other-1", Protocol::Trojan, "Node-C", "3.3.3.3", 443, "KeepGroup");
+    store.upsert_nodes(&[n1, n2, n3])?;
+
+    let renamed = store.rename_node_group("OldName", "RenamedSub")?;
+    assert_eq!(renamed, 2);
+
+    let loaded = store.list_nodes()?;
+    let l1 = loaded.iter().find(|n| n.id == "stable-1").unwrap();
+    let l2 = loaded.iter().find(|n| n.id == "stable-2").unwrap();
+    let l3 = loaded.iter().find(|n| n.id == "other-1").unwrap();
+    assert_eq!(l1.group, "RenamedSub");
+    assert_eq!(l1.real_delay_ms, Some(62));
+    assert_eq!(l2.group, "RenamedSub");
+    assert_eq!(l2.real_delay_ms, Some(120));
+    assert_eq!(l3.group, "KeepGroup");
+
+    let deleted = store.delete_group_nodes("RenamedSub")?;
+    assert_eq!(deleted, 2);
+    assert_eq!(store.list_nodes()?.len(), 1);
+    Ok(())
+}

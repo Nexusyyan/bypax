@@ -20,19 +20,25 @@ import {
 import {
   ArrowRight,
   Ban,
+  Check,
   ChevronRight,
   Globe,
   LayoutGrid,
+  Link2,
   Maximize2,
+  PanelRightClose,
+  PanelRightOpen,
   Pencil,
-  Pin,
   Play,
+  Plus,
   Router,
+  Search,
   Shield,
   Sparkles,
   Waypoints,
   X,
 } from "lucide-react";
+import { DraggableDialog } from "../../components/DraggableDialog";
 import {
   FlowEdge,
   type BypaxFlowEdge,
@@ -59,6 +65,8 @@ import {
 } from "../../utils/nodes";
 
 const LAYOUT_STORAGE_KEY = "bypax-routing-flow-layout-v1";
+const PINNED_TARGETS_STORAGE_KEY = "bypax-routing-flow-pinned-v1";
+const DND_MIME = "application/x-bypax-exit-target";
 const INPUT_HUB_ID = "routing-input-hub";
 const FALLBACK_ID = "routing-fallback";
 const RULE_PREFIX = "rule:";
@@ -84,6 +92,7 @@ interface RoutingFlowCanvasProps {
   displayDns: string;
   onRunRouteTest: (overrideInput?: string) => void;
   onSaveRule: (rule: SimpleRoutingRule) => void;
+  onBatchSaveRules: (rules: SimpleRoutingRule[]) => void;
   onEditRule: (rule: SimpleRoutingRule) => void;
   onOpenChains: (chainId?: string) => void;
 }
@@ -122,11 +131,15 @@ interface ExitNodeData extends Record<string, unknown> {
   latencyMs?: number | null;
   protocolBadge?: string;
   hopBadge?: string;
+  wiredCount: number;
+  wiredLabel?: string;
+  batchWireTooltip: string;
   isHit: boolean;
   isDimmed: boolean;
   wireCandidate: boolean;
   canUnpin?: boolean;
   onCompleteWire?: () => void;
+  onOpenBatchWire?: () => void;
   onUnpin?: () => void;
   onOpenChain?: () => void;
   onHover?: (id: string | null) => void;
@@ -136,6 +149,19 @@ type RoutingCanvasNode =
   | Node<HubNodeData, "routingHub">
   | Node<RuleNodeData, "routingRule">
   | Node<ExitNodeData, "routingExit">;
+
+interface PaletteExitItem {
+  targetValue: string;
+  kind: "auto" | "chain" | "node";
+  title: string;
+  subtitle: string;
+  groupKey: string;
+  regionCode?: string | null;
+  protocolBadge?: string;
+  hopBadge?: string;
+  latencyMs?: number | null;
+  searchHaystack: string;
+}
 
 function RoutingHubCard({ data }: NodeProps<Node<HubNodeData, "routingHub">>) {
   return (
@@ -300,7 +326,7 @@ function RoutingExitCard({ data }: NodeProps<Node<ExitNodeData, "routingExit">>)
           data.onCompleteWire?.();
         }
       }}
-      className={`w-[244px] rounded-[13px] border bg-[var(--bg-surface)] px-3 py-2.5 shadow-[var(--shadow-card)] transition-all ${
+      className={`w-[252px] rounded-[13px] border bg-[var(--bg-surface)] px-3 py-2.5 shadow-[var(--shadow-card)] transition-all ${
         data.isHit || data.wireCandidate
           ? "border-[var(--accent-focus)] hit-ring cursor-pointer"
           : data.isDimmed
@@ -365,6 +391,20 @@ function RoutingExitCard({ data }: NodeProps<Node<ExitNodeData, "routingExit">>)
               {data.protocolBadge}
             </span>
           )}
+          {data.onOpenBatchWire && (
+            <button
+              type="button"
+              aria-label={data.batchWireTooltip}
+              title={data.batchWireTooltip}
+              onClick={(e) => {
+                e.stopPropagation();
+                data.onOpenBatchWire?.();
+              }}
+              className="ui-btn-ghost h-6 w-6 p-0 text-[var(--text-secondary)] hover:text-[var(--accent-focus)]"
+            >
+              <Link2 className="h-3.5 w-3.5" strokeWidth={1.6} />
+            </button>
+          )}
           {data.onOpenChain && (
             <button
               type="button"
@@ -394,14 +434,19 @@ function RoutingExitCard({ data }: NodeProps<Node<ExitNodeData, "routingExit">>)
         </div>
       </div>
 
-      {data.latencyMs !== undefined && (
-        <div className="mt-1.5 flex items-center justify-end gap-1.5 font-mono text-[11px] font-medium num-tabular">
-          <SignalBars ms={data.latencyMs} />
-          <span style={{ color: delayColorVar(data.latencyMs) }}>
-            {formatLatency(data.latencyMs)}
-          </span>
-        </div>
-      )}
+      <div className="mt-1.5 flex items-center justify-between gap-2 text-[11px]">
+        <span className="truncate font-mono text-[10.5px] text-[var(--text-secondary)] num-tabular">
+          {data.wiredCount > 0 ? data.wiredLabel : ""}
+        </span>
+        {data.latencyMs !== undefined && (
+          <div className="flex items-center gap-1.5 font-mono font-medium num-tabular">
+            <SignalBars ms={data.latencyMs} />
+            <span style={{ color: delayColorVar(data.latencyMs) }}>
+              {formatLatency(data.latencyMs)}
+            </span>
+          </div>
+        )}
+      </div>
     </div>
   );
 }
@@ -438,6 +483,28 @@ function writeSavedPositions(map: Record<string, { x: number; y: number }>) {
   }
 }
 
+function readPinnedTargets(): string[] {
+  try {
+    const raw = window.localStorage.getItem(PINNED_TARGETS_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as unknown;
+    if (Array.isArray(parsed)) {
+      return parsed.filter((x): x is string => typeof x === "string" && x.trim().length > 0);
+    }
+  } catch {
+    // ignore
+  }
+  return [];
+}
+
+function writePinnedTargets(list: string[]) {
+  try {
+    window.localStorage.setItem(PINNED_TARGETS_STORAGE_KEY, JSON.stringify(list));
+  } catch {
+    // ignore
+  }
+}
+
 function RoutingFlowInner({
   dict,
   locale,
@@ -458,33 +525,36 @@ function RoutingFlowInner({
   displayDns,
   onRunRouteTest,
   onSaveRule,
+  onBatchSaveRules,
   onEditRule,
   onOpenChains,
 }: RoutingFlowCanvasProps) {
-  const { fitView } = useReactFlow();
+  const { fitView, screenToFlowPosition } = useReactFlow();
   const nodesInitialized = useNodesInitialized();
   const [savedPositions, setSavedPositions] = useState<Record<string, { x: number; y: number }>>(
     readSavedPositions,
   );
-  const [pinnedNodeIds, setPinnedNodeIds] = useState<string[]>([]);
-  const [pinMenuOpen, setPinMenuOpen] = useState(false);
+  const [pinnedTargets, setPinnedTargets] = useState<string[]>(readPinnedTargets);
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  const [paletteSearch, setPaletteSearch] = useState("");
+  const [paletteCategory, setPaletteCategory] = useState<string>("ALL");
   const [hoveredId, setHoveredId] = useState<string | null>(null);
   const [wiringRuleId, setWiringRuleId] = useState<string | null>(null);
-  const pinMenuRef = useRef<HTMLDivElement | null>(null);
 
-  useEffect(() => {
-    const onDown = (e: MouseEvent) => {
-      if (
-        pinMenuOpen &&
-        pinMenuRef.current &&
-        !pinMenuRef.current.contains(e.target as globalThis.Node | null)
-      ) {
-        setPinMenuOpen(false);
-      }
-    };
-    window.addEventListener("mousedown", onDown);
-    return () => window.removeEventListener("mousedown", onDown);
-  }, [pinMenuOpen]);
+  // Batch-wire modal state
+  const [batchWireTarget, setBatchWireTarget] = useState<string | null>(null);
+  const [batchSearch, setBatchSearch] = useState("");
+  const [batchSelectedRuleIds, setBatchSelectedRuleIds] = useState<Set<string>>(new Set());
+
+  const initialFittedRef = useRef(false);
+
+  const persistPinTargets = useCallback((updater: (prev: string[]) => string[]) => {
+    setPinnedTargets((prev) => {
+      const next = updater(prev);
+      writePinnedTargets(next);
+      return next;
+    });
+  }, []);
 
   const presets = dict.routing.presetTitles as Record<string, string>;
   const regionNames = dict.routing.regions as Record<string, string>;
@@ -503,7 +573,17 @@ function RoutingFlowInner({
     [dict],
   );
 
-  // Build canonical right-column exit target list (core + chains + active/top auto regions + referenced/pinned nodes)
+  // Wired rule counts per exit target
+  const wiredCountMap = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const r of rules) {
+      const norm = r.target.replace(/^node:/, "");
+      map.set(norm, (map.get(norm) ?? 0) + 1);
+    }
+    return map;
+  }, [rules]);
+
+  // Build canonical right-column exit target list (core + chains + active/top/pinned auto regions + referenced/pinned nodes)
   const exitEntries = useMemo(() => {
     const seen = new Set<string>();
     const list: Array<{
@@ -517,7 +597,6 @@ function RoutingFlowInner({
       hopBadge?: string;
       canUnpin?: boolean;
       chainId?: string;
-      nodeId?: string;
     }> = [];
 
     const pushUnique = (entry: (typeof list)[number]) => {
@@ -569,17 +648,24 @@ function RoutingFlowInner({
       });
     }
 
-    // 4. Auto regions referenced by rules + top 3 regions + auto:ALL if referenced
-    const referencedAutoTargets = rules
-      .map((r) => r.target)
-      .filter((t) => t.startsWith("auto:"));
-    const regionTargets = new Set<string>(referencedAutoTargets);
-    for (const b of availableRegions.slice(0, 3)) {
-      regionTargets.add(`auto:${b.code}`);
-    }
-    for (const target of regionTargets) {
+    // 4. Auto regions referenced by rules + top 3 regions + user-pinned auto targets
+    const referencedAutoTargets = new Set(
+      rules.map((r) => r.target).filter((t) => t.startsWith("auto:")),
+    );
+    const defaultAutoTargets = new Set<string>(availableRegions.slice(0, 3).map((b) => `auto:${b.code}`));
+    const pinnedAutoTargets = pinnedTargets.filter((t) => t.startsWith("auto:"));
+    const allAutoTargets = new Set<string>([
+      ...referencedAutoTargets,
+      ...defaultAutoTargets,
+      ...pinnedAutoTargets,
+    ]);
+    for (const target of allAutoTargets) {
       const code = target.slice("auto:".length).toUpperCase();
       const resolved = resolveTargetExit(target, nodes, mainNodeId, targetLabels, chains);
+      const isPinnedOnly =
+        pinnedTargets.includes(target) &&
+        !referencedAutoTargets.has(target) &&
+        !defaultAutoTargets.has(target);
       pushUnique({
         targetValue: target,
         kind: "auto",
@@ -590,6 +676,7 @@ function RoutingFlowInner({
         subtitle: resolved.node ? resolved.node.remark : undefined,
         regionCode: code === "ALL" ? null : code,
         latencyMs: resolved.node?.realDelayMs ?? null,
+        canUnpin: isPinnedOnly,
       });
     }
 
@@ -606,6 +693,14 @@ function RoutingFlowInner({
         referencedNodeIds.add(r.target.replace(/^node:/, ""));
       }
     }
+    const pinnedNodeIds = pinnedTargets.filter(
+      (t) =>
+        t !== "main" &&
+        t !== "direct" &&
+        t !== "reject" &&
+        !t.startsWith("auto:") &&
+        !t.startsWith("chain:"),
+    );
     for (const nid of [...referencedNodeIds, ...pinnedNodeIds]) {
       const node = nodeById.get(nid);
       if (!node) continue;
@@ -618,7 +713,6 @@ function RoutingFlowInner({
         protocolBadge: PROTO_BADGES[node.protocol],
         latencyMs: node.realDelayMs ?? null,
         canUnpin: !referencedNodeIds.has(node.id),
-        nodeId: node.id,
       });
     }
 
@@ -630,11 +724,156 @@ function RoutingFlowInner({
     mainNodeId,
     nodeById,
     nodes,
-    pinnedNodeIds,
+    pinnedTargets,
     regionNames,
     rules,
     targetLabels,
   ]);
+
+  const shownExitSet = useMemo(
+    () => new Set(exitEntries.map((e) => e.targetValue)),
+    [exitEntries],
+  );
+
+  // Full searchable palette of ALL exit targets (auto regions, chains, all nodes)
+  const paletteItems = useMemo<PaletteExitItem[]>(() => {
+    const items: PaletteExitItem[] = [];
+
+    // Auto ALL + every available region
+    const autoAllResolved = resolveTargetExit("auto:ALL", nodes, mainNodeId, targetLabels, chains);
+    items.push({
+      targetValue: "auto:ALL",
+      kind: "auto",
+      title: dict.routing.optAutoAll,
+      subtitle: autoAllResolved.node ? autoAllResolved.node.remark : `${nodes.length}`,
+      groupKey: "__AUTO__",
+      regionCode: null,
+      latencyMs: autoAllResolved.node?.realDelayMs ?? null,
+      searchHaystack: `auto all ${dict.routing.optAutoAll}`.toLowerCase(),
+    });
+
+    for (const bucket of availableRegions) {
+      const tVal = `auto:${bucket.code}`;
+      const rName = regionNames[bucket.code] ?? bucket.code;
+      const resolved = resolveTargetExit(tVal, nodes, mainNodeId, targetLabels, chains);
+      items.push({
+        targetValue: tVal,
+        kind: "auto",
+        title: `${dict.routing.optAutoRegionPrefix} ${rName}`,
+        subtitle: resolved.node ? resolved.node.remark : `${bucket.count}`,
+        groupKey: "__AUTO__",
+        regionCode: bucket.code,
+        latencyMs: resolved.node?.realDelayMs ?? null,
+        searchHaystack: `auto ${bucket.code} ${rName} ${resolved.node?.remark ?? ""}`.toLowerCase(),
+      });
+    }
+
+    for (const c of chains) {
+      const hopPreview = c.hops
+        .map((hid) => nodeById.get(hid)?.remark || hid)
+        .join(" -> ");
+      items.push({
+        targetValue: `chain:${c.id}`,
+        kind: "chain",
+        title: c.name,
+        subtitle: hopPreview,
+        groupKey: "__CHAINS__",
+        hopBadge: `${c.hops.length}H`,
+        latencyMs: c.realDelayMs ?? null,
+        searchHaystack: `chain ${c.name} ${hopPreview}`.toLowerCase(),
+      });
+    }
+
+    for (const n of nodes) {
+      items.push({
+        targetValue: n.id,
+        kind: "node",
+        title: n.remark,
+        subtitle: `${n.server}:${n.port}`,
+        groupKey: n.group,
+        regionCode: n.region,
+        protocolBadge: PROTO_BADGES[n.protocol],
+        latencyMs: n.realDelayMs ?? null,
+        searchHaystack:
+          `${n.remark} ${n.server} ${n.port} ${n.protocol} ${PROTO_BADGES[n.protocol]} ${n.region} ${n.group}`.toLowerCase(),
+      });
+    }
+
+    return items;
+  }, [availableRegions, chains, dict.routing, mainNodeId, nodeById, nodes, regionNames, targetLabels]);
+
+  const paletteCategories = useMemo(() => {
+    const nodeGroups = Array.from(new Set(nodes.map((n) => n.group)));
+    const cats: Array<{ key: string; label: string }> = [
+      { key: "ALL", label: dict.routing.canvasPaletteAll },
+      { key: "__AUTO__", label: dict.routing.canvasPaletteAuto },
+    ];
+    if (chains.length > 0) {
+      cats.push({ key: "__CHAINS__", label: dict.routing.canvasPaletteChains });
+    }
+    for (const g of nodeGroups) {
+      cats.push({ key: g, label: g });
+    }
+    return cats;
+  }, [chains.length, dict.routing, nodes]);
+
+  const filteredPaletteItems = useMemo(() => {
+    const q = paletteSearch.trim().toLowerCase();
+    return paletteItems.filter((item) => {
+      if (paletteCategory !== "ALL" && item.groupKey !== paletteCategory) return false;
+      if (q && !item.searchHaystack.includes(q)) return false;
+      return true;
+    });
+  }, [paletteCategory, paletteItems, paletteSearch]);
+
+  const hiddenPaletteCount = useMemo(
+    () => paletteItems.filter((item) => !shownExitSet.has(item.targetValue)).length,
+    [paletteItems, shownExitSet],
+  );
+
+  const pinExitToCanvas = useCallback(
+    (targetValue: string, explicitPos?: { x: number; y: number }) => {
+      if (!shownExitSet.has(targetValue)) {
+        persistPinTargets((prev) =>
+          prev.includes(targetValue) ? prev : [...prev, targetValue],
+        );
+      }
+      if (explicitPos) {
+        const canvasId = `${EXIT_PREFIX}${targetValue}`;
+        setSavedPositions((prev) => {
+          const merged = {
+            ...prev,
+            [canvasId]: {
+              x: Math.round(explicitPos.x),
+              y: Math.round(explicitPos.y),
+            },
+          };
+          writeSavedPositions(merged);
+          return merged;
+        });
+      } else {
+        window.requestAnimationFrame(() => {
+          void fitView({ padding: 0.14, maxZoom: 1.05, duration: 220 });
+        });
+      }
+    },
+    [fitView, persistPinTargets, shownExitSet],
+  );
+
+  const openBatchWireForExit = useCallback(
+    (targetValue: string) => {
+      if (!shownExitSet.has(targetValue)) {
+        pinExitToCanvas(targetValue);
+      }
+      setBatchWireTarget(targetValue);
+      setBatchSearch("");
+      const normMatch = (t: string) => t.replace(/^node:/, "");
+      setBatchSelectedRuleIds(
+        new Set(rules.filter((r) => normMatch(r.target) === targetValue).map((r) => r.id)),
+      );
+    },
+    [pinExitToCanvas, rules, shownExitSet],
+  );
 
   // Determine active route-test hit exit target
   const hitExitTarget = useMemo(() => {
@@ -670,7 +909,7 @@ function RoutingFlowInner({
     const col2X = 284;
     const col3X = 640;
     const ruleStepY = 82;
-    const exitStepY = 78;
+    const exitStepY = 82;
 
     const totalRulesH = (rules.length + 1) * ruleStepY;
     const totalExitsH = Math.max(1, exitEntries.length) * exitStepY;
@@ -787,7 +1026,9 @@ function RoutingFlowInner({
           markerEnd: { type: MarkerType.ArrowClosed, width: 13, height: 13 },
           data: {
             variant: edgeVariant,
-            animated: isHit || (r.enabled && normTarget.startsWith("chain:") && edgeVariant !== "dimmed"),
+            animated:
+              isHit ||
+              (r.enabled && normTarget.startsWith("chain:") && edgeVariant !== "dimmed"),
           },
         });
       }
@@ -864,6 +1105,11 @@ function RoutingFlowInner({
         (hoveredRuleId !== null &&
           rules.find((r) => r.id === hoveredRuleId)?.target.replace(/^node:/, "") ===
             entry.targetValue);
+      const wiredCount = wiredCountMap.get(entry.targetValue) ?? 0;
+      const wiredLabel =
+        wiredCount === 1
+          ? dict.routing.canvasWiredRulesOne
+          : dict.routing.canvasWiredRulesCount.replace("{count}", String(wiredCount));
 
       nextNodes.push({
         id: canvasId,
@@ -878,6 +1124,9 @@ function RoutingFlowInner({
           latencyMs: entry.latencyMs,
           protocolBadge: entry.protocolBadge,
           hopBadge: entry.hopBadge,
+          wiredCount,
+          wiredLabel,
+          batchWireTooltip: dict.routing.canvasBatchWireBtn,
           isHit,
           isDimmed: Boolean(hoveredId) && !isRelatedHover,
           wireCandidate: wiringRuleId !== null,
@@ -885,9 +1134,12 @@ function RoutingFlowInner({
           onCompleteWire: () => {
             if (wiringRuleId) rewireRuleToExit(wiringRuleId, entry.targetValue);
           },
-          onUnpin: entry.nodeId
+          onOpenBatchWire: () => openBatchWireForExit(entry.targetValue),
+          onUnpin: entry.canUnpin
             ? () =>
-                setPinnedNodeIds((prev) => prev.filter((id) => id !== entry.nodeId))
+                persistPinTargets((prev) =>
+                  prev.filter((t) => t !== entry.targetValue),
+                )
             : undefined,
           onOpenChain: entry.chainId
             ? () => onOpenChains(entry.chainId)
@@ -911,12 +1163,15 @@ function RoutingFlowInner({
     onEditRule,
     onOpenChains,
     onSaveRule,
+    openBatchWireForExit,
+    persistPinTargets,
     presets,
     rewireRuleToExit,
     routeMode,
     ruleSetMap,
     rules,
     savedPositions,
+    wiredCountMap,
     wiringRuleId,
   ]);
 
@@ -933,7 +1188,8 @@ function RoutingFlowInner({
   }, [computedGraph, setRfEdges, setRfNodes]);
 
   useEffect(() => {
-    if (!nodesInitialized) return;
+    if (!nodesInitialized || initialFittedRef.current) return;
+    initialFittedRef.current = true;
     const timer = window.setTimeout(() => {
       void fitView({ padding: 0.14, maxZoom: 1.05, duration: 150 });
     }, 30);
@@ -984,17 +1240,71 @@ function RoutingFlowInner({
     });
   };
 
-  const pinnableNodes = useMemo(() => {
-    const shown = new Set(exitEntries.map((e) => e.targetValue));
-    return nodes.filter((n) => !shown.has(n.id));
-  }, [exitEntries, nodes]);
+  const handleCanvasDragOver = (e: React.DragEvent) => {
+    if (e.dataTransfer.types.includes(DND_MIME)) {
+      e.preventDefault();
+      e.dataTransfer.dropEffect = "copy";
+    }
+  };
+
+  const handleCanvasDrop = (e: React.DragEvent) => {
+    const targetVal = e.dataTransfer.getData(DND_MIME);
+    if (!targetVal) return;
+    e.preventDefault();
+    const pos = screenToFlowPosition({ x: e.clientX, y: e.clientY });
+    pinExitToCanvas(targetVal, pos);
+  };
+
+  // Batch-wire modal helpers
+  const activeBatchExit = useMemo(
+    () => exitEntries.find((e) => e.targetValue === batchWireTarget) ?? null,
+    [batchWireTarget, exitEntries],
+  );
+
+  const batchFilteredRules = useMemo(() => {
+    const q = batchSearch.trim().toLowerCase();
+    if (!q) return rules;
+    return rules.filter((r) => {
+      const title = (presets[r.id] ?? (locale === "en" ? r.titleEn : r.title)).toLowerCase();
+      return (
+        title.includes(q) ||
+        r.description.toLowerCase().includes(q) ||
+        (r.ruleSet ?? "").toLowerCase().includes(q)
+      );
+    });
+  }, [batchSearch, locale, presets, rules]);
+
+  const batchChangedRules = useMemo(() => {
+    if (!batchWireTarget) return [];
+    const out: SimpleRoutingRule[] = [];
+    for (const r of rules) {
+      const norm = r.target.replace(/^node:/, "");
+      const was = norm === batchWireTarget;
+      const now = batchSelectedRuleIds.has(r.id);
+      if (was !== now) {
+        out.push({
+          ...r,
+          target: now ? batchWireTarget : "main",
+          enabled: now ? true : r.enabled,
+        });
+      }
+    }
+    return out;
+  }, [batchSelectedRuleIds, batchWireTarget, rules]);
+
+  const handleApplyBatchWire = () => {
+    if (batchChangedRules.length > 0) {
+      onBatchSaveRules(batchChangedRules);
+    }
+    setBatchWireTarget(null);
+  };
 
   return (
     <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-      {/* Compact Non-Overlapping Studio Toolbar (Route Tester + Pin Node + Auto Layout) */}
+      {/* Compact Non-Overlapping Studio Toolbar */}
       <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-4 py-2 lg:px-5">
         <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
-          <div className="flex min-w-[200px] max-w-[340px] flex-1 items-center gap-1.5">
+          <div className="flex min-w-[200px] max-w-[320px] flex-1 items-center gap-1.5">
             <label htmlFor="bypax-flow-route-test" className="sr-only">
               {dict.routing.testTitle}
             </label>
@@ -1038,7 +1348,7 @@ function RoutingFlowInner({
           </div>
 
           {/* Live Test Hit Pill */}
-          <div className="inline-flex max-w-[340px] items-center gap-1.5 rounded-[8px] border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2.5 py-1 text-[11.5px]">
+          <div className="inline-flex max-w-[320px] items-center gap-1.5 rounded-[8px] border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2.5 py-1 text-[11.5px]">
             <span className="truncate font-medium text-[var(--text-primary)]">
               {displayMatchedRule}
             </span>
@@ -1053,41 +1363,24 @@ function RoutingFlowInner({
         </div>
 
         <div className="flex shrink-0 items-center gap-1.5">
-          {/* Pin Specific Node Menu */}
-          <div ref={pinMenuRef} className="relative">
-            <button
-              type="button"
-              disabled={pinnableNodes.length === 0}
-              onClick={() => setPinMenuOpen((v) => !v)}
-              className="ui-btn-secondary h-8 text-[11.5px]"
-            >
-              <Pin className="h-3.5 w-3.5 text-[var(--text-secondary)]" strokeWidth={1.5} />
-              {dict.routing.canvasPinNode}
-            </button>
-            {pinMenuOpen && (
-              <div className="ui-popover absolute right-0 top-9 z-40 max-h-64 w-64 space-y-0.5 overflow-y-auto p-1.5">
-                {pinnableNodes.map((n) => (
-                  <button
-                    key={n.id}
-                    type="button"
-                    onClick={() => {
-                      setPinnedNodeIds((prev) => [...prev, n.id]);
-                      setPinMenuOpen(false);
-                    }}
-                    className="flex w-full items-center justify-between gap-2 rounded-[8px] px-2.5 py-1.5 text-left text-[12px] text-[var(--text-primary)] hover:bg-[var(--bg-hover)] cursor-pointer"
-                  >
-                    <NodeLabel remark={n.remark} region={n.region} size="xs" />
-                    <span
-                      className="shrink-0 font-mono text-[11px] num-tabular"
-                      style={{ color: delayColorVar(n.realDelayMs) }}
-                    >
-                      {formatLatency(n.realDelayMs)}
-                    </span>
-                  </button>
-                ))}
-              </div>
+          {/* Toggle Collapsible Searchable Exit & Node Palette */}
+          <button
+            type="button"
+            onClick={() => setPaletteOpen((v) => !v)}
+            className={`h-8 text-[11.5px] ${paletteOpen ? "ui-btn-primary" : "ui-btn-secondary"}`}
+          >
+            {paletteOpen ? (
+              <PanelRightClose className="h-3.5 w-3.5" strokeWidth={1.5} />
+            ) : (
+              <PanelRightOpen className="h-3.5 w-3.5 text-[var(--text-secondary)]" strokeWidth={1.5} />
             )}
-          </div>
+            <span>{dict.routing.canvasAddNodesBtn}</span>
+            {hiddenPaletteCount > 0 && (
+              <span className="rounded-[5px] bg-[var(--bg-subtle)] px-1.5 py-0.2 font-mono text-[10.5px] text-[var(--text-secondary)] num-tabular">
+                +{hiddenPaletteCount}
+              </span>
+            )}
+          </button>
 
           <button
             type="button"
@@ -1110,33 +1403,195 @@ function RoutingFlowInner({
         </div>
       </div>
 
-      {/* Interactive ReactFlow Canvas */}
-      <div className="relative min-h-0 flex-1 overflow-hidden">
-        <ReactFlow
-          nodes={rfNodes}
-          edges={rfEdges}
-          nodeTypes={NODE_TYPES}
-          edgeTypes={EDGE_TYPES}
-          onNodesChange={onNodesChange}
-          onNodeDragStop={handleNodeDragStop}
-          onEdgesChange={onEdgesChange}
-          onConnect={handleConnect}
-          isValidConnection={isValidConnection}
-          onPaneClick={() => setWiringRuleId(null)}
-          fitView
-          fitViewOptions={{ padding: 0.14, maxZoom: 1.05 }}
-          minZoom={0.4}
-          maxZoom={1.5}
-          className="bypax-flow h-full w-full"
+      {/* Main Split: Interactive ReactFlow Canvas + Collapsible Exit & Node Palette */}
+      <div className="relative flex min-h-0 flex-1 overflow-hidden">
+        <div
+          className="relative min-h-0 min-w-0 flex-1 overflow-hidden"
+          onDragOver={handleCanvasDragOver}
+          onDrop={handleCanvasDrop}
         >
-          <Background
-            variant={BackgroundVariant.Dots}
-            gap={18}
-            size={1.2}
-            color="var(--border-strong)"
-          />
-          <Controls showInteractive={false} position="bottom-left" />
-        </ReactFlow>
+          <ReactFlow
+            nodes={rfNodes}
+            edges={rfEdges}
+            nodeTypes={NODE_TYPES}
+            edgeTypes={EDGE_TYPES}
+            onNodesChange={onNodesChange}
+            onNodeDragStop={handleNodeDragStop}
+            onEdgesChange={onEdgesChange}
+            onConnect={handleConnect}
+            isValidConnection={isValidConnection}
+            onPaneClick={() => setWiringRuleId(null)}
+            fitView
+            fitViewOptions={{ padding: 0.14, maxZoom: 1.05 }}
+            minZoom={0.4}
+            maxZoom={1.5}
+            className="bypax-flow h-full w-full"
+          >
+            <Background
+              variant={BackgroundVariant.Dots}
+              gap={18}
+              size={1.2}
+              color="var(--border-strong)"
+            />
+            <Controls showInteractive={false} position="bottom-left" />
+          </ReactFlow>
+        </div>
+
+        {/* Collapsible Right-Side Exit & Node Palette */}
+        {paletteOpen && (
+          <aside className="flex w-[280px] shrink-0 flex-col border-l border-[var(--border-hairline)] bg-[var(--bg-canvas)]">
+            <div className="flex items-center justify-between gap-2 border-b border-[var(--border-hairline)] px-3 py-2.5">
+              <span className="text-[12.5px] font-semibold text-[var(--text-primary)]">
+                {dict.routing.canvasPaletteTitle}
+              </span>
+              <button
+                type="button"
+                onClick={() => setPaletteOpen(false)}
+                aria-label={dict.nodes.cancel}
+                className="ui-btn-ghost h-6 w-6 p-0"
+              >
+                <X className="h-3.5 w-3.5" strokeWidth={1.6} />
+              </button>
+            </div>
+
+            <div className="space-y-2 border-b border-[var(--border-hairline)] p-2.5">
+              <div className="relative">
+                <Search
+                  className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-[var(--text-tertiary)]"
+                  strokeWidth={1.5}
+                />
+                <input
+                  type="text"
+                  value={paletteSearch}
+                  onChange={(e) => setPaletteSearch(e.target.value)}
+                  placeholder={dict.routing.canvasPaletteSearchPh}
+                  className="ui-input h-7 w-full pr-2.5 pl-8 text-[11.5px]"
+                />
+              </div>
+
+              <div className="flex flex-wrap gap-1">
+                {paletteCategories.map((cat) => {
+                  const active = paletteCategory === cat.key;
+                  return (
+                    <button
+                      key={cat.key}
+                      type="button"
+                      onClick={() => setPaletteCategory(cat.key)}
+                      className={`rounded-[7px] px-2 py-0.5 text-[11px] font-medium transition-colors cursor-pointer ${
+                        active
+                          ? "bg-[var(--accent-primary)] text-[var(--accent-primary-fg)]"
+                          : "border border-[var(--border-hairline)] bg-[var(--bg-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                      }`}
+                    >
+                      {cat.label}
+                    </button>
+                  );
+                })}
+              </div>
+              <p className="text-[11px] text-[var(--text-secondary)]">
+                {dict.routing.canvasPaletteHint}
+              </p>
+            </div>
+
+            <div className="min-h-0 flex-1 space-y-1 overflow-y-auto p-2">
+              {filteredPaletteItems.length === 0 ? (
+                <div className="py-8 text-center text-[12px] text-[var(--text-secondary)]">
+                  {dict.nodes.noMatchTitle}
+                </div>
+              ) : (
+                filteredPaletteItems.map((item) => {
+                  const onCanvas = shownExitSet.has(item.targetValue);
+                  return (
+                    <div
+                      key={item.targetValue}
+                      draggable
+                      onDragStart={(e) => {
+                        e.dataTransfer.setData(DND_MIME, item.targetValue);
+                        e.dataTransfer.effectAllowed = "copy";
+                      }}
+                      className="group flex items-center justify-between gap-2 rounded-[9px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2.5 py-2 text-[11.5px] transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)] cursor-grab active:cursor-grabbing"
+                    >
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-1.5">
+                          {item.kind === "chain" ? (
+                            <Waypoints
+                              className="h-3.5 w-3.5 shrink-0 text-[var(--accent-focus)]"
+                              strokeWidth={1.6}
+                            />
+                          ) : item.regionCode ? (
+                            <RegionFlag code={item.regionCode} size="xs" />
+                          ) : (
+                            <Sparkles
+                              className="h-3 w-3 shrink-0 text-[var(--text-secondary)]"
+                              strokeWidth={1.6}
+                            />
+                          )}
+                          <span
+                            className="truncate font-medium text-[var(--text-primary)]"
+                            title={item.title}
+                          >
+                            {item.title}
+                          </span>
+                        </div>
+                        <div className="mt-0.5 flex items-center gap-1.5 font-mono text-[10.5px] text-[var(--text-secondary)]">
+                          {item.protocolBadge && (
+                            <span className="rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-1">
+                              {item.protocolBadge}
+                            </span>
+                          )}
+                          {item.hopBadge && (
+                            <span className="rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-1 text-[var(--accent-focus)]">
+                              {item.hopBadge}
+                            </span>
+                          )}
+                          <span className="truncate">{item.subtitle}</span>
+                        </div>
+                      </div>
+
+                      <div className="flex shrink-0 items-center gap-1">
+                        {item.latencyMs != null && (
+                          <span
+                            className="font-mono text-[10.5px] num-tabular"
+                            style={{ color: delayColorVar(item.latencyMs) }}
+                          >
+                            {formatLatency(item.latencyMs)}
+                          </span>
+                        )}
+                        <button
+                          type="button"
+                          title={dict.routing.canvasPaletteAddAndWire}
+                          aria-label={dict.routing.canvasPaletteAddAndWire}
+                          onClick={() => openBatchWireForExit(item.targetValue)}
+                          className="ui-btn-ghost h-6 w-6 p-0 text-[var(--text-secondary)] hover:text-[var(--accent-focus)]"
+                        >
+                          <Link2 className="h-3.5 w-3.5" strokeWidth={1.6} />
+                        </button>
+                        {onCanvas ? (
+                          <span
+                            title={dict.routing.canvasPaletteAdded}
+                            className="flex h-6 w-6 items-center justify-center rounded-[6px] bg-[var(--accent-soft)] text-[var(--accent-focus)]"
+                          >
+                            <Check className="h-3 w-3" strokeWidth={1.8} />
+                          </span>
+                        ) : (
+                          <button
+                            type="button"
+                            title={dict.routing.canvasAddNodesBtn}
+                            aria-label={dict.routing.canvasAddNodesBtn}
+                            onClick={() => pinExitToCanvas(item.targetValue)}
+                            className="ui-btn-secondary h-6 w-6 p-0"
+                          >
+                            <Plus className="h-3.5 w-3.5" strokeWidth={1.7} />
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })
+              )}
+            </div>
+          </aside>
+        )}
       </div>
 
       {/* Non-Overlapping Studio Footer Hint Bar */}
@@ -1153,6 +1608,163 @@ function RoutingFlowInner({
           {rules.filter((r) => r.enabled).length} / {rules.length}
         </span>
       </div>
+
+      {/* Batch-Wire Rules Modal for Any Exit Card */}
+      <DraggableDialog
+        open={Boolean(batchWireTarget && activeBatchExit)}
+        onClose={() => setBatchWireTarget(null)}
+        title={dict.routing.canvasBatchWireTitle}
+        subtitle={activeBatchExit?.title}
+        closeLabel={dict.nodes.cancel}
+        dragHandleLabel={dict.nodes.dragWindowHint}
+        resetPositionLabel={dict.nodes.resetWindowPos}
+        widthClass="w-[min(520px,calc(100vw-24px))]"
+        footer={
+          <>
+            <span className="font-mono text-[11.5px] text-[var(--text-secondary)] num-tabular">
+              {batchSelectedRuleIds.size} / {rules.length}
+            </span>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setBatchWireTarget(null)}
+                className="ui-btn-secondary"
+              >
+                {dict.nodes.cancel}
+              </button>
+              <button
+                type="button"
+                disabled={batchChangedRules.length === 0}
+                onClick={handleApplyBatchWire}
+                className="ui-btn-primary"
+              >
+                <Check className="h-3.5 w-3.5" strokeWidth={1.7} />
+                {dict.routing.canvasBatchWireApply.replace(
+                  "{count}",
+                  String(batchChangedRules.length),
+                )}
+              </button>
+            </div>
+          </>
+        }
+      >
+        {activeBatchExit && (
+          <div className="space-y-3 p-4">
+            <div className="flex items-center justify-between gap-2 rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-3 py-2">
+              <div className="flex min-w-0 items-center gap-2">
+                {activeBatchExit.regionCode ? (
+                  <NodeLabel
+                    remark={activeBatchExit.title}
+                    region={activeBatchExit.regionCode}
+                    size="sm"
+                    className="font-semibold text-[var(--text-primary)]"
+                  />
+                ) : (
+                  <span className="truncate font-semibold text-[var(--text-primary)]">
+                    {activeBatchExit.title}
+                  </span>
+                )}
+              </div>
+              {activeBatchExit.protocolBadge && (
+                <span className="rounded-[5px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono text-[10.5px] text-[var(--text-secondary)]">
+                  {activeBatchExit.protocolBadge}
+                </span>
+              )}
+            </div>
+
+            <div className="flex items-center gap-2">
+              <div className="relative flex-1">
+                <Search
+                  className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-[var(--text-tertiary)]"
+                  strokeWidth={1.5}
+                />
+                <input
+                  type="text"
+                  value={batchSearch}
+                  onChange={(e) => setBatchSearch(e.target.value)}
+                  placeholder={dict.nodes.assignSearchPh}
+                  className="ui-input h-8 w-full pr-3 pl-8 text-[12px]"
+                />
+              </div>
+              <button
+                type="button"
+                onClick={() =>
+                  setBatchSelectedRuleIds(
+                    new Set(
+                      batchFilteredRules
+                        .filter((r) => r.target !== "direct" && r.target !== "reject")
+                        .map((r) => r.id),
+                    ),
+                  )
+                }
+                className="ui-btn-secondary h-8 px-2.5 text-[11.5px]"
+              >
+                {dict.nodes.assignSelectProxyRules}
+              </button>
+              <button
+                type="button"
+                onClick={() => setBatchSelectedRuleIds(new Set())}
+                className="ui-btn-ghost h-8 px-2 text-[11.5px]"
+              >
+                {dict.nodes.assignClearAll}
+              </button>
+            </div>
+
+            <div className="max-h-72 divide-y divide-[var(--border-hairline)] overflow-y-auto rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-surface)]">
+              {batchFilteredRules.map((r) => {
+                const checked = batchSelectedRuleIds.has(r.id);
+                const title = presets[r.id] ?? (locale === "en" ? r.titleEn : r.title);
+                const curRes = resolveTargetExit(r.target, nodes, mainNodeId, targetLabels, chains);
+                const curLabel =
+                  r.target === "main"
+                    ? dict.routing.optMain
+                    : r.target === "direct"
+                      ? dict.routing.optDirect
+                      : r.target === "reject"
+                        ? dict.routing.optReject
+                        : r.target.replace(/^node:/, "") === batchWireTarget
+                          ? dict.nodes.assignCurrentThis
+                          : curRes.label;
+                return (
+                  <label
+                    key={r.id}
+                    className={`flex items-center justify-between gap-2.5 px-3 py-2 text-[12px] transition-colors cursor-pointer ${
+                      checked ? "bg-[var(--accent-soft)]" : "hover:bg-[var(--bg-hover)]"
+                    }`}
+                  >
+                    <div className="flex min-w-0 items-center gap-2.5">
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        onChange={() =>
+                          setBatchSelectedRuleIds((prev) => {
+                            const next = new Set(prev);
+                            if (next.has(r.id)) next.delete(r.id);
+                            else next.add(r.id);
+                            return next;
+                          })
+                        }
+                        className="h-3.5 w-3.5 shrink-0 accent-[var(--accent-primary)]"
+                      />
+                      <div className="min-w-0">
+                        <div className="truncate font-medium text-[var(--text-primary)]">
+                          {title}
+                        </div>
+                        <div className="truncate font-mono text-[11px] text-[var(--text-secondary)]">
+                          {r.ruleSet ?? r.description}
+                        </div>
+                      </div>
+                    </div>
+                    <span className="max-w-[130px] shrink-0 truncate rounded-[6px] border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-1.5 py-0.5 text-[11px] text-[var(--text-secondary)]">
+                      {curLabel}
+                    </span>
+                  </label>
+                );
+              })}
+            </div>
+          </div>
+        )}
+      </DraggableDialog>
     </div>
   );
 }
