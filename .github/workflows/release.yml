@@ -374,13 +374,18 @@ jobs:
             -format UDZO \
             "release-artifacts/${DMG_NAME}"
 
-          ls -lh "release-artifacts/${DMG_NAME}"
+          TAR_NAME="bypax-${RELEASE_TAG}-${ARCH}-macos.app.tar.gz"
+          COPYFILE_DISABLE=1 tar -czf "release-artifacts/${TAR_NAME}" -C release-stage/dmg Bypax.app
+
+          ls -lh "release-artifacts/${DMG_NAME}" "release-artifacts/${TAR_NAME}"
 
       - name: Upload macOS release artifact
         uses: actions/upload-artifact@v4
         with:
           name: bypax-${{ needs.prepare.outputs.tag }}-${{ matrix.arch }}-macos
-          path: release-artifacts/*.dmg
+          path: |
+            release-artifacts/*.dmg
+            release-artifacts/*.app.tar.gz
 
   publish:
     name: Generate SHA256SUMS & Publish GitHub Release
@@ -408,7 +413,9 @@ jobs:
             "bypax-${TAG}-x86_64-windows-nodriver.zip"
             "bypax-${TAG}-x86_64-windows.exe"
             "bypax-${TAG}-aarch64-macos.dmg"
+            "bypax-${TAG}-aarch64-macos.app.tar.gz"
             "bypax-${TAG}-x86_64-macos.dmg"
+            "bypax-${TAG}-x86_64-macos.app.tar.gz"
           )
 
           for f in "${EXPECTED[@]}"; do
