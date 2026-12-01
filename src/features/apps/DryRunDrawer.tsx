@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { ArrowRight, CheckCircle2, Play, Route, X } from "lucide-react";
+import { ArrowRight, BookmarkPlus, CheckCircle2, Play, Route, X } from "lucide-react";
 import { parseFlagText } from "../../components/RegionFlag";
 import { SegmentedControl } from "../../components/SegmentedControl";
 import type { Dict } from "../../i18n";
@@ -9,6 +9,7 @@ import type {
   AppRuleTestTrace,
   NodeIR,
 } from "../../types";
+import type { RouteRegressionDraftSeed } from "../routing/RouteRegressionPanel";
 
 interface DryRunDrawerProps {
   dict: Dict;
@@ -19,6 +20,7 @@ interface DryRunDrawerProps {
   initialHost?: string;
   onRunTest: (query: AppRuleTestQuery) => Promise<AppRuleTestTrace | null>;
   onTestInRouting: (host: string) => void;
+  onSaveAsCase?: (seed: RouteRegressionDraftSeed) => void;
   onClose: () => void;
 }
 
@@ -31,6 +33,7 @@ export function DryRunDrawer({
   initialHost = "api.openai.com",
   onRunTest,
   onTestInRouting,
+  onSaveAsCase,
   onClose,
 }: DryRunDrawerProps) {
   const [processName, setProcessName] = useState(initialProcess);
@@ -372,6 +375,41 @@ export function DryRunDrawer({
                 >
                   <CheckCircle2 className="h-3.5 w-3.5 shrink-0" strokeWidth={1.6} />
                   <span className="truncate">{localizedTrace.badge}</span>
+                </div>
+              )}
+
+              {onSaveAsCase && (
+                <div className="border-t border-[var(--border-hairline)] pt-2.5">
+                  <button
+                    type="button"
+                    disabled={!host.trim()}
+                    onClick={() => {
+                      const parsedPort = Number.parseInt(port, 10);
+                      const expected =
+                        trace.bypassedToRouting || trace.finalTarget === "follow"
+                          ? "main"
+                          : trace.finalTarget || "direct";
+                      onSaveAsCase({
+                        name: processName.trim()
+                          ? `${processName.trim()} -> ${host.trim()}`
+                          : `${host.trim()} -> ${localizedTrace.badge}`,
+                        processName: processName.trim() || undefined,
+                        exePath: exePath.trim() || undefined,
+                        targetHost: host.trim(),
+                        targetPort: Number.isFinite(parsedPort) && parsedPort > 0 ? parsedPort : 443,
+                        protocol,
+                        expectedTarget: expected,
+                        nonce: Date.now(),
+                      });
+                    }}
+                    className="ui-btn-secondary h-7 w-full text-[11.5px]"
+                  >
+                    <BookmarkPlus
+                      className="h-3.5 w-3.5 text-[var(--text-secondary)]"
+                      strokeWidth={1.5}
+                    />
+                    {dict.tester.saveAsCase}
+                  </button>
                 </div>
               )}
             </div>

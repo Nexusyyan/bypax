@@ -1364,3 +1364,131 @@ pub struct SubscriptionUndoResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restored_main_node_id: Option<String>,
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RouteCaseStatus {
+    Pass,
+    Fail,
+    Unknown,
+    NotRun,
+}
+
+fn default_case_port() -> u16 {
+    443
+}
+
+fn default_case_protocol() -> String {
+    "tcp".to_string()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RouteRegressionCase {
+    pub id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exe_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ancestor_name: Option<String>,
+    pub target_host: String,
+    #[serde(default = "default_case_port")]
+    pub target_port: u16,
+    #[serde(default = "default_case_protocol")]
+    pub protocol: String,
+    pub expected_target: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes: Option<String>,
+    #[serde(default)]
+    pub created_at: String,
+    #[serde(default)]
+    pub updated_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_status: Option<RouteCaseStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_actual_target: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_matched_rule_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_matched_rule_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_run_at: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RouteRegressionCaseResult {
+    pub case_id: String,
+    pub case_name: String,
+    pub status: RouteCaseStatus,
+    pub changed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_status: Option<RouteCaseStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_actual_target: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_matched_rule_name: Option<String>,
+    pub expected_target: String,
+    pub expected_label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actual_target: Option<String>,
+    pub actual_label: String,
+    pub matched_layer: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched_rule_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched_rule_name: Option<String>,
+    pub matched_by: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unknown_reason: Option<String>,
+    #[serde(default)]
+    pub trace_steps: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RouteRegressionRunReport {
+    pub ran_at: String,
+    pub total: usize,
+    pub passed: usize,
+    pub failed: usize,
+    pub unknown: usize,
+    pub changed: usize,
+    pub results: Vec<RouteRegressionCaseResult>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_diff_separates_ui_preferences_from_core_config() {
+        let base = AppSettings::default();
+
+        // UI / host-only preferences MUST NOT trigger a sing-box restart.
+        let mut ui_only = base.clone();
+        ui_only.theme = "dark".to_string();
+        ui_only.locale = "en".to_string();
+        ui_only.minimize_to_tray = !base.minimize_to_tray;
+        ui_only.launch_at_login = !base.launch_at_login;
+        ui_only.auto_check_updates = !base.auto_check_updates;
+        ui_only.latency_strip_handshake = !base.latency_strip_handshake;
+        ui_only.service_mode = "elevated_worker".to_string();
+        ui_only.system_proxy_enabled = !base.system_proxy_enabled;
+        assert!(!base.affects_core_config(&ui_only));
+        assert!(!base.affects_app_proxy_engine(&ui_only));
+
+        // App-proxy engine toggles affect WinDivert helper only, not sing-box config.
+        let mut ap_only = base.clone();
+        ap_only.app_proxy_bypass_lan = !base.app_proxy_bypass_lan;
+        assert!(!base.affects_core_config(&ap_only));
+        assert!(base.affects_app_proxy_engine(&ap_only));
+
+        // Core port / DNS / log changes MUST trigger core reload.
+        let mut core_change = base.clone();
+        core_change.mixed_port = 20808;
+        assert!(base.affects_core_config(&core_change));
+    }
+}

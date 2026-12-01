@@ -21,6 +21,7 @@ pub use process::{
     InstalledAppItem, MockProcessTracker, ProcessInfo, ProcessTracker, SnapshotProcessTracker,
 };
 pub use rules::{
-    AppRuleTestQuery, AppRuleTestTrace, L4RouteDecision, L7DomainDecision, RuleEngine,
+    evaluate_route_regression_case, evaluate_route_regression_suite, AppRuleTestQuery,
+    AppRuleTestTrace, L4RouteDecision, L7DomainDecision, RouteRegressionEvalContext, RuleEngine,
 };
 pub use telemetry::AppProxyTelemetry;

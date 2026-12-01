@@ -1,5 +1,8 @@
 import { useEffect, useMemo, useState } from "react";
 import {
+  ArrowDown,
+  ArrowUp,
+  BookmarkPlus,
   Check,
   ChevronDown,
   ChevronRight,
@@ -25,6 +28,8 @@ import type {
   NodeIR,
   ProxyChain,
   RouteMode,
+  RouteRegressionCase,
+  RouteRegressionRunReport,
   RouteTestResult,
   RulePresetSpec,
   RuleSetStatus,
@@ -37,6 +42,10 @@ import {
   formatLatency,
   resolveTargetExit,
 } from "../../utils/nodes";
+import {
+  RouteRegressionPanel,
+  type RouteRegressionDraftSeed,
+} from "./RouteRegressionPanel";
 import { RoutingFlowCanvas } from "./RoutingFlowCanvas";
 
 const ROUTING_VIEW_STORAGE_KEY = "bypax-routing-view";
@@ -62,6 +71,9 @@ interface RoutingViewProps {
   nodes: NodeIR[];
   chains: ProxyChain[];
   rules: SimpleRoutingRule[];
+  regressionCases: RouteRegressionCase[];
+  regressionReport: RouteRegressionRunReport | null;
+  runningRegression: boolean;
   rulePresets: RulePresetSpec[];
   ruleSets: RuleSetStatus[];
   extraPorts: InboundPort[];
@@ -76,6 +88,9 @@ interface RoutingViewProps {
   onSyncRuleSets: (tags: string[]) => Promise<void>;
   onApplyStrategy: (strategyId: string) => Promise<void>;
   onTestRoute: (input: string, processName?: string) => Promise<RouteTestResult | null>;
+  onSaveRegressionCase: (testCase: RouteRegressionCase) => Promise<void>;
+  onDeleteRegressionCase: (id: string) => Promise<void>;
+  onRunRegressionCases: () => Promise<void>;
   onSavePort: (port: InboundPort) => void;
   onDeletePort: (id: string) => void;
   onGoToNodes: () => void;
@@ -91,6 +106,9 @@ export function RoutingView({
   nodes,
   chains,
   rules,
+  regressionCases,
+  regressionReport,
+  runningRegression,
   rulePresets,
   ruleSets,
   extraPorts,
@@ -105,6 +123,9 @@ export function RoutingView({
   onSyncRuleSets,
   onApplyStrategy,
   onTestRoute,
+  onSaveRegressionCase,
+  onDeleteRegressionCase,
+  onRunRegressionCases,
   onSavePort,
   onDeletePort,
   onGoToNodes,
@@ -134,6 +155,7 @@ export function RoutingView({
   const [testProcess, setTestProcess] = useState("");
   const [testResult, setTestResult] = useState<RouteTestResult | null>(null);
   const [testingRoute, setTestingRoute] = useState(false);
+  const [caseDraftSeed, setCaseDraftSeed] = useState<RouteRegressionDraftSeed | null>(null);
 
   const [portsOpen, setPortsOpen] = useState(false);
   const [showPresetModal, setShowPresetModal] = useState(false);
@@ -705,6 +727,38 @@ export function RoutingView({
                 <Play className="h-3.5 w-3.5" strokeWidth={1.5} />
                 {dict.routing.testBtn}
               </button>
+              <button
+                type="button"
+                disabled={!testInput.trim()}
+                onClick={() => {
+                  const hostClean = testInput.trim();
+                  const resolvedTarget = testResult?.target || "direct";
+                  const normalizedExpected =
+                    resolvedTarget === "direct" ||
+                    resolvedTarget === "reject" ||
+                    resolvedTarget === "main" ||
+                    resolvedTarget.startsWith("auto:") ||
+                    resolvedTarget.startsWith("chain:") ||
+                    resolvedTarget.startsWith("node:")
+                      ? resolvedTarget
+                      : `node:${resolvedTarget}`;
+                  setCaseDraftSeed({
+                    name: testProcess.trim()
+                      ? `${testProcess.trim()} -> ${hostClean}`
+                      : `${hostClean} -> ${displayExitLabel}`,
+                    processName: testProcess.trim() || undefined,
+                    targetHost: hostClean,
+                    targetPort: 443,
+                    protocol: "tcp",
+                    expectedTarget: normalizedExpected,
+                    nonce: Date.now(),
+                  });
+                }}
+                className="ui-btn-secondary h-8 px-3"
+              >
+                <BookmarkPlus className="h-3.5 w-3.5 text-[var(--text-secondary)]" strokeWidth={1.5} />
+                {dict.routing.regressionSaveFromTest}
+              </button>
             </div>
 
             <div className="grid grid-cols-2 gap-2.5 rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-3 text-[12px] sm:grid-cols-4">
@@ -774,6 +828,21 @@ export function RoutingView({
             </div>
           </div>
         </div>
+
+        {/* Savable Offline Route Regression Cases */}
+        <RouteRegressionPanel
+          dict={dict}
+          cases={regressionCases}
+          lastReport={regressionReport}
+          running={runningRegression}
+          nodes={nodes}
+          chains={chains}
+          mainNodeId={mainNodeId}
+          draftSeed={caseDraftSeed}
+          onSaveCase={onSaveRegressionCase}
+          onDeleteCase={onDeleteRegressionCase}
+          onRunAll={onRunRegressionCases}
+        />
 
         {/* Classic Community Site/IP Strategies */}
         <div className="max-w-5xl space-y-2">
@@ -848,9 +917,21 @@ export function RoutingView({
           </div>
 
           <div className="divide-y divide-[var(--border-hairline)]">
-            {rules.map((r) => {
+            {rules.map((r, ruleIdx) => {
               const title = presets[r.id] ?? (locale === "en" ? r.titleEn : r.title);
               const isHit = activeMatchedRuleId === r.id;
+              const swapRulePriority = (delta: -1 | 1) => {
+                const targetIdx = ruleIdx + delta;
+                if (targetIdx < 0 || targetIdx >= rules.length) return;
+                const reordered = [...rules];
+                const [moved] = reordered.splice(ruleIdx, 1);
+                reordered.splice(targetIdx, 0, moved);
+                const normalized = reordered.map((item, idx) => ({
+                  ...item,
+                  priority: (idx + 1) * 10,
+                }));
+                onBatchSaveRules(normalized);
+              };
               const resolved = resolveTargetExit(
                 r.target,
                 nodes,
@@ -931,7 +1012,27 @@ export function RoutingView({
                     )}
                   </div>
 
-                  <div className="col-span-2 flex items-center justify-end gap-1">
+                  <div className="col-span-2 flex items-center justify-end gap-0.5">
+                    <button
+                      type="button"
+                      disabled={ruleIdx === 0}
+                      onClick={() => swapRulePriority(-1)}
+                      aria-label={dict.routing.regressionMoveUp}
+                      title={dict.routing.regressionMoveUp}
+                      className="ui-btn-ghost h-7 w-6 p-0 disabled:opacity-30"
+                    >
+                      <ArrowUp className="h-3.5 w-3.5" strokeWidth={1.5} />
+                    </button>
+                    <button
+                      type="button"
+                      disabled={ruleIdx === rules.length - 1}
+                      onClick={() => swapRulePriority(1)}
+                      aria-label={dict.routing.regressionMoveDown}
+                      title={dict.routing.regressionMoveDown}
+                      className="ui-btn-ghost h-7 w-6 p-0 disabled:opacity-30"
+                    >
+                      <ArrowDown className="h-3.5 w-3.5" strokeWidth={1.5} />
+                    </button>
                     <button
                       type="button"
                       onClick={() => openEditModal(r)}

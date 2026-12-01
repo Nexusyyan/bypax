@@ -198,6 +198,76 @@ export interface SubscriptionUndoResult {
   restoredMainNodeId?: string | null;
 }
 
+export type RouteCaseStatus = "pass" | "fail" | "unknown" | "not_run";
+
+export interface RouteRegressionCase {
+  id: string;
+  name: string;
+  processName?: string | null;
+  exePath?: string | null;
+  ancestorName?: string | null;
+  targetHost: string;
+  targetPort: number;
+  protocol: string;
+  expectedTarget: string;
+  notes?: string | null;
+  createdAt: string;
+  updatedAt: string;
+  lastStatus?: RouteCaseStatus | null;
+  lastActualTarget?: string | null;
+  lastMatchedRuleId?: string | null;
+  lastMatchedRuleName?: string | null;
+  lastRunAt?: string | null;
+}
+
+export interface RouteRegressionCaseResult {
+  caseId: string;
+  caseName: string;
+  status: RouteCaseStatus;
+  changed: boolean;
+  previousStatus?: RouteCaseStatus | null;
+  previousActualTarget?: string | null;
+  previousMatchedRuleName?: string | null;
+  expectedTarget: string;
+  expectedLabel: string;
+  actualTarget?: string | null;
+  actualLabel: string;
+  matchedLayer: string;
+  matchedRuleId?: string | null;
+  matchedRuleName?: string | null;
+  matchedBy: string;
+  unknownReason?: string | null;
+  traceSteps: string[];
+}
+
+export interface RouteRegressionRunReport {
+  ranAt: string;
+  total: number;
+  passed: number;
+  failed: number;
+  unknown: number;
+  changed: number;
+  results: RouteRegressionCaseResult[];
+}
+
+export interface BatchAssignRoutingPayload {
+  mainNodeId?: string;
+  dnsRemoteDetour?: string;
+  routingRules?: SimpleRoutingRule[];
+  appRules?: AppProxyRule[];
+  inboundPorts?: InboundPort[];
+}
+
+export interface InboundPort {
+  id: string;
+  port: number;
+  note: string;
+  noteEn: string;
+  target: string;
+  enabled: boolean;
+  allowLan: boolean;
+}
+
 export interface SimpleRoutingRule {
   id: string;
   title: string;
@@ -750,6 +820,7 @@ export interface BootstrapPayload {
   subscriptions: SubscriptionGroup[];
   subscriptionUndos?: SubscriptionUndoInfo[];
   rules: SimpleRoutingRule[];
+  routeRegressionCases?: RouteRegressionCase[];
   extraPorts: InboundPort[];
   ruleSets: RuleSetStatus[];
   compiled: CompileOutput;

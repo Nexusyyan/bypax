@@ -1,12 +1,22 @@
 use crate::capture::{FiveTuple, TransportProtocol};
 use crate::process::{MockProcessTracker, ProcessInfo, ProcessTracker};
-use bypax_core::compiler::{build_app_proxy_target_bindings, match_auto_nodes};
-use bypax_core::model::{AppProxyRule, DomainOverrideAction, NodeIR, ProxyChain};
+use bypax_core::compiler::{
+    build_app_proxy_target_bindings, match_auto_nodes, offline_srs_fallback_domains,
+    MESH_AND_LOCAL_DOMAIN_SUFFIXES,
+};
+use bypax_core::model::{
+    AppProxyRule, AppSettings, DomainOverrideAction, NodeIR, ProxyChain, RouteCaseStatus,
+    RouteMode, RouteRegressionCase, RouteRegressionCaseResult, RouteRegressionRunReport,
+    SimpleRoutingRule,
+};
+use bypax_core::route_eval::{ip_matches_cidr, is_private_ip, normalize_test_target};
+use bypax_core::rule_cache::RuleCache;
 use bypax_ipc::{AppProxyRuleWire, AppProxyTargetBinding};
 use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr};
+use std::path::Path;
 use std::sync::RwLock;
 
 fn default_test_port() -> u16 {
@@ -979,6 +989,767 @@ fn match_process_chain(rule: &CompiledAppRule, chain: &[ProcessInfo]) -> Option<
     None
 }
 
+/// Offline evaluation inputs for saved route regression cases (100% offline, zero network I/O).
+pub struct RouteRegressionEvalContext<'a> {
+    pub app_rules: &'a [AppProxyRule],
+    pub routing_rules: &'a [SimpleRoutingRule],
+    pub settings: &'a AppSettings,
+    pub nodes: &'a [NodeIR],
+    pub chains: &'a [ProxyChain],
+    pub rule_cache: Option<&'a RuleCache>,
+    pub sing_box_path: Option<&'a Path>,
+}
+
+fn canonical_target_key(raw: &str) -> String {
+    let trimmed = raw.trim();
+    match trimmed.to_ascii_lowercase().as_str() {
+        "direct" => "direct".to_string(),
+        "reject" => "reject".to_string(),
+        "main" => "main".to_string(),
+        "follow" => "follow".to_string(),
+        _ => {
+            if let Some(rest) = trimmed.strip_prefix("auto:") {
+                format!("auto:{}", rest.trim().to_ascii_uppercase())
+            } else if let Some(rest) = trimmed.strip_prefix("AUTO:") {
+                format!("auto:{}", rest.trim().to_ascii_uppercase())
+            } else if let Some(rest) = trimmed.strip_prefix("chain:") {
+                format!("chain:{}", rest.trim())
+            } else if let Some(rest) = trimmed.strip_prefix("node:") {
+                format!("node:{}", rest.trim())
+            } else {
+                format!("node:{}", trimmed)
+            }
+        }
+    }
+}
+
+fn targets_match(expected: &str, actual: &str) -> bool {
+    canonical_target_key(expected) == canonical_target_key(actual)
+}
+
+fn domain_matches_suffix_local(host: &str, suffix: &str) -> bool {
+    let clean = suffix.trim().trim_start_matches('.').to_ascii_lowercase();
+    if clean.is_empty() {
+        return false;
+    }
+    host == clean || host.ends_with(&format!(".{clean}"))
+}
+
+struct RegressionOutcomeDraft {
+    status: RouteCaseStatus,
+    actual_target: Option<String>,
+    actual_label: String,
+    matched_layer: String,
+    matched_rule_id: Option<String>,
+    matched_rule_name: Option<String>,
+    matched_by: String,
+    unknown_reason: Option<String>,
+    trace_steps: Vec<String>,
+}
+
+fn finalize_regression_result(
+    case: &RouteRegressionCase,
+    ctx: &RouteRegressionEvalContext<'_>,
+    draft: RegressionOutcomeDraft,
+) -> RouteRegressionCaseResult {
+    let expected_label = describe_target(
+        &case.expected_target,
+        ctx.nodes,
+        ctx.chains,
+        ctx.settings.main_node_id.as_deref(),
+    );
+    let changed = match case.last_status {
+        Some(prev_status) => {
+            prev_status != draft.status
+                || case.last_actual_target != draft.actual_target
+                || case.last_matched_rule_id != draft.matched_rule_id
+        }
+        None => false,
+    };
+    RouteRegressionCaseResult {
+        case_id: case.id.clone(),
+        case_name: case.name.clone(),
+        status: draft.status,
+        changed,
+        previous_status: case.last_status,
+        previous_actual_target: case.last_actual_target.clone(),
+        previous_matched_rule_name: case.last_matched_rule_name.clone(),
+        expected_target: case.expected_target.clone(),
+        expected_label,
+        actual_target: draft.actual_target,
+        actual_label: draft.actual_label,
+        matched_layer: draft.matched_layer,
+        matched_rule_id: draft.matched_rule_id,
+        matched_rule_name: draft.matched_rule_name,
+        matched_by: draft.matched_by,
+        unknown_reason: draft.unknown_reason,
+        trace_steps: draft.trace_steps,
+    }
+}
+
+/// Evaluates a single saved route regression case 100% offline, reusing `RuleEngine`
+/// (`dry_run_trace`) for App Proxy rules and deterministic routing rules evaluation,
+/// while reporting `RouteCaseStatus::Unknown` whenever a candidate rule depends on
+/// runtime-only information (live DNS for CIDR/GeoIP, runtime exe path, or TLS SNI).
+pub fn evaluate_route_regression_case(
+    case: &RouteRegressionCase,
+    ctx: &RouteRegressionEvalContext<'_>,
+) -> RouteRegressionCaseResult {
+    let normalized_host = normalize_test_target(&case.target_host);
+    let parsed_ip = normalized_host.parse::<IpAddr>().ok();
+    let is_ip = parsed_ip.is_some();
+    let is_private = parsed_ip.map(is_private_ip).unwrap_or(false);
+    let protocol = match case.protocol.trim().to_ascii_lowercase().as_str() {
+        "udp" | "quic" => TransportProtocol::Udp,
+        _ => TransportProtocol::Tcp,
+    };
+    let port = if case.target_port == 0 {
+        443
+    } else {
+        case.target_port
+    };
+
+    let mut trace_steps: Vec<String> = Vec::new();
+    let main_id = ctx.settings.main_node_id.as_deref();
+
+    // 1. Evaluate App Proxy rules first (if not already bypassed by private IP + bypass_lan).
+    let lan_bypassed_at_app_layer = parsed_ip
+        .map(|ip| is_always_direct_ip(ip) || (ctx.settings.app_proxy_bypass_lan && is_private_ip(ip)))
+        .unwrap_or(false);
+
+    if !lan_bypassed_at_app_layer && ctx.app_rules.iter().any(|r| r.enabled) {
+        let bindings = build_app_proxy_target_bindings(ctx.app_rules, ctx.nodes, ctx.chains);
+        if let Ok(engine) =
+            RuleEngine::from_rules(ctx.app_rules, &bindings, ctx.settings.app_proxy_bypass_lan, &[])
+        {
+            let mut procs = Vec::new();
+            let mut parent_pid = 4u32;
+            if let Some(anc) = case
+                .ancestor_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                parent_pid = 41000;
+                procs.push(ProcessInfo {
+                    pid: parent_pid,
+                    parent_pid: 4,
+                    name: anc.to_string(),
+                    exe_path: None,
+                });
+            }
+            let resolved_proc_name = case
+                .process_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| {
+                    case.exe_path
+                        .as_deref()
+                        .and_then(|p| p.rsplit(['\\', '/']).next())
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                });
+            let pid = if let Some(ref pname) = resolved_proc_name {
+                procs.push(ProcessInfo {
+                    pid: 42424,
+                    parent_pid,
+                    name: pname.clone(),
+                    exe_path: case
+                        .exe_path
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string),
+                });
+                Some(42424)
+            } else {
+                None
+            };
+            let tracker = MockProcessTracker::with_processes(procs);
+            let chain = pid
+                .map(|p| tracker.ancestor_chain(p))
+                .unwrap_or_default();
+            let has_exe_path = case
+                .exe_path
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty());
+
+            // Pre-scan compiled App Proxy rules in priority order to surface runtime-only
+            // Unknown conditions before falling back or using placeholder IPs.
+            let mut matched_direct_app_rule: Option<(String, String, Option<String>)> = None;
+            let mut matched_app_rule_for_trace = false;
+            for rule in &engine.rules {
+                if !rule.protocols.is_empty() && !rule.protocols.contains(&protocol) {
+                    continue;
+                }
+                if !rule.dst_ports.is_empty() && !rule.dst_ports.contains(&port) {
+                    continue;
+                }
+                let matched_ancestor = if rule.has_proc_criteria() {
+                    if let Some(anc) = match_process_chain(rule, &chain) {
+                        anc
+                    } else {
+                        let path_only_rule = rule.process_names_lower.is_empty()
+                            && (!rule.path_prefixes_norm.is_empty()
+                                || !rule.path_contains_norm.is_empty()
+                                || !rule.mac_bundle_paths_norm.is_empty());
+                        if path_only_rule && resolved_proc_name.is_some() && !has_exe_path {
+                            let reason = format!(
+                                "App rule '{}' matches by executable or bundle path, which requires runtime process path information",
+                                rule.name
+                            );
+                            trace_steps.push(reason.clone());
+                            return finalize_regression_result(
+                                case,
+                                ctx,
+                                RegressionOutcomeDraft {
+                                    status: RouteCaseStatus::Unknown,
+                                    actual_target: None,
+                                    actual_label: "Unknown".to_string(),
+                                    matched_layer: "app_proxy".to_string(),
+                                    matched_rule_id: Some(rule.id.clone()),
+                                    matched_rule_name: Some(rule.name.clone()),
+                                    matched_by: "runtime_exe_path_required".to_string(),
+                                    unknown_reason: Some(reason),
+                                    trace_steps,
+                                },
+                            );
+                        }
+                        continue;
+                    }
+                } else {
+                    None
+                };
+
+                // Process, port, and protocol matched: check dst_cidrs next.
+                if !rule.dst_cidrs.is_empty() {
+                    let Some(ip) = parsed_ip else {
+                        let reason = format!(
+                            "App rule '{}' filters by destination CIDR, which requires runtime DNS resolution for '{}'",
+                            rule.name, normalized_host
+                        );
+                        trace_steps.push(reason.clone());
+                        return finalize_regression_result(
+                            case,
+                            ctx,
+                            RegressionOutcomeDraft {
+                                status: RouteCaseStatus::Unknown,
+                                actual_target: None,
+                                actual_label: "Unknown".to_string(),
+                                matched_layer: "app_proxy".to_string(),
+                                matched_rule_id: Some(rule.id.clone()),
+                                matched_rule_name: Some(rule.name.clone()),
+                                matched_by: "runtime_dns_for_app_cidr".to_string(),
+                                unknown_reason: Some(reason),
+                                trace_steps,
+                            },
+                        );
+                    };
+                    if !rule.dst_cidrs.iter().any(|net| net.contains(&ip)) {
+                        continue;
+                    }
+                }
+
+                // Rule definitely matched at L4. Check if L7 domain overrides need runtime SNI.
+                if !rule.domains.is_empty() && is_ip && protocol == TransportProtocol::Tcp {
+                    let reason = format!(
+                        "App rule '{}' defines L7 domain overrides that require runtime TLS SNI / HTTP Host for raw IP '{}'",
+                        rule.name, normalized_host
+                    );
+                    trace_steps.push(reason.clone());
+                    return finalize_regression_result(
+                        case,
+                        ctx,
+                        RegressionOutcomeDraft {
+                            status: RouteCaseStatus::Unknown,
+                            actual_target: None,
+                            actual_label: "Unknown".to_string(),
+                            matched_layer: "app_proxy".to_string(),
+                            matched_rule_id: Some(rule.id.clone()),
+                            matched_rule_name: Some(rule.name.clone()),
+                            matched_by: "runtime_sni_required".to_string(),
+                            unknown_reason: Some(reason),
+                            trace_steps,
+                        },
+                    );
+                }
+
+                if rule.local_action.as_deref() == Some("direct") && rule.domains.is_empty() {
+                    matched_direct_app_rule =
+                        Some((rule.id.clone(), rule.name.clone(), matched_ancestor));
+                } else {
+                    matched_app_rule_for_trace = true;
+                }
+                break;
+            }
+
+            if let Some((rule_id, rule_name, matched_ancestor)) = matched_direct_app_rule {
+                let via = matched_ancestor
+                    .as_deref()
+                    .map(|a| format!(" (via ancestor {a})"))
+                    .unwrap_or_default();
+                trace_steps.push(format!("App Proxy: matched rule {rule_name}{via} -> Direct"));
+                let status = if targets_match(&case.expected_target, "direct") {
+                    RouteCaseStatus::Pass
+                } else {
+                    RouteCaseStatus::Fail
+                };
+                return finalize_regression_result(
+                    case,
+                    ctx,
+                    RegressionOutcomeDraft {
+                        status,
+                        actual_target: Some("direct".to_string()),
+                        actual_label: describe_target("direct", ctx.nodes, ctx.chains, main_id),
+                        matched_layer: "app_proxy".to_string(),
+                        matched_rule_id: Some(rule_id),
+                        matched_rule_name: Some(rule_name),
+                        matched_by: "app_rule:direct".to_string(),
+                        unknown_reason: None,
+                        trace_steps,
+                    },
+                );
+            }
+
+            if matched_app_rule_for_trace {
+                let query = AppRuleTestQuery {
+                    process_name: case.process_name.clone(),
+                    exe_path: case.exe_path.clone(),
+                    ancestor_name: case.ancestor_name.clone(),
+                    ancestor_path: None,
+                    host: if is_ip { None } else { Some(normalized_host.clone()) },
+                    dst_ip: parsed_ip.map(|ip| ip.to_string()),
+                    dst_port: port,
+                    protocol: case.protocol.clone(),
+                };
+                let trace = RuleEngine::dry_run_trace(
+                    ctx.app_rules,
+                    &query,
+                    ctx.nodes,
+                    ctx.chains,
+                    main_id,
+                    ctx.settings.app_proxy_bypass_lan,
+                );
+                trace_steps.push(trace.step1_process_match.clone());
+                if trace.matched_domain_pattern.is_some() {
+                    trace_steps.push(trace.step2_domain_override.clone());
+                }
+
+                if !trace.bypassed_to_routing {
+                    let delegates_to_routing = trace.final_target == "follow"
+                        && !targets_match(&case.expected_target, "follow");
+                    if !delegates_to_routing {
+                        trace_steps.push(format!("Final exit: {}", trace.resolved_label));
+                        let matched_by = if let Some(ref pat) = trace.matched_domain_pattern {
+                            format!(
+                                "app_domain_override:{pat}:{}",
+                                trace.domain_override_action.as_deref().unwrap_or("proxy")
+                            )
+                        } else if let Some(ref anc) = trace.matched_via_ancestor {
+                            format!("app_rule_ancestor:{anc}")
+                        } else {
+                            "app_rule".to_string()
+                        };
+                        let status = if targets_match(&case.expected_target, &trace.final_target) {
+                            RouteCaseStatus::Pass
+                        } else {
+                            RouteCaseStatus::Fail
+                        };
+                        return finalize_regression_result(
+                            case,
+                            ctx,
+                            RegressionOutcomeDraft {
+                                status,
+                                actual_target: Some(trace.final_target),
+                                actual_label: trace.resolved_label,
+                                matched_layer: "app_proxy".to_string(),
+                                matched_rule_id: trace.matched_rule_id,
+                                matched_rule_name: trace.matched_rule_name,
+                                matched_by,
+                                unknown_reason: None,
+                                trace_steps,
+                            },
+                        );
+                    }
+                    trace_steps.push(
+                        "App Proxy rule delegates to Routing rules (Follow Routing)".to_string(),
+                    );
+                }
+            }
+        }
+    }
+
+    // 2. Private / LAN IP and internal domain suffixes always go direct.
+    if is_private {
+        let matched_by = match parsed_ip {
+            Some(IpAddr::V4(v4))
+                if v4.octets()[0] == 100 && (64..=127).contains(&v4.octets()[1]) =>
+            {
+                "ip_cidr:100.64.0.0/10".to_string()
+            }
+            _ => "ip_is_private".to_string(),
+        };
+        trace_steps.push(format!("Built-in LAN bypass ({matched_by}) -> Direct"));
+        let status = if targets_match(&case.expected_target, "direct") {
+            RouteCaseStatus::Pass
+        } else {
+            RouteCaseStatus::Fail
+        };
+        return finalize_regression_result(
+            case,
+            ctx,
+            RegressionOutcomeDraft {
+                status,
+                actual_target: Some("direct".to_string()),
+                actual_label: describe_target("direct", ctx.nodes, ctx.chains, main_id),
+                matched_layer: "builtin".to_string(),
+                matched_rule_id: None,
+                matched_rule_name: Some("Private & LAN Bypass".to_string()),
+                matched_by,
+                unknown_reason: None,
+                trace_steps,
+            },
+        );
+    }
+
+    if !is_ip {
+        if let Some(suf) = MESH_AND_LOCAL_DOMAIN_SUFFIXES
+            .iter()
+            .find(|s| domain_matches_suffix_local(&normalized_host, s))
+        {
+            let matched_by = format!("private_domain_suffix:{suf}");
+            trace_steps.push(format!("Built-in LAN domain ({matched_by}) -> Direct"));
+            let status = if targets_match(&case.expected_target, "direct") {
+                RouteCaseStatus::Pass
+            } else {
+                RouteCaseStatus::Fail
+            };
+            return finalize_regression_result(
+                case,
+                ctx,
+                RegressionOutcomeDraft {
+                    status,
+                    actual_target: Some("direct".to_string()),
+                    actual_label: describe_target("direct", ctx.nodes, ctx.chains, main_id),
+                    matched_layer: "builtin".to_string(),
+                    matched_rule_id: None,
+                    matched_rule_name: Some("Private & LAN Bypass".to_string()),
+                    matched_by,
+                    unknown_reason: None,
+                    trace_steps,
+                },
+            );
+        }
+    }
+
+    // 3. Global / Direct route modes override rule list.
+    if ctx.settings.route_mode == RouteMode::Direct {
+        trace_steps.push("Route mode Direct -> Direct".to_string());
+        let status = if targets_match(&case.expected_target, "direct") {
+            RouteCaseStatus::Pass
+        } else {
+            RouteCaseStatus::Fail
+        };
+        return finalize_regression_result(
+            case,
+            ctx,
+            RegressionOutcomeDraft {
+                status,
+                actual_target: Some("direct".to_string()),
+                actual_label: describe_target("direct", ctx.nodes, ctx.chains, main_id),
+                matched_layer: "mode".to_string(),
+                matched_rule_id: None,
+                matched_rule_name: Some("Direct Mode".to_string()),
+                matched_by: "clash_mode:direct".to_string(),
+                unknown_reason: None,
+                trace_steps,
+            },
+        );
+    }
+
+    if ctx.settings.route_mode == RouteMode::Global {
+        trace_steps.push("Route mode Global -> Main Exit".to_string());
+        let status = if targets_match(&case.expected_target, "main") {
+            RouteCaseStatus::Pass
+        } else {
+            RouteCaseStatus::Fail
+        };
+        return finalize_regression_result(
+            case,
+            ctx,
+            RegressionOutcomeDraft {
+                status,
+                actual_target: Some("main".to_string()),
+                actual_label: describe_target("main", ctx.nodes, ctx.chains, main_id),
+                matched_layer: "mode".to_string(),
+                matched_rule_id: None,
+                matched_rule_name: Some("Global Mode".to_string()),
+                matched_by: "clash_mode:global".to_string(),
+                unknown_reason: None,
+                trace_steps,
+            },
+        );
+    }
+
+    // 4. Rule mode: walk enabled routing rules in strict priority order.
+    let proc_clean = case
+        .process_name
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+
+    let mut sorted: Vec<&SimpleRoutingRule> =
+        ctx.routing_rules.iter().filter(|r| r.enabled).collect();
+    sorted.sort_by(|a, b| a.priority.cmp(&b.priority).then_with(|| a.id.cmp(&b.id)));
+
+    for rule in sorted {
+        let rule_label = if rule.title_en.trim().is_empty() {
+            rule.title.clone()
+        } else {
+            rule.title_en.clone()
+        };
+        let mut matched_by: Option<String> = None;
+        let mut srs_checked_locally = false;
+
+        if let Some(ref srs_tag) = rule.rule_set {
+            let clean_tag = srs_tag.trim();
+            if !clean_tag.is_empty() {
+                if let (Some(cache), Some(sb)) = (ctx.rule_cache, ctx.sing_box_path) {
+                    if let Some(hit) = cache.match_local_srs(sb, clean_tag, &normalized_host) {
+                        srs_checked_locally = true;
+                        if hit {
+                            matched_by = Some(format!("rule_set:{clean_tag}.srs"));
+                        }
+                    }
+                }
+                if !srs_checked_locally && !is_ip && rule.patterns.is_empty() {
+                    let fallbacks = offline_srs_fallback_domains(clean_tag);
+                    if let Some(pat) = fallbacks
+                        .iter()
+                        .find(|p| domain_matches_suffix_local(&normalized_host, p))
+                    {
+                        matched_by = Some(format!("rule_set:{clean_tag}(fallback:{pat})"));
+                    }
+                }
+            }
+        }
+
+        if matched_by.is_none() && !is_ip {
+            if let Some(pat) = rule
+                .patterns
+                .iter()
+                .find(|p| domain_matches_suffix_local(&normalized_host, p))
+            {
+                matched_by = Some(format!(
+                    "domain_suffix:{}",
+                    pat.trim().trim_start_matches('.')
+                ));
+            }
+        }
+
+        if matched_by.is_none() && !is_ip {
+            if let Some(kw) = rule.domain_keywords.iter().find(|k| {
+                let needle = k.trim().to_ascii_lowercase();
+                !needle.is_empty() && normalized_host.contains(&needle)
+            }) {
+                matched_by = Some(format!("domain_keyword:{}", kw.trim()));
+            }
+        }
+
+        if matched_by.is_none() {
+            if let Some(ip) = parsed_ip {
+                if let Some(cidr) = rule.ip_cidrs.iter().find(|c| ip_matches_cidr(ip, c)) {
+                    matched_by = Some(format!("ip_cidr:{}", cidr.trim()));
+                }
+            }
+        }
+
+        if matched_by.is_none() {
+            if let Some(ref proc_val) = proc_clean {
+                if let Some(p) = rule
+                    .process_names
+                    .iter()
+                    .find(|pn| pn.trim().eq_ignore_ascii_case(proc_val))
+                {
+                    matched_by = Some(format!("process_name:{}", p.trim()));
+                }
+            }
+        }
+
+        if let Some(reason) = matched_by {
+            let actual_label = describe_target(&rule.target, ctx.nodes, ctx.chains, main_id);
+            trace_steps.push(format!(
+                "Routing: matched '{}' ({reason}) -> {}",
+                rule_label, actual_label
+            ));
+            let status = if targets_match(&case.expected_target, &rule.target) {
+                RouteCaseStatus::Pass
+            } else {
+                RouteCaseStatus::Fail
+            };
+            return finalize_regression_result(
+                case,
+                ctx,
+                RegressionOutcomeDraft {
+                    status,
+                    actual_target: Some(rule.target.clone()),
+                    actual_label,
+                    matched_layer: "routing".to_string(),
+                    matched_rule_id: Some(rule.id.clone()),
+                    matched_rule_name: Some(rule_label),
+                    matched_by: reason,
+                    unknown_reason: None,
+                    trace_steps,
+                },
+            );
+        }
+
+        // Did not match deterministically: check if this rule requires runtime-only info.
+        if !is_ip && !rule.ip_cidrs.is_empty() {
+            let reason = format!(
+                "Routing rule '{}' uses IP/CIDR matchers, which require runtime DNS resolution for '{}'",
+                rule_label, normalized_host
+            );
+            trace_steps.push(reason.clone());
+            return finalize_regression_result(
+                case,
+                ctx,
+                RegressionOutcomeDraft {
+                    status: RouteCaseStatus::Unknown,
+                    actual_target: None,
+                    actual_label: "Unknown".to_string(),
+                    matched_layer: "routing".to_string(),
+                    matched_rule_id: Some(rule.id.clone()),
+                    matched_rule_name: Some(rule_label),
+                    matched_by: "runtime_dns_for_ip_rule".to_string(),
+                    unknown_reason: Some(reason),
+                    trace_steps,
+                },
+            );
+        }
+
+        if let Some(ref srs_tag) = rule.rule_set {
+            let clean_tag = srs_tag.trim();
+            if !clean_tag.is_empty() {
+                if !is_ip && clean_tag.to_ascii_lowercase().starts_with("geoip-") {
+                    let reason = format!(
+                        "Routing rule '{}' uses GeoIP rule-set '{}', which requires runtime DNS resolution for '{}'",
+                        rule_label, clean_tag, normalized_host
+                    );
+                    trace_steps.push(reason.clone());
+                    return finalize_regression_result(
+                        case,
+                        ctx,
+                        RegressionOutcomeDraft {
+                            status: RouteCaseStatus::Unknown,
+                            actual_target: None,
+                            actual_label: "Unknown".to_string(),
+                            matched_layer: "routing".to_string(),
+                            matched_rule_id: Some(rule.id.clone()),
+                            matched_rule_name: Some(rule_label),
+                            matched_by: format!("runtime_dns_for_geoip:{clean_tag}"),
+                            unknown_reason: Some(reason),
+                            trace_steps,
+                        },
+                    );
+                }
+                if !srs_checked_locally
+                    && offline_srs_fallback_domains(clean_tag).is_empty()
+                    && rule.patterns.is_empty()
+                    && rule.domain_keywords.is_empty()
+                    && rule.ip_cidrs.is_empty()
+                    && rule.process_names.is_empty()
+                {
+                    let reason = format!(
+                        "Routing rule '{}' depends on uncached rule-set '{}', which cannot be evaluated offline",
+                        rule_label, clean_tag
+                    );
+                    trace_steps.push(reason.clone());
+                    return finalize_regression_result(
+                        case,
+                        ctx,
+                        RegressionOutcomeDraft {
+                            status: RouteCaseStatus::Unknown,
+                            actual_target: None,
+                            actual_label: "Unknown".to_string(),
+                            matched_layer: "routing".to_string(),
+                            matched_rule_id: Some(rule.id.clone()),
+                            matched_rule_name: Some(rule_label),
+                            matched_by: format!("uncached_rule_set:{clean_tag}"),
+                            unknown_reason: Some(reason),
+                            trace_steps,
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    // 5. Default fallback (`final: main`).
+    let actual_label = describe_target("main", ctx.nodes, ctx.chains, main_id);
+    trace_steps.push(format!("Default fallback (final) -> {}", actual_label));
+    let status = if targets_match(&case.expected_target, "main") {
+        RouteCaseStatus::Pass
+    } else {
+        RouteCaseStatus::Fail
+    };
+    finalize_regression_result(
+        case,
+        ctx,
+        RegressionOutcomeDraft {
+            status,
+            actual_target: Some("main".to_string()),
+            actual_label,
+            matched_layer: "fallback".to_string(),
+            matched_rule_id: None,
+            matched_rule_name: Some("Default Fallback".to_string()),
+            matched_by: "final".to_string(),
+            unknown_reason: None,
+            trace_steps,
+        },
+    )
+}
+
+/// Evaluates all saved route regression cases 100% offline and aggregates summary counts.
+pub fn evaluate_route_regression_suite(
+    cases: &[RouteRegressionCase],
+    ctx: &RouteRegressionEvalContext<'_>,
+) -> RouteRegressionRunReport {
+    let ran_at = chrono::Utc::now().to_rfc3339();
+    let mut results = Vec::with_capacity(cases.len());
+    let mut passed = 0usize;
+    let mut failed = 0usize;
+    let mut unknown = 0usize;
+    let mut changed = 0usize;
+
+    for case in cases {
+        let res = evaluate_route_regression_case(case, ctx);
+        match res.status {
+            RouteCaseStatus::Pass => passed += 1,
+            RouteCaseStatus::Fail => failed += 1,
+            RouteCaseStatus::Unknown => unknown += 1,
+            RouteCaseStatus::NotRun => {}
+        }
+        if res.changed {
+            changed += 1;
+        }
+        results.push(res);
+    }
+
+    RouteRegressionRunReport {
+        ran_at,
+        total: results.len(),
+        passed,
+        failed,
+        unknown,
+        changed,
+        results,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1077,5 +1848,498 @@ mod tests {
         );
         assert_eq!(trace.domain_override_action.as_deref(), Some("reject"));
         assert!(!trace.bypassed_to_routing);
+    }
+
+    #[test]
+    fn regression_cases_priority_reorder_breaks_only_affected_case_and_restores_offline() {
+        use bypax_core::storage::Store;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut store = Store::open(&tmp.path().join("route-regression.db")).expect("open store");
+
+        let nodes = vec![
+            NodeIR::new("n-jp-02", Protocol::Vless, "JP Tokyo-02", "jp2.example.com", 443, "Sub"),
+            NodeIR::new("n-us-01", Protocol::Trojan, "US SanJose-01", "us1.example.com", 443, "Sub"),
+        ];
+        let settings = AppSettings {
+            main_node_id: Some("n-us-01".to_string()),
+            route_mode: RouteMode::Rule,
+            app_proxy_bypass_lan: true,
+            ..Default::default()
+        };
+
+        let mut routing_rules = vec![
+            SimpleRoutingRule {
+                id: "r-intranet".to_string(),
+                title: "Intranet Direct".to_string(),
+                title_en: "Intranet Direct".to_string(),
+                description: "intranet.corp".to_string(),
+                patterns: vec!["intranet.corp".to_string()],
+                domain_keywords: Vec::new(),
+                ip_cidrs: Vec::new(),
+                process_names: Vec::new(),
+                rule_set: None,
+                target: "direct".to_string(),
+                enabled: true,
+                priority: 10,
+            },
+            SimpleRoutingRule {
+                id: "r-corp-proxy".to_string(),
+                title: "Corp Catch-All Proxy".to_string(),
+                title_en: "Corp Catch-All Proxy".to_string(),
+                description: "corp".to_string(),
+                patterns: vec!["corp".to_string()],
+                domain_keywords: Vec::new(),
+                ip_cidrs: Vec::new(),
+                process_names: Vec::new(),
+                rule_set: None,
+                target: "n-us-01".to_string(),
+                enabled: true,
+                priority: 20,
+            },
+        ];
+
+        let mut app_rules = vec![
+            AppProxyRule {
+                id: "app-cursor-jp".to_string(),
+                name: "Cursor -> JP".to_string(),
+                enabled: true,
+                priority: 1,
+                preset_id: None,
+                process_names: vec!["Cursor.exe".to_string()],
+                path_prefixes: Vec::new(),
+                path_contains: Vec::new(),
+                mac_bundle_paths: Vec::new(),
+                ignored_external_children: Vec::new(),
+                include_children: true,
+                domains: Vec::new(),
+                dst_cidrs: Vec::new(),
+                dst_ports: Vec::new(),
+                protocols: vec!["tcp".to_string()],
+                target: "node:n-jp-02".to_string(),
+            },
+            AppProxyRule {
+                id: "app-cursor-direct-override".to_string(),
+                name: "Cursor Direct Override".to_string(),
+                enabled: true,
+                priority: 2,
+                preset_id: None,
+                process_names: vec!["Cursor.exe".to_string()],
+                path_prefixes: Vec::new(),
+                path_contains: Vec::new(),
+                mac_bundle_paths: Vec::new(),
+                ignored_external_children: Vec::new(),
+                include_children: true,
+                domains: Vec::new(),
+                dst_cidrs: Vec::new(),
+                dst_ports: Vec::new(),
+                protocols: vec!["tcp".to_string()],
+                target: "direct".to_string(),
+            },
+        ];
+
+        // Persist the two acceptance test cases locally via Store CRUD.
+        let case_intranet = store
+            .upsert_route_regression_case(&RouteRegressionCase {
+                id: "rc-intranet".to_string(),
+                name: "Intranet site direct".to_string(),
+                process_name: None,
+                exe_path: None,
+                ancestor_name: None,
+                target_host: "portal.intranet.corp".to_string(),
+                target_port: 443,
+                protocol: "tcp".to_string(),
+                expected_target: "direct".to_string(),
+                notes: None,
+                created_at: String::new(),
+                updated_at: String::new(),
+                last_status: None,
+                last_actual_target: None,
+                last_matched_rule_id: None,
+                last_matched_rule_name: None,
+                last_run_at: None,
+            })
+            .expect("save intranet case");
+        let case_app = store
+            .upsert_route_regression_case(&RouteRegressionCase {
+                id: "rc-cursor-jp".to_string(),
+                name: "Cursor -> JP Node".to_string(),
+                process_name: Some("Cursor.exe".to_string()),
+                exe_path: None,
+                ancestor_name: None,
+                target_host: "api.openai.com".to_string(),
+                target_port: 443,
+                protocol: "tcp".to_string(),
+                expected_target: "node:n-jp-02".to_string(),
+                notes: None,
+                created_at: String::new(),
+                updated_at: String::new(),
+                last_status: None,
+                last_actual_target: None,
+                last_matched_rule_id: None,
+                last_matched_rule_name: None,
+                last_run_at: None,
+            })
+            .expect("save app case");
+        assert_eq!(store.list_route_regression_cases().unwrap().len(), 2);
+
+        // Run 1: initial baseline -> both PASS offline.
+        let cases1 = store.list_route_regression_cases().unwrap();
+        let rep1 = evaluate_route_regression_suite(
+            &cases1,
+            &RouteRegressionEvalContext {
+                app_rules: &app_rules,
+                routing_rules: &routing_rules,
+                settings: &settings,
+                nodes: &nodes,
+                chains: &[],
+                rule_cache: None,
+                sing_box_path: None,
+            },
+        );
+        assert_eq!(rep1.total, 2);
+        assert_eq!(rep1.passed, 2);
+        assert_eq!(rep1.failed, 0);
+        assert_eq!(rep1.unknown, 0);
+        assert_eq!(rep1.changed, 0);
+        store
+            .record_route_regression_results(&rep1.ran_at, &rep1.results)
+            .unwrap();
+
+        // Run 2: invert App Proxy rule priority -> ONLY "Cursor -> JP Node" fails & reports changed.
+        app_rules[0].priority = 2;
+        app_rules[1].priority = 1;
+        let cases2 = store.list_route_regression_cases().unwrap();
+        let rep2 = evaluate_route_regression_suite(
+            &cases2,
+            &RouteRegressionEvalContext {
+                app_rules: &app_rules,
+                routing_rules: &routing_rules,
+                settings: &settings,
+                nodes: &nodes,
+                chains: &[],
+                rule_cache: None,
+                sing_box_path: None,
+            },
+        );
+        assert_eq!(rep2.passed, 1);
+        assert_eq!(rep2.failed, 1);
+        assert_eq!(rep2.changed, 1);
+        let r2_intra = rep2.results.iter().find(|r| r.case_id == case_intranet.id).unwrap();
+        let r2_app = rep2.results.iter().find(|r| r.case_id == case_app.id).unwrap();
+        assert_eq!(r2_intra.status, RouteCaseStatus::Pass);
+        assert!(!r2_intra.changed);
+        assert_eq!(r2_app.status, RouteCaseStatus::Fail);
+        assert!(r2_app.changed);
+        assert_eq!(r2_app.previous_status, Some(RouteCaseStatus::Pass));
+        assert_eq!(
+            r2_app.matched_rule_name.as_deref(),
+            Some("Cursor Direct Override")
+        );
+        store
+            .record_route_regression_results(&rep2.ran_at, &rep2.results)
+            .unwrap();
+
+        // Run 3: restore App Proxy rule priority -> BOTH pass again, with Cursor marked changed (Fail -> Pass).
+        app_rules[0].priority = 1;
+        app_rules[1].priority = 2;
+        let cases3 = store.list_route_regression_cases().unwrap();
+        let rep3 = evaluate_route_regression_suite(
+            &cases3,
+            &RouteRegressionEvalContext {
+                app_rules: &app_rules,
+                routing_rules: &routing_rules,
+                settings: &settings,
+                nodes: &nodes,
+                chains: &[],
+                rule_cache: None,
+                sing_box_path: None,
+            },
+        );
+        assert_eq!(rep3.passed, 2);
+        assert_eq!(rep3.failed, 0);
+        assert_eq!(rep3.changed, 1);
+        let r3_app = rep3.results.iter().find(|r| r.case_id == case_app.id).unwrap();
+        assert_eq!(r3_app.status, RouteCaseStatus::Pass);
+        assert!(r3_app.changed);
+        assert_eq!(r3_app.previous_status, Some(RouteCaseStatus::Fail));
+        store
+            .record_route_regression_results(&rep3.ran_at, &rep3.results)
+            .unwrap();
+
+        // Run 4: invert Routing rule priority -> ONLY "Intranet site direct" fails while Cursor stays Pass.
+        routing_rules[0].priority = 30;
+        routing_rules[1].priority = 5;
+        let cases4 = store.list_route_regression_cases().unwrap();
+        let rep4 = evaluate_route_regression_suite(
+            &cases4,
+            &RouteRegressionEvalContext {
+                app_rules: &app_rules,
+                routing_rules: &routing_rules,
+                settings: &settings,
+                nodes: &nodes,
+                chains: &[],
+                rule_cache: None,
+                sing_box_path: None,
+            },
+        );
+        assert_eq!(rep4.passed, 1);
+        assert_eq!(rep4.failed, 1);
+        assert_eq!(rep4.changed, 1);
+        let r4_intra = rep4.results.iter().find(|r| r.case_id == case_intranet.id).unwrap();
+        assert_eq!(r4_intra.status, RouteCaseStatus::Fail);
+        assert!(r4_intra.changed);
+        assert_eq!(
+            r4_intra.matched_rule_name.as_deref(),
+            Some("Corp Catch-All Proxy")
+        );
+        store
+            .record_route_regression_results(&rep4.ran_at, &rep4.results)
+            .unwrap();
+
+        // Run 5: restore Routing rule priority -> all pass again.
+        routing_rules[0].priority = 10;
+        routing_rules[1].priority = 20;
+        let cases5 = store.list_route_regression_cases().unwrap();
+        let rep5 = evaluate_route_regression_suite(
+            &cases5,
+            &RouteRegressionEvalContext {
+                app_rules: &app_rules,
+                routing_rules: &routing_rules,
+                settings: &settings,
+                nodes: &nodes,
+                chains: &[],
+                rule_cache: None,
+                sing_box_path: None,
+            },
+        );
+        assert_eq!(rep5.passed, 2);
+        assert_eq!(rep5.failed, 0);
+
+        // Delete CRUD check.
+        assert!(store.delete_route_regression_case(&case_intranet.id).unwrap());
+        assert_eq!(store.list_route_regression_cases().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn regression_evaluator_reports_unknown_for_runtime_only_conditions() {
+        let nodes = vec![NodeIR::new(
+            "n-jp-02",
+            Protocol::Vless,
+            "JP-02",
+            "jp2.example.com",
+            443,
+            "Sub",
+        )];
+        let settings = AppSettings {
+            main_node_id: Some("n-jp-02".to_string()),
+            route_mode: RouteMode::Rule,
+            app_proxy_bypass_lan: true,
+            ..Default::default()
+        };
+
+        let mk_case = |proc_name: Option<&str>, exe: Option<&str>, host: &str| RouteRegressionCase {
+            id: "rc-u".to_string(),
+            name: "Unknown Check".to_string(),
+            process_name: proc_name.map(str::to_string),
+            exe_path: exe.map(str::to_string),
+            ancestor_name: None,
+            target_host: host.to_string(),
+            target_port: 443,
+            protocol: "tcp".to_string(),
+            expected_target: "direct".to_string(),
+            notes: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+            last_status: None,
+            last_actual_target: None,
+            last_matched_rule_id: None,
+            last_matched_rule_name: None,
+            last_run_at: None,
+        };
+
+        // 1. App Proxy rule with dst_cidrs against an unresolved domain -> Unknown.
+        let cidr_app_rule = vec![AppProxyRule {
+            id: "app-cidr".to_string(),
+            name: "Curl Intranet CIDR".to_string(),
+            enabled: true,
+            priority: 1,
+            preset_id: None,
+            process_names: vec!["curl.exe".to_string()],
+            path_prefixes: Vec::new(),
+            path_contains: Vec::new(),
+            mac_bundle_paths: Vec::new(),
+            ignored_external_children: Vec::new(),
+            include_children: false,
+            domains: Vec::new(),
+            dst_cidrs: vec!["10.20.0.0/16".to_string()],
+            dst_ports: Vec::new(),
+            protocols: vec!["tcp".to_string()],
+            target: "direct".to_string(),
+        }];
+        let res_cidr = evaluate_route_regression_case(
+            &mk_case(Some("curl.exe"), None, "internal.example.com"),
+            &RouteRegressionEvalContext {
+                app_rules: &cidr_app_rule,
+                routing_rules: &[],
+                settings: &settings,
+                nodes: &nodes,
+                chains: &[],
+                rule_cache: None,
+                sing_box_path: None,
+            },
+        );
+        assert_eq!(res_cidr.status, RouteCaseStatus::Unknown);
+        assert_eq!(res_cidr.matched_by, "runtime_dns_for_app_cidr");
+        assert!(res_cidr.unknown_reason.is_some());
+
+        // 2. Path-only App Proxy rule when test case omits exe_path -> Unknown; supplying exe_path -> Pass.
+        let path_app_rule = vec![AppProxyRule {
+            id: "app-path".to_string(),
+            name: "Path-Only Tool".to_string(),
+            enabled: true,
+            priority: 1,
+            preset_id: None,
+            process_names: Vec::new(),
+            path_prefixes: Vec::new(),
+            path_contains: vec![r"\Programs\MyTool\".to_string()],
+            mac_bundle_paths: Vec::new(),
+            ignored_external_children: Vec::new(),
+            include_children: false,
+            domains: Vec::new(),
+            dst_cidrs: Vec::new(),
+            dst_ports: Vec::new(),
+            protocols: vec!["tcp".to_string()],
+            target: "direct".to_string(),
+        }];
+        let res_no_path = evaluate_route_regression_case(
+            &mk_case(Some("mytool.exe"), None, "api.example.com"),
+            &RouteRegressionEvalContext {
+                app_rules: &path_app_rule,
+                routing_rules: &[],
+                settings: &settings,
+                nodes: &nodes,
+                chains: &[],
+                rule_cache: None,
+                sing_box_path: None,
+            },
+        );
+        assert_eq!(res_no_path.status, RouteCaseStatus::Unknown);
+        assert_eq!(res_no_path.matched_by, "runtime_exe_path_required");
+
+        let res_with_path = evaluate_route_regression_case(
+            &mk_case(
+                Some("mytool.exe"),
+                Some(r"C:\Programs\MyTool\mytool.exe"),
+                "api.example.com",
+            ),
+            &RouteRegressionEvalContext {
+                app_rules: &path_app_rule,
+                routing_rules: &[],
+                settings: &settings,
+                nodes: &nodes,
+                chains: &[],
+                rule_cache: None,
+                sing_box_path: None,
+            },
+        );
+        assert_eq!(res_with_path.status, RouteCaseStatus::Pass);
+
+        // 3. App Proxy rule with L7 domain overrides evaluated on a raw public IP without SNI -> Unknown.
+        let sni_app_rule = vec![AppProxyRule {
+            id: "app-sni".to_string(),
+            name: "Browser L7 Override".to_string(),
+            enabled: true,
+            priority: 1,
+            preset_id: None,
+            process_names: vec!["browser.exe".to_string()],
+            path_prefixes: Vec::new(),
+            path_contains: Vec::new(),
+            mac_bundle_paths: Vec::new(),
+            ignored_external_children: Vec::new(),
+            include_children: false,
+            domains: vec![DomainOverride {
+                pattern: "*.corp.example".to_string(),
+                action: DomainOverrideAction::Direct,
+            }],
+            dst_cidrs: Vec::new(),
+            dst_ports: Vec::new(),
+            protocols: vec!["tcp".to_string()],
+            target: "node:n-jp-02".to_string(),
+        }];
+        let res_sni = evaluate_route_regression_case(
+            &mk_case(Some("browser.exe"), None, "93.184.216.34"),
+            &RouteRegressionEvalContext {
+                app_rules: &sni_app_rule,
+                routing_rules: &[],
+                settings: &settings,
+                nodes: &nodes,
+                chains: &[],
+                rule_cache: None,
+                sing_box_path: None,
+            },
+        );
+        assert_eq!(res_sni.status, RouteCaseStatus::Unknown);
+        assert_eq!(res_sni.matched_by, "runtime_sni_required");
+
+        // 4. Routing rule with GeoIP rule-set on a domain name -> Unknown offline.
+        let geoip_rules = vec![SimpleRoutingRule {
+            id: "classic-geoip-cn".to_string(),
+            title: "China IPs".to_string(),
+            title_en: "China IPs".to_string(),
+            description: "geoip-cn".to_string(),
+            patterns: Vec::new(),
+            domain_keywords: Vec::new(),
+            ip_cidrs: Vec::new(),
+            process_names: Vec::new(),
+            rule_set: Some("geoip-cn".to_string()),
+            target: "direct".to_string(),
+            enabled: true,
+            priority: 10,
+        }];
+        let res_geoip = evaluate_route_regression_case(
+            &mk_case(None, None, "mystery-host.example"),
+            &RouteRegressionEvalContext {
+                app_rules: &[],
+                routing_rules: &geoip_rules,
+                settings: &settings,
+                nodes: &nodes,
+                chains: &[],
+                rule_cache: None,
+                sing_box_path: None,
+            },
+        );
+        assert_eq!(res_geoip.status, RouteCaseStatus::Unknown);
+        assert!(res_geoip.matched_by.starts_with("runtime_dns_for_geoip:"));
+
+        // 5. Routing rule with uncached custom rule-set (no fallback) -> Unknown offline.
+        let custom_srs_rules = vec![SimpleRoutingRule {
+            id: "r-custom-srs".to_string(),
+            title: "Custom Org Set".to_string(),
+            title_en: "Custom Org Set".to_string(),
+            description: "geosite-custom-org".to_string(),
+            patterns: Vec::new(),
+            domain_keywords: Vec::new(),
+            ip_cidrs: Vec::new(),
+            process_names: Vec::new(),
+            rule_set: Some("geosite-custom-org".to_string()),
+            target: "direct".to_string(),
+            enabled: true,
+            priority: 10,
+        }];
+        let res_srs = evaluate_route_regression_case(
+            &mk_case(None, None, "mystery-host.example"),
+            &RouteRegressionEvalContext {
+                app_rules: &[],
+                routing_rules: &custom_srs_rules,
+                settings: &settings,
+                nodes: &nodes,
+                chains: &[],
+                rule_cache: None,
+                sing_box_path: None,
+            },
+        );
+        assert_eq!(res_srs.status, RouteCaseStatus::Unknown);
+        assert!(res_srs.matched_by.starts_with("uncached_rule_set:"));
     }
 }
