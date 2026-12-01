@@ -5,7 +5,6 @@ use bypax_core::compiler::build_app_proxy_target_bindings;
 use bypax_core::core_manager::CoreManager;
 use bypax_core::model::{AppProxyRule, CaptureMode, NodeIR, RouteMode};
 use bypax_core::netguard::NetGuard;
-use bypax_core::parser::parse_payload;
 use bypax_core::route_eval::evaluate_route_target;
 use bypax_core::rule_cache::RuleCache;
 use bypax_core::storage::{DataPaths, Store};
@@ -452,10 +451,17 @@ impl AgentClient {
         let mut store = self.open_store()?;
         let subs = store.list_subscriptions()?;
         let targets: Vec<_> = match subscription_id {
-            Some(ref id) if !id.trim().is_empty() => subs
-                .into_iter()
-                .filter(|s| s.id == id.trim() || s.name.eq_ignore_ascii_case(id.trim()))
-                .collect(),
+            Some(ref id) if !id.trim().is_empty() => {
+                let needle = id.trim();
+                let by_id: Vec<_> = subs.iter().filter(|s| s.id == needle).cloned().collect();
+                if !by_id.is_empty() {
+                    by_id
+                } else {
+                    subs.into_iter()
+                        .filter(|s| s.name.eq_ignore_ascii_case(needle))
+                        .collect()
+                }
+            }
             _ => subs,
         };
 
@@ -472,13 +478,8 @@ impl AgentClient {
             )
             .await
             {
-                Ok((body, via)) => match parse_payload(&body, &sub.name) {
-                    Ok(summary) => {
-                        let mut next = sub.clone();
-                        next.last_updated = Some(chrono::Utc::now().to_rfc3339());
-                        next.node_count = summary.nodes.len();
-                        store.replace_group_nodes(&next.name, &summary.nodes)?;
-                        store.upsert_subscription(&next)?;
+                Ok((body, via)) => match store.apply_subscription_payload(&sub, &body) {
+                    Ok((next, _)) => {
                         updated_list.push(json!({
                             "id": next.id,
                             "name": next.name,

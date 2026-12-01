@@ -53,6 +53,7 @@ export interface NodeIR {
   server: string;
   port: number;
   group: string;
+  subscriptionId?: string | null;
   region: string;
   uuid?: string;
   username?: string;

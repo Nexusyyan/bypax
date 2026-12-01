@@ -48,6 +48,7 @@ import {
   compareConnectionsBySort,
   toggleConnectionSort,
 } from "../features/monitor/sortHelpers";
+import { mockBackend } from "../api/mockState";
 
 function collectLeafKeys(obj: Record<string, unknown>, prefix = ""): string[] {
   const keys: string[] = [];
@@ -894,5 +895,33 @@ describe("Bypax frontend utilities, brand hygiene & i18n parity", () => {
       "c1",
       "c3",
     ]);
+  });
+
+  it("syncs system proxy state on stopCore and isolates same-name subscriptions in preview backend", () => {
+    const bootBefore = mockBackend.getBootstrapState();
+    expect(bootBefore.coreInfo.running).toBe(true);
+    expect(bootBefore.coreInfo.netguardArmed).toBe(true);
+    expect(bootBefore.settings.systemProxyEnabled).toBe(true);
+
+    const stopped = mockBackend.stopCore();
+    expect(stopped.running).toBe(false);
+    expect(stopped.netguardArmed).toBe(false);
+    const bootAfterStop = mockBackend.getBootstrapState();
+    expect(bootAfterStop.settings.systemProxyEnabled).toBe(false);
+    expect(bootAfterStop.captureMode).toBe("off");
+
+    const subA = mockBackend.importSubscription("SharedName", "https://a.example.com/sub");
+    const subB = mockBackend.importSubscription("SharedName", "https://b.example.com/sub");
+    expect(subA.id).not.toBe(subB.id);
+
+    mockBackend.updateSubscription({ ...subA, name: "RenamedA" }, false);
+    const afterRename = mockBackend.getBootstrapState();
+    expect(afterRename.nodes.filter((n) => n.subscriptionId === subA.id && n.group === "RenamedA")).toHaveLength(2);
+    expect(afterRename.nodes.filter((n) => n.subscriptionId === subB.id && n.group === "SharedName")).toHaveLength(2);
+
+    mockBackend.deleteSubscription(subA.id, true);
+    const afterDelete = mockBackend.getBootstrapState();
+    expect(afterDelete.nodes.filter((n) => n.subscriptionId === subA.id)).toHaveLength(0);
+    expect(afterDelete.nodes.filter((n) => n.subscriptionId === subB.id)).toHaveLength(2);
   });
 });

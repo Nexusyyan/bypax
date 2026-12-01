@@ -224,6 +224,7 @@ export function NodeParamForm({
       server: cleanServer,
       port: effectivePort,
       group: cleanGroup,
+      subscriptionId: initialNode?.subscriptionId ?? undefined,
       region: region.trim().toUpperCase() || "OTHER",
       uuid: uuid.trim() || undefined,
       username: username.trim() || undefined,

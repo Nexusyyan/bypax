@@ -5,7 +5,6 @@ mod tray;
 
 use bypax_core::control::ControlClient;
 use bypax_core::model::CaptureMode;
-use bypax_core::parser::parse_payload;
 use bypax_core::updater::{
     cleanup_post_update_artifacts, fetch_text_via_channels, CURRENT_APP_VERSION,
     RESUME_AFTER_UPDATE_ARG, RESUME_APP_PROXY_ARG, RESUME_CORE_ARG, RESUME_SYS_PROXY_ARG,
@@ -440,29 +439,27 @@ pub fn run() {
                         else {
                             continue;
                         };
-                        let Ok(summary) = parse_payload(&body, &sub.name) else {
-                            continue;
-                        };
-                        if summary.nodes.is_empty() {
-                            continue;
-                        }
-                        let mut updated = sub.clone();
-                        updated.last_updated = Some(chrono::Utc::now().to_rfc3339());
-                        updated.node_count = summary.nodes.len();
                         if let Ok(mut store) = state.store.lock() {
-                            if store
-                                .replace_group_nodes(&updated.name, &summary.nodes)
-                                .is_ok()
-                                && store.upsert_subscription(&updated).is_ok()
-                            {
-                                state.push_log(
-                                    "INFO",
-                                    format!(
-                                        "subscription: auto-refreshed [{}] ({} nodes via {})",
-                                        updated.name, updated.node_count, via
-                                    ),
-                                );
-                                refreshed_any = true;
+                            match store.apply_subscription_payload(&sub, &body) {
+                                Ok((updated, _)) => {
+                                    state.push_log(
+                                        "INFO",
+                                        format!(
+                                            "subscription: auto-refreshed [{}] ({} nodes via {})",
+                                            updated.name, updated.node_count, via
+                                        ),
+                                    );
+                                    refreshed_any = true;
+                                }
+                                Err(err) => {
+                                    state.push_log(
+                                        "WARN",
+                                        format!(
+                                            "subscription: auto-refresh skipped for [{}] ({})",
+                                            sub.name, err
+                                        ),
+                                    );
+                                }
                             }
                         }
                     }

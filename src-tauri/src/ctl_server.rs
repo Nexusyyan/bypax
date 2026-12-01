@@ -4,7 +4,6 @@ use bypax_appproxy::{AppRuleTestQuery, ProcessTracker, RuleEngine};
 use bypax_core::compiler::chain_outbound_tag;
 use bypax_core::control::ControlClient;
 use bypax_core::model::{AppProxyRule, CaptureMode, NodeIR, RouteMode};
-use bypax_core::parser::parse_payload;
 use bypax_core::route_eval::evaluate_route_target;
 use bypax_core::tester::batch_real_delay_with_progress;
 use bypax_core::updater::{fetch_text_via_channels, CURRENT_APP_VERSION};
@@ -444,10 +443,17 @@ async fn dispatch_ctl_request(
                 store.list_subscriptions().map_err(|e| e.to_string())?
             };
             let targets: Vec<_> = match subscription_id {
-                Some(ref id) if !id.trim().is_empty() => subs
-                    .into_iter()
-                    .filter(|s| s.id == id.trim() || s.name.eq_ignore_ascii_case(id.trim()))
-                    .collect(),
+                Some(ref id) if !id.trim().is_empty() => {
+                    let needle = id.trim();
+                    let by_id: Vec<_> = subs.iter().filter(|s| s.id == needle).cloned().collect();
+                    if !by_id.is_empty() {
+                        by_id
+                    } else {
+                        subs.into_iter()
+                            .filter(|s| s.name.eq_ignore_ascii_case(needle))
+                            .collect()
+                    }
+                }
                 _ => subs,
             };
 
@@ -471,28 +477,24 @@ async fn dispatch_ctl_request(
                 )
                 .await
                 {
-                    Ok((body, via)) => match parse_payload(&body, &sub.name) {
-                        Ok(summary) => {
-                            let mut next = sub.clone();
-                            next.last_updated = Some(chrono::Utc::now().to_rfc3339());
-                            next.node_count = summary.nodes.len();
-                            if let Ok(mut store) = state.store.lock() {
-                                if store
-                                    .replace_group_nodes(&next.name, &summary.nodes)
-                                    .is_ok()
-                                    && store.upsert_subscription(&next).is_ok()
-                                {
-                                    refreshed.push(json!({
-                                        "id": next.id,
-                                        "name": next.name,
-                                        "nodeCount": next.node_count,
-                                        "via": via
-                                    }));
-                                }
+                    Ok((body, via)) => {
+                        let apply_res = state
+                            .store
+                            .lock()
+                            .map_err(|_| anyhow::anyhow!("store lock poisoned"))
+                            .and_then(|mut store| store.apply_subscription_payload(&sub, &body));
+                        match apply_res {
+                            Ok((next, _)) => {
+                                refreshed.push(json!({
+                                    "id": next.id,
+                                    "name": next.name,
+                                    "nodeCount": next.node_count,
+                                    "via": via
+                                }));
                             }
+                            Err(e) => errors.push(format!("{}: {}", sub.name, e)),
                         }
-                        Err(e) => errors.push(format!("{}: {}", sub.name, e)),
-                    },
+                    }
                     Err(e) => errors.push(format!("{}: {}", sub.name, e)),
                 }
             }

@@ -89,6 +89,8 @@ pub struct NodeIR {
     pub server: String,
     pub port: u16,
     pub group: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subscription_id: Option<String>,
     pub region: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uuid: Option<String>,
@@ -168,6 +170,7 @@ impl NodeIR {
             server: server_str,
             port,
             group: group.into(),
+            subscription_id: None,
             region,
             uuid: None,
             username: None,

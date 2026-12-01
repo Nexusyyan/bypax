@@ -66,6 +66,8 @@ export type PreviewScenario =
   | "deleted-node"
   | "update-ready";
 
+let mockSubSeq = 0;
+
 function readScenario(): PreviewScenario {
   if (typeof window === "undefined") return "default";
   const raw = new URLSearchParams(window.location.search).get("scenario");
@@ -216,6 +218,7 @@ const MOCK_NODES: NodeIR[] = [
     server: "tokyo02.edge-relay.example",
     port: 443,
     group: "Studio Sub",
+    subscriptionId: "sub-studio",
     region: "JP",
     wgLocalAddress: [],
     realDelayMs: 64,
@@ -229,6 +232,7 @@ const MOCK_NODES: NodeIR[] = [
     server: "tokyo02.edge-relay.example",
     port: 8443,
     group: "Studio Sub",
+    subscriptionId: "sub-studio",
     region: "JP",
     wgLocalAddress: [],
     realDelayMs: 58,
@@ -242,6 +246,7 @@ const MOCK_NODES: NodeIR[] = [
     server: "hk01.edge-relay.example",
     port: 8443,
     group: "Studio Sub",
+    subscriptionId: "sub-studio",
     region: "HK",
     wgLocalAddress: [],
     realDelayMs: 42,
@@ -255,6 +260,7 @@ const MOCK_NODES: NodeIR[] = [
     server: "198.51.100.20",
     port: 2053,
     group: "Studio Sub",
+    subscriptionId: "sub-studio",
     region: "HK",
     wgLocalAddress: [],
     realDelayMs: 51,
@@ -268,6 +274,7 @@ const MOCK_NODES: NodeIR[] = [
     server: "sg01.edge-relay.example",
     port: 443,
     group: "Studio Sub",
+    subscriptionId: "sub-studio",
     region: "SG",
     wgLocalAddress: [],
     realDelayMs: 118,
@@ -1348,8 +1355,9 @@ export const mockBackend = {
     ensureInit();
     const cleanName = name.trim() || "Subscription";
     const cleanUrl = url.trim();
+    const seq = ++mockSubSeq;
     const sub: SubscriptionGroup = {
-      id: `sub-${Date.now().toString(36)}`,
+      id: `sub-${Date.now().toString(36)}-${seq}`,
       name: cleanName,
       url: cleanUrl,
       autoUpdateHours,
@@ -1362,24 +1370,26 @@ export const mockBackend = {
     store.subscriptions = [...store.subscriptions, sub];
     const extra: NodeIR[] = [
       {
-        id: `n-sub-${Date.now()}-1`,
+        id: `n-sub-${Date.now()}-${seq}-1`,
         protocol: "vless",
         remark: `US ${cleanName}-Edge-01 REALITY`,
         server: "edge01.sub-demo.example",
         port: 443,
         group: cleanName,
+        subscriptionId: sub.id,
         region: "US",
         wgLocalAddress: [],
         realDelayMs: 95,
         createdAt: new Date().toISOString(),
       },
       {
-        id: `n-sub-${Date.now()}-2`,
+        id: `n-sub-${Date.now()}-${seq}-2`,
         protocol: "hysteria2",
         remark: `US ${cleanName}-Edge-01 HY2-8443`,
         server: "edge01.sub-demo.example",
         port: 8443,
         group: cleanName,
+        subscriptionId: sub.id,
         region: "US",
         wgLocalAddress: [],
         realDelayMs: 82,
@@ -1397,7 +1407,9 @@ export const mockBackend = {
     const updated: SubscriptionGroup = {
       ...existing,
       lastUpdated: new Date().toISOString(),
-      nodeCount: store.nodes.filter((n) => n.group === existing.name).length,
+      nodeCount: store.nodes.filter((n) =>
+        n.subscriptionId ? n.subscriptionId === existing.id : n.group === existing.name,
+      ).length,
     };
     store.subscriptions = store.subscriptions.map((s) => (s.id === id ? updated : s));
     return updated;
@@ -1415,7 +1427,9 @@ export const mockBackend = {
     }
     if (existing.name !== cleanName) {
       store.nodes = store.nodes.map((n) =>
-        n.group === existing.name ? { ...n, group: cleanName } : n,
+        (n.subscriptionId ? n.subscriptionId === existing.id : n.group === existing.name)
+          ? { ...n, group: cleanName, subscriptionId: existing.id }
+          : n,
       );
     }
     const updated: SubscriptionGroup = {
@@ -1427,7 +1441,9 @@ export const mockBackend = {
       groupRule: sub.groupRule ?? null,
       userAgent: sub.userAgent ?? null,
       lastUpdated: refreshNow ? new Date().toISOString() : existing.lastUpdated,
-      nodeCount: store.nodes.filter((n) => n.group === cleanName).length,
+      nodeCount: store.nodes.filter((n) =>
+        n.subscriptionId ? n.subscriptionId === existing.id : n.group === cleanName,
+      ).length,
     };
     store.subscriptions = store.subscriptions.map((s) => (s.id === sub.id ? updated : s));
     return updated;
@@ -1438,7 +1454,9 @@ export const mockBackend = {
     const existing = store.subscriptions.find((s) => s.id === id);
     store.subscriptions = store.subscriptions.filter((s) => s.id !== id);
     if (deleteNodes && existing) {
-      store.nodes = store.nodes.filter((n) => n.group !== existing.name);
+      store.nodes = store.nodes.filter((n) =>
+        n.subscriptionId ? n.subscriptionId !== existing.id : n.group !== existing.name,
+      );
       if (
         store.settings.mainNodeId &&
         !store.settings.mainNodeId.startsWith("chain:") &&
