@@ -271,12 +271,12 @@ impl AgentClient {
                  because the local proxy core is not running. Launch Bypax first."
             );
         }
+        let guard = NetGuard::new(&self.paths.runtime_dir);
+        guard.disable_system_proxy()?;
         let store = self.open_store()?;
         let mut settings = store.load_settings()?;
         settings.system_proxy_enabled = false;
         store.save_settings(&settings)?;
-        let guard = NetGuard::new(&self.paths.runtime_dir);
-        guard.disable_system_proxy()?;
         Ok(json!({
             "ok": true,
             "controlMode": "offline",

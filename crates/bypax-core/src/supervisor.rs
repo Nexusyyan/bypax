@@ -5,9 +5,11 @@ use anyhow::{anyhow, Context, Result};
 use serde_json::Value;
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader};
+use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 pub const MAX_LOG_RING_ENTRIES: usize = 1000;
 
@@ -255,8 +257,60 @@ impl CoreSupervisor {
         self.active_config.as_ref()
     }
 
+    fn write_runtime_config(&self, config: &Value) -> Result<PathBuf> {
+        std::fs::create_dir_all(&self.runtime_dir)?;
+        let cfg_path = self.runtime_dir.join("runtime.json");
+        let tmp_path = self.runtime_dir.join("runtime.json.tmp");
+        std::fs::write(&tmp_path, serde_json::to_string_pretty(config)?)?;
+        std::fs::rename(&tmp_path, &cfg_path)?;
+        Ok(cfg_path)
+    }
+
+    fn spawn_and_attach(&self, sing_box_path: &Path, cfg_path: &Path) -> Result<ManagedProcess> {
+        let mut proc = spawn_managed_process(sing_box_path, cfg_path)?;
+        let stdout = proc.child.stdout.take();
+        let stderr = proc.child.stderr.take();
+        // sing-box writes all normal INFO logs to stderr by default; never classify stderr as WARN.
+        spawn_log_reader(stdout, Arc::clone(&self.logs));
+        spawn_log_reader(stderr, Arc::clone(&self.logs));
+        Ok(proc)
+    }
+
+    fn verify_started_process(proc: &mut ManagedProcess, expected_port: Option<u16>) -> Result<()> {
+        let deadline = Instant::now() + Duration::from_millis(1200);
+        let min_liveness_check = Instant::now() + Duration::from_millis(180);
+        loop {
+            if !proc.is_running() {
+                return Err(anyhow!(
+                    "sing-box process exited immediately after startup (check listen port conflicts or config errors)"
+                ));
+            }
+            if let Some(port) = expected_port {
+                let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+                if TcpStream::connect_timeout(&addr, Duration::from_millis(60)).is_ok() {
+                    return Ok(());
+                }
+            } else if Instant::now() >= min_liveness_check {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                // Process stayed alive through the readiness window.
+                return if proc.is_running() {
+                    Ok(())
+                } else {
+                    Err(anyhow!(
+                        "sing-box process exited before opening its listener"
+                    ))
+                };
+            }
+            std::thread::sleep(Duration::from_millis(40));
+        }
+    }
+
     /// Runs `sing-box check -c` first. If preflight fails, the currently running `sing-box`
     /// process is NEVER stopped or interrupted, preserving active connections cleanly.
+    /// If the spawned process exits immediately (e.g. port bind error), rolls back to the
+    /// previous working config automatically.
     pub fn apply_config(
         &mut self,
         sing_box_path: &Path,
@@ -275,32 +329,69 @@ impl CoreSupervisor {
             return Ok(report);
         }
 
+        let was_running = self.is_running();
+        let prev_config = self.active_config.clone();
+        let expected_port = extract_mixed_inbound_port(&candidate_config);
+
         // Write verified candidate atomically to runtime.json.
-        std::fs::create_dir_all(&self.runtime_dir)?;
-        let cfg_path = self.runtime_dir.join("runtime.json");
-        let tmp_path = self.runtime_dir.join("runtime.json.tmp");
-        std::fs::write(&tmp_path, serde_json::to_string_pretty(&candidate_config)?)?;
-        std::fs::rename(&tmp_path, &cfg_path)?;
+        let cfg_path = self.write_runtime_config(&candidate_config)?;
 
         // Stop previous instance only AFTER preflight passed.
         if let Some(mut old) = self.process.take() {
             old.terminate();
         }
 
-        let mut proc = spawn_managed_process(sing_box_path, &cfg_path)?;
-        let stdout = proc.child.stdout.take();
-        let stderr = proc.child.stderr.take();
-        // sing-box writes all normal INFO logs to stderr by default; never classify stderr as WARN.
-        spawn_log_reader(stdout, Arc::clone(&self.logs));
-        spawn_log_reader(stderr, Arc::clone(&self.logs));
+        let start_res = self
+            .spawn_and_attach(sing_box_path, &cfg_path)
+            .and_then(|mut proc| {
+                if let Err(err) = Self::verify_started_process(&mut proc, expected_port) {
+                    proc.terminate();
+                    return Err(err);
+                }
+                Ok(proc)
+            });
 
-        self.push_log(
-            "INFO",
-            format!("supervisor: started sing-box (pid {})", proc.pid()),
-        );
-        self.process = Some(proc);
-        self.active_config = Some(candidate_config);
-        Ok(report)
+        match start_res {
+            Ok(proc) => {
+                self.push_log(
+                    "INFO",
+                    format!("supervisor: started sing-box (pid {})", proc.pid()),
+                );
+                self.process = Some(proc);
+                self.active_config = Some(candidate_config);
+                Ok(report)
+            }
+            Err(err) => {
+                self.push_log(
+                    "ERROR",
+                    format!("supervisor: failed to start new config ({}); attempting rollback", err),
+                );
+                if was_running {
+                    if let Some(old_cfg) = prev_config {
+                        if let Ok(old_path) = self.write_runtime_config(&old_cfg) {
+                            if let Ok(mut restored) = self.spawn_and_attach(sing_box_path, &old_path)
+                            {
+                                let old_port = extract_mixed_inbound_port(&old_cfg);
+                                if Self::verify_started_process(&mut restored, old_port).is_ok() {
+                                    self.push_log(
+                                        "WARN",
+                                        format!(
+                                            "supervisor: rolled back to previous sing-box config (pid {})",
+                                            restored.pid()
+                                        ),
+                                    );
+                                    self.process = Some(restored);
+                                    self.active_config = Some(old_cfg);
+                                } else {
+                                    restored.terminate();
+                                }
+                            }
+                        }
+                    }
+                }
+                Err(err)
+            }
+        }
     }
 
     pub fn stop(&mut self) {
@@ -423,6 +514,20 @@ fn spawn_log_reader<R: std::io::Read + Send + 'static>(
             }
         }
     });
+}
+
+fn extract_mixed_inbound_port(config: &Value) -> Option<u16> {
+    let inbounds = config.get("inbounds")?.as_array()?;
+    let mixed = inbounds
+        .iter()
+        .find(|i| i.get("tag").and_then(Value::as_str) == Some("mixed-in"))
+        .or_else(|| {
+            inbounds
+                .iter()
+                .find(|i| i.get("type").and_then(Value::as_str) == Some("mixed"))
+        })?;
+    let port = mixed.get("listen_port")?.as_u64()?;
+    u16::try_from(port).ok().filter(|&p| p > 0)
 }
 
 fn first_line(s: &str) -> &str {
