@@ -42,6 +42,7 @@ import type {
   PrivilegedServiceStatus,
   ProcessInfoDto,
   ProxyChain,
+  RouteCaseStatus,
   RouteMode,
   RouteTestResult,
   RulePresetSpec,
@@ -50,7 +51,14 @@ import type {
   ServiceActionKind,
   SetCaptureModeResult,
   SimpleRoutingRule,
+  SubscriptionAffectedReference,
+  SubscriptionCommitResult,
   SubscriptionGroup,
+  SubscriptionNodeChange,
+  SubscriptionNodeSummary,
+  SubscriptionRefreshPreview,
+  SubscriptionUndoInfo,
+  SubscriptionUndoResult,
   SyncRuleSetsResult,
 } from "../types";
 
@@ -67,6 +75,23 @@ export type PreviewScenario =
   | "update-ready";
 
 let mockSubSeq = 0;
+let mockPreviewSeq = 0;
+let mockCaseSeq = 0;
+
+interface MockStagedPreview {
+  previewToken: string;
+  subscriptionId: string;
+  baseRevision: string;
+  nextNodes: NodeIR[];
+}
+
+interface MockUndoSnapshot {
+  subscription: SubscriptionGroup;
+  nodes: NodeIR[];
+  previousMainNodeId: string | null;
+  mainInSub: boolean;
+  savedAt: string;
+}
 
 function readScenario(): PreviewScenario {
   if (typeof window === "undefined") return "default";
@@ -97,6 +122,9 @@ interface MockStore {
   nodes: NodeIR[];
   chains: ProxyChain[];
   subscriptions: SubscriptionGroup[];
+  subscriptionRevisions: Record<string, number>;
+  subscriptionPreviews: Record<string, MockStagedPreview>;
+  subscriptionUndos: Record<string, MockUndoSnapshot>;
   rules: SimpleRoutingRule[];
   ruleSets: RuleSetStatus[];
   extraPorts: InboundPort[];
@@ -570,6 +598,9 @@ const store: MockStore = {
   nodes: [],
   chains: [],
   subscriptions: [],
+  subscriptionRevisions: {},
+  subscriptionPreviews: {},
+  subscriptionUndos: {},
   rules: [],
   ruleSets: [],
   extraPorts: [],
@@ -746,6 +777,9 @@ function ensureInit(): void {
             userAgent: null,
           },
         ];
+  store.subscriptionRevisions = { "sub-studio": 1 };
+  store.subscriptionPreviews = {};
+  store.subscriptionUndos = {};
   store.rules = sc === "empty" ? [] : MOCK_ROUTING_RULES.map((r) => ({ ...r }));
   store.ruleSets = [
     { tag: "geosite-private", cachedLocally: true, bytes: 18420, fallbackMode: false },
@@ -1113,6 +1147,11 @@ export const mockBackend = {
       nodes: store.nodes.map((n) => ({ ...n })),
       chains: store.chains.map((c) => ({ ...c, hops: [...c.hops] })),
       subscriptions: store.subscriptions.map((s) => ({ ...s })),
+      subscriptionUndos: Object.entries(store.subscriptionUndos).map(([subId, snap]) => ({
+        subscriptionId: subId,
+        savedAt: snap.savedAt,
+        previousNodeCount: snap.nodes.length,
+      })),
       rules: store.rules.map((r) => ({ ...r })),
       extraPorts: store.extraPorts.map((p) => ({ ...p })),
       ruleSets: store.ruleSets.map((rs) => ({ ...rs })),
@@ -1404,6 +1443,8 @@ export const mockBackend = {
     ensureInit();
     const existing = store.subscriptions.find((s) => s.id === id);
     if (!existing) throw new Error("Subscription not found");
+    const rev = (store.subscriptionRevisions[id] ?? 0) + 1;
+    store.subscriptionRevisions[id] = rev;
     const updated: SubscriptionGroup = {
       ...existing,
       lastUpdated: new Date().toISOString(),
@@ -1413,6 +1454,311 @@ export const mockBackend = {
     };
     store.subscriptions = store.subscriptions.map((s) => (s.id === id ? updated : s));
     return updated;
+  },
+
+  previewSubscriptionRefresh(id: string): SubscriptionRefreshPreview {
+    ensureInit();
+    const sub = store.subscriptions.find((s) => s.id === id);
+    if (!sub) throw new Error("Subscription not found");
+
+    const ownedNodes = store.nodes.filter((n) =>
+      n.subscriptionId ? n.subscriptionId === sub.id : n.group === sub.name,
+    );
+    const rev = store.subscriptionRevisions[sub.id] ?? 1;
+    const baseRevision = `r${rev}:mock-${ownedNodes.length}`;
+    const previewToken = `prev-mock-${++mockPreviewSeq}`;
+
+    // Build realistic simulated diff for preview (add 1 node, update port on 1st node, remove last node when >= 2).
+    const nextNodes: NodeIR[] = [];
+    const added: SubscriptionNodeSummary[] = [];
+    const removed: SubscriptionNodeSummary[] = [];
+    const changed: SubscriptionNodeChange[] = [];
+    let unchangedCount = 0;
+
+    ownedNodes.forEach((node, idx) => {
+      if (idx === 0) {
+        const nextPort = node.port === 443 ? 8443 : 443;
+        const updatedNode: NodeIR = {
+          ...node,
+          port: nextPort,
+          subscriptionId: sub.id,
+          group: sub.name,
+        };
+        nextNodes.push(updatedNode);
+        changed.push({
+          nodeId: node.id,
+          before: {
+            id: node.id,
+            remark: node.remark,
+            protocol: node.protocol,
+            server: node.server,
+            port: node.port,
+            region: node.region,
+          },
+          after: {
+            id: updatedNode.id,
+            remark: updatedNode.remark,
+            protocol: updatedNode.protocol,
+            server: updatedNode.server,
+            port: updatedNode.port,
+            region: updatedNode.region,
+          },
+          changes: [{ field: "port", before: String(node.port), after: String(nextPort) }],
+        });
+      } else if (ownedNodes.length >= 2 && idx === ownedNodes.length - 1) {
+        removed.push({
+          id: node.id,
+          remark: node.remark,
+          protocol: node.protocol,
+          server: node.server,
+          port: node.port,
+          region: node.region,
+        });
+      } else {
+        nextNodes.push({ ...node, subscriptionId: sub.id, group: sub.name });
+        unchangedCount += 1;
+      }
+    });
+
+    const newNode: NodeIR = {
+      id: `n-tw-new-${mockPreviewSeq}`,
+      protocol: "vless",
+      remark: "TW Taipei-01 REALITY",
+      server: "taipei01.edge-relay.example",
+      port: 443,
+      group: sub.name,
+      subscriptionId: sub.id,
+      region: "TW",
+      wgLocalAddress: [],
+      realDelayMs: 46,
+      createdAt: new Date().toISOString(),
+    };
+    nextNodes.push(newNode);
+    added.push({
+      id: newNode.id,
+      remark: newNode.remark,
+      protocol: newNode.protocol,
+      server: newNode.server,
+      port: newNode.port,
+      region: newNode.region,
+    });
+
+    const affectedMap = new Map<string, { impact: "removed" | "changed"; remark: string }>();
+    for (const r of removed) affectedMap.set(r.id, { impact: "removed", remark: r.remark });
+    for (const c of changed) affectedMap.set(c.nodeId, { impact: "changed", remark: c.before.remark });
+
+    const affectedReferences: SubscriptionAffectedReference[] = [];
+    if (store.settings.mainNodeId && affectedMap.has(store.settings.mainNodeId)) {
+      const hit = affectedMap.get(store.settings.mainNodeId)!;
+      affectedReferences.push({
+        kind: "main_exit",
+        targetId: "main",
+        targetName: "Main Exit",
+        nodeId: store.settings.mainNodeId,
+        nodeRemark: hit.remark,
+        impact: hit.impact,
+      });
+    }
+    for (const r of store.rules) {
+      const hit = affectedMap.get(r.target);
+      if (hit) {
+        affectedReferences.push({
+          kind: "routing_rule",
+          targetId: r.id,
+          targetName: r.titleEn || r.title,
+          nodeId: r.target,
+          nodeRemark: hit.remark,
+          impact: hit.impact,
+        });
+      }
+    }
+    for (const ar of store.appRules) {
+      const rawId = ar.target.startsWith("node:") ? ar.target.slice(5) : ar.target;
+      const hit = affectedMap.get(rawId);
+      if (hit) {
+        affectedReferences.push({
+          kind: "app_rule",
+          targetId: ar.id,
+          targetName: ar.name,
+          nodeId: rawId,
+          nodeRemark: hit.remark,
+          impact: hit.impact,
+        });
+      }
+    }
+    for (const ch of store.chains) {
+      for (const hop of new Set(ch.hops)) {
+        const hit = affectedMap.get(hop);
+        if (hit) {
+          affectedReferences.push({
+            kind: "proxy_chain",
+            targetId: ch.id,
+            targetName: ch.name,
+            nodeId: hop,
+            nodeRemark: hit.remark,
+            impact: hit.impact,
+          });
+        }
+      }
+    }
+
+    store.subscriptionPreviews[previewToken] = {
+      previewToken,
+      subscriptionId: sub.id,
+      baseRevision,
+      nextNodes,
+    };
+
+    return {
+      previewToken,
+      subscriptionId: sub.id,
+      subscriptionName: sub.name,
+      baseRevision,
+      fetchedVia: "preview_mock",
+      totalIncoming: nextNodes.length,
+      unchangedCount,
+      added,
+      removed,
+      changed,
+      affectedReferences,
+      requiresLegacyDisambiguation: false,
+      legacyAmbiguity: null,
+      warnings: [],
+    };
+  },
+
+  commitSubscriptionRefresh(id: string, previewToken: string): SubscriptionCommitResult {
+    ensureInit();
+    const staged = store.subscriptionPreviews[previewToken];
+    if (!staged || staged.subscriptionId !== id) {
+      throw new Error("STALE_PREVIEW: Preview expired or already consumed; please recalculate preview");
+    }
+    const sub = store.subscriptions.find((s) => s.id === id);
+    if (!sub) throw new Error("Subscription not found");
+
+    const ownedNodes = store.nodes.filter((n) =>
+      n.subscriptionId ? n.subscriptionId === sub.id : n.group === sub.name,
+    );
+    const curRev = `r${store.subscriptionRevisions[sub.id] ?? 1}:mock-${ownedNodes.length}`;
+    if (curRev !== staged.baseRevision) {
+      throw new Error(
+        `STALE_PREVIEW: Subscription changed since preview was generated (expected ${staged.baseRevision}, current ${curRev}); please recalculate preview`,
+      );
+    }
+
+    const now = new Date().toISOString();
+    const mainInSub = Boolean(
+      store.settings.mainNodeId && ownedNodes.some((n) => n.id === store.settings.mainNodeId),
+    );
+    store.subscriptionUndos[sub.id] = {
+      subscription: { ...sub },
+      nodes: ownedNodes.map((n) => ({ ...n })),
+      previousMainNodeId: store.settings.mainNodeId ?? null,
+      mainInSub,
+      savedAt: now,
+    };
+
+    const others = store.nodes.filter((n) =>
+      n.subscriptionId ? n.subscriptionId !== sub.id : n.group !== sub.name,
+    );
+    store.nodes = [...others, ...staged.nextNodes.map((n) => ({ ...n }))];
+    if (
+      mainInSub &&
+      store.settings.mainNodeId &&
+      !store.nodes.some((n) => n.id === store.settings.mainNodeId)
+    ) {
+      store.settings.mainNodeId = staged.nextNodes[0]?.id ?? store.nodes[0]?.id ?? null;
+    }
+
+    const updated: SubscriptionGroup = {
+      ...sub,
+      lastUpdated: now,
+      nodeCount: staged.nextNodes.length,
+    };
+    store.subscriptions = store.subscriptions.map((s) => (s.id === id ? updated : s));
+    store.subscriptionRevisions[sub.id] = (store.subscriptionRevisions[sub.id] ?? 1) + 1;
+    for (const key of Object.keys(store.subscriptionPreviews)) {
+      if (store.subscriptionPreviews[key].subscriptionId === sub.id) {
+        delete store.subscriptionPreviews[key];
+      }
+    }
+
+    return {
+      subscription: updated,
+      undoInfo: {
+        subscriptionId: sub.id,
+        savedAt: now,
+        previousNodeCount: ownedNodes.length,
+      },
+      appliedNodes: updated.nodeCount,
+    };
+  },
+
+  cancelSubscriptionPreview(previewToken: string): boolean {
+    ensureInit();
+    if (previewToken in store.subscriptionPreviews) {
+      delete store.subscriptionPreviews[previewToken];
+      return true;
+    }
+    return false;
+  },
+
+  undoSubscriptionRefresh(id: string): SubscriptionUndoResult {
+    ensureInit();
+    const snap = store.subscriptionUndos[id];
+    if (!snap) {
+      throw new Error("No previous subscription snapshot available to undo");
+    }
+    const currentSub = store.subscriptions.find((s) => s.id === id);
+    if (!currentSub) throw new Error("Subscription not found");
+
+    const others = store.nodes.filter((n) =>
+      n.subscriptionId ? n.subscriptionId !== id : n.group !== currentSub.name,
+    );
+    const restoredNodes = snap.nodes.map((n) => ({
+      ...n,
+      subscriptionId: id,
+      group: currentSub.name,
+    }));
+    store.nodes = [...others, ...restoredNodes];
+    let restoredMainNodeId: string | null = null;
+    if (
+      snap.mainInSub &&
+      snap.previousMainNodeId &&
+      restoredNodes.some((n) => n.id === snap.previousMainNodeId)
+    ) {
+      store.settings.mainNodeId = snap.previousMainNodeId;
+      restoredMainNodeId = snap.previousMainNodeId;
+    }
+
+    const restoredSub: SubscriptionGroup = {
+      ...currentSub,
+      nodeCount: restoredNodes.length,
+      lastUpdated: snap.subscription.lastUpdated ?? null,
+    };
+    store.subscriptions = store.subscriptions.map((s) => (s.id === id ? restoredSub : s));
+    delete store.subscriptionUndos[id];
+    store.subscriptionRevisions[id] = (store.subscriptionRevisions[id] ?? 1) + 1;
+
+    return {
+      subscription: restoredSub,
+      restoredNodes: restoredNodes.length,
+      restoredMainNodeId,
+    };
+  },
+
+  resolveLegacySubscriptionOwnership(_id: string, _claimUnowned: boolean): number {
+    ensureInit();
+    return 0;
+  },
+
+  listSubscriptionUndos(): SubscriptionUndoInfo[] {
+    ensureInit();
+    return Object.entries(store.subscriptionUndos).map(([subId, snap]) => ({
+      subscriptionId: subId,
+      savedAt: snap.savedAt,
+      previousNodeCount: snap.nodes.length,
+    }));
   },
 
   updateSubscription(sub: SubscriptionGroup, refreshNow = false): SubscriptionGroup {

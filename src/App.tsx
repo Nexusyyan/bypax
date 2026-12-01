@@ -53,7 +53,11 @@ import type {
   RuleSetStatus,
   ServiceActionKind,
   SimpleRoutingRule,
+  SubscriptionCommitResult,
   SubscriptionGroup,
+  SubscriptionRefreshPreview,
+  SubscriptionUndoInfo,
+  SubscriptionUndoResult,
   ThemeMode,
   ToastMessage,
   TrafficSample,
@@ -248,6 +252,7 @@ export default function App() {
   const [nodes, setNodes] = useState<NodeIR[]>([]);
   const [chains, setChains] = useState<ProxyChain[]>([]);
   const [subscriptions, setSubscriptions] = useState<SubscriptionGroup[]>([]);
+  const [subscriptionUndos, setSubscriptionUndos] = useState<SubscriptionUndoInfo[]>([]);
   const [rules, setRules] = useState<SimpleRoutingRule[]>([]);
   const [rulePresets, setRulePresets] = useState<RulePresetSpec[]>([]);
   const [ruleSets, setRuleSets] = useState<RuleSetStatus[]>([]);
@@ -370,6 +375,7 @@ export default function App() {
       setNodes(data.nodes);
       setChains(data.chains ?? []);
       setSubscriptions(data.subscriptions);
+      setSubscriptionUndos(data.subscriptionUndos ?? []);
       setRules(data.rules);
       setRuleSets(data.ruleSets);
       setExtraPorts(data.extraPorts);
@@ -906,10 +912,60 @@ export default function App() {
     }
   };
 
-  const handleRefreshSubscription = async (id: string) => {
-    const sub = await api.refreshSubscription(id);
+  const handlePreviewSubscriptionRefresh = async (
+    id: string,
+  ): Promise<SubscriptionRefreshPreview> => {
+    try {
+      return await api.previewSubscriptionRefresh(id);
+    } catch (err) {
+      pushToast(String(err), "err");
+      throw err;
+    }
+  };
+
+  const handleCommitSubscriptionRefresh = async (
+    id: string,
+    previewToken: string,
+  ): Promise<SubscriptionCommitResult> => {
+    const res = await api.commitSubscriptionRefresh(id, previewToken);
     await reloadBootstrap();
-    pushToast(`${dict.toast.subSynced}: ${sub.name} (${sub.nodeCount})`);
+    pushToast(`${dict.toast.subSynced}: ${res.subscription.name} (${res.appliedNodes})`);
+    return res;
+  };
+
+  const handleCancelSubscriptionPreview = async (previewToken: string): Promise<void> => {
+    try {
+      await api.cancelSubscriptionPreview(previewToken);
+    } catch {
+      // ignore cancel errors
+    }
+  };
+
+  const handleUndoSubscriptionRefresh = async (id: string): Promise<SubscriptionUndoResult> => {
+    try {
+      const res = await api.undoSubscriptionRefresh(id);
+      await reloadBootstrap();
+      pushToast(`${dict.toast.subUndone}: ${res.subscription.name} (${res.restoredNodes})`);
+      return res;
+    } catch (err) {
+      pushToast(String(err), "err");
+      throw err;
+    }
+  };
+
+  const handleResolveLegacySubscriptionOwnership = async (
+    id: string,
+    claimUnowned: boolean,
+  ): Promise<number> => {
+    try {
+      const count = await api.resolveLegacySubscriptionOwnership(id, claimUnowned);
+      await reloadBootstrap();
+      pushToast(dict.toast.subLegacyResolved, "ok");
+      return count;
+    } catch (err) {
+      pushToast(String(err), "err");
+      throw err;
+    }
   };
 
   const handleUpdateSubscription = async (
@@ -1576,6 +1632,7 @@ export default function App() {
               nodes={nodes}
               chains={chains}
               subscriptions={subscriptions}
+              subscriptionUndos={subscriptionUndos}
               rules={rules}
               appRules={appRules}
               extraPorts={extraPorts}
@@ -1606,7 +1663,11 @@ export default function App() {
               onRunRealDelayTest={(ids, cids) => void handleRunRealDelayTest(ids, cids)}
               onImportPayload={handleImportPayload}
               onImportSubscription={handleImportSubscription}
-              onRefreshSubscription={handleRefreshSubscription}
+              onPreviewSubscriptionRefresh={handlePreviewSubscriptionRefresh}
+              onCommitSubscriptionRefresh={handleCommitSubscriptionRefresh}
+              onCancelSubscriptionPreview={handleCancelSubscriptionPreview}
+              onUndoSubscriptionRefresh={handleUndoSubscriptionRefresh}
+              onResolveLegacySubscriptionOwnership={handleResolveLegacySubscriptionOwnership}
               onUpdateSubscription={handleUpdateSubscription}
               onDeleteSubscription={handleDeleteSubscription}
               onBatchAssignRouting={handleBatchAssignRouting}
