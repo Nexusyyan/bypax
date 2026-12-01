@@ -85,14 +85,28 @@ impl ControlClient {
     }
 
     pub async fn wait_ready(&self, max_wait_ms: u64) -> bool {
-        let steps = (max_wait_ms / 50).max(1);
-        for _ in 0..steps {
-            if self.get_version().await.is_ok() {
+        let deadline = std::time::Instant::now() + Duration::from_millis(max_wait_ms);
+        loop {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            let probe = tokio::time::timeout(
+                remaining.min(Duration::from_millis(400)),
+                self.get_version(),
+            )
+            .await;
+            if matches!(probe, Ok(Ok(_))) {
                 return true;
             }
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            let sleep_for = deadline
+                .saturating_duration_since(std::time::Instant::now())
+                .min(Duration::from_millis(50));
+            if sleep_for.is_zero() {
+                return false;
+            }
+            tokio::time::sleep(sleep_for).await;
         }
-        false
     }
 
     pub async fn get_proxy_delay(

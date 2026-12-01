@@ -1735,70 +1735,34 @@ pub async fn update_settings(
     state: State<'_, AppState>,
     settings: AppSettings,
 ) -> Result<CompileOutput, String> {
-    let prev_settings = {
-        let store = state
-            .store
-            .lock()
-            .map_err(|_| "store lock poisoned".to_string())?;
-        store.load_settings().ok()
+    let prev_theme = state
+        .store
+        .lock()
+        .ok()
+        .and_then(|s| s.load_settings().ok())
+        .map(|s| s.theme);
+    let next_theme = settings.theme.clone();
+
+    let compiled = match state.apply_settings_update(settings).await {
+        Ok(compiled) => compiled,
+        Err(err) => {
+            if !state.is_core_running() {
+                let info = state.build_core_info();
+                let active =
+                    info.netguard_armed || state.current_capture_mode() != CaptureMode::Off;
+                tray::update_tray_icon_state(&app, active, true);
+                notify_sync(&app);
+            }
+            return Err(err);
+        }
     };
 
-    let prev_port = prev_settings.as_ref().map(|s| s.mixed_port);
-    let prev_autostart = prev_settings.as_ref().map(|s| s.launch_at_login);
-    let prev_theme = prev_settings.as_ref().map(|s| s.theme.clone());
-    let needs_core_reload = prev_settings
-        .as_ref()
-        .map(|old| old.affects_core_config(&settings))
-        .unwrap_or(true);
-    let needs_app_proxy_sync = prev_settings
-        .as_ref()
-        .map(|old| old.affects_app_proxy_engine(&settings))
-        .unwrap_or(false);
-
-    if prev_autostart != Some(settings.launch_at_login) {
-        bypax_core::autostart::set_autostart_enabled(settings.launch_at_login)
-            .map_err(|e| e.to_string())?;
-        state.push_log(
-            "INFO",
-            format!(
-                "autostart: {} launch at OS login",
-                if settings.launch_at_login {
-                    "enabled"
-                } else {
-                    "disabled"
-                }
-            ),
-        );
-    }
-
-    {
-        let store = state
-            .store
-            .lock()
-            .map_err(|_| "store lock poisoned".to_string())?;
-        store.save_settings(&settings).map_err(|e| e.to_string())?;
-    }
-
-    if prev_theme.as_deref() != Some(settings.theme.as_str()) {
-        tray::sync_window_background_colors(&app, &settings.theme);
-    }
-
-    if prev_port != Some(settings.mixed_port) {
-        if let Ok(guard) = state.netguard.lock() {
-            if guard.is_armed() {
-                let _ = guard.enable_system_proxy("127.0.0.1", settings.mixed_port);
-            }
-        }
-    }
-
-    if needs_core_reload {
-        let _ = state.reload_core_if_running_async().await;
-    } else if needs_app_proxy_sync && state.app_proxy_active.load(Ordering::Relaxed) {
-        let _ = state.sync_app_proxy_with_helper("settings update").await;
+    if prev_theme.as_deref() != Some(next_theme.as_str()) {
+        tray::sync_window_background_colors(&app, &next_theme);
     }
 
     notify_sync(&app);
-    state.compile_current()
+    Ok(compiled)
 }
 
 #[tauri::command]
@@ -1855,8 +1819,9 @@ pub async fn start_core(
 
 #[tauri::command]
 pub async fn stop_core(app: AppHandle, state: State<'_, AppState>) -> Result<CoreInfo, String> {
-    let info = state.stop_core_flow().await;
-    tray::update_tray_icon_state(&app, false, false);
+    let info = state.stop_core_flow().await?;
+    let active = info.netguard_armed || state.current_capture_mode() != CaptureMode::Off;
+    tray::update_tray_icon_state(&app, active, false);
     notify_sync(&app);
     Ok(info)
 }
@@ -1883,7 +1848,7 @@ async fn commit_core_and_resume_if_running(
                 },
             );
         }
-        let _ = state.stop_core_flow().await;
+        let _ = state.stop_core_for_restart().await;
         tokio::time::sleep(Duration::from_millis(150)).await;
     }
 
@@ -1892,7 +1857,16 @@ async fn commit_core_and_resume_if_running(
         Err(e) => {
             let _ = std::fs::remove_file(staged_candidate);
             if was_running {
-                let _ = state.start_core_flow().await;
+                let resumed = state
+                    .start_core_flow()
+                    .await
+                    .map(|(_, r)| r.ok && state.is_core_running())
+                    .unwrap_or(false);
+                if !resumed {
+                    state.restore_system_proxy_after_core_failure("commit staged binary failed");
+                    tray::update_tray_icon_state(app, false, true);
+                    notify_sync(app);
+                }
             }
             return Err(e.to_string());
         }
@@ -1902,13 +1876,24 @@ async fn commit_core_and_resume_if_running(
         let restart_ok = state
             .start_core_flow()
             .await
-            .map(|(_, r)| r.ok)
+            .map(|(_, r)| r.ok && state.is_core_running())
             .unwrap_or(false);
 
         if !restart_ok {
             let rolled_back = state.core_manager.rollback_binary().unwrap_or(false);
-            if rolled_back {
-                let _ = state.start_core_flow().await;
+            let recovered = if rolled_back {
+                state
+                    .start_core_flow()
+                    .await
+                    .map(|(_, r)| r.ok && state.is_core_running())
+                    .unwrap_or(false)
+            } else {
+                false
+            };
+            if !recovered {
+                state.restore_system_proxy_after_core_failure("new core startup and rollback failed");
+                tray::update_tray_icon_state(app, false, true);
+                notify_sync(app);
             }
             return Err(format!(
                 "New sing-box {} failed preflight/startup and was rolled back to the previous working binary",

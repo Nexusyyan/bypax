@@ -2391,3 +2391,296 @@ fn test_subscription_rename_preserves_ids_and_metadata_compat() -> Result<()> {
     assert_eq!(store.list_nodes()?.len(), 1);
     Ok(())
 }
+
+#[test]
+fn test_netguard_disable_preserves_external_proxy_idempotent_and_rejects_corrupted_snapshot() {
+    #[derive(Default)]
+    struct CountingOsState {
+        proxy_enable: bool,
+        proxy_server: String,
+        proxy_override: String,
+        dns_servers: Vec<String>,
+        restore_calls: usize,
+    }
+
+    struct CountingAdapter {
+        state: Arc<Mutex<CountingOsState>>,
+    }
+
+    impl SystemNetworkAdapter for CountingAdapter {
+        fn capture_snapshot(&self) -> Result<NetworkSnapshot> {
+            let g = self.state.lock().unwrap();
+            Ok(NetworkSnapshot {
+                platform: "windows".to_string(),
+                proxy_enable: g.proxy_enable,
+                proxy_server: g.proxy_server.clone(),
+                proxy_override: g.proxy_override.clone(),
+                dns_servers: g.dns_servers.clone(),
+                captured_at: "2026-12-01T00:00:00Z".to_string(),
+                active_sentinel: false,
+                macos_services: Vec::new(),
+            })
+        }
+
+        fn apply_system_proxy(&self, host: &str, port: u16, bypass: &str) -> Result<()> {
+            let mut g = self.state.lock().unwrap();
+            g.proxy_enable = true;
+            g.proxy_server = format!("{}:{}", host, port);
+            g.proxy_override = bypass.to_string();
+            Ok(())
+        }
+
+        fn restore_snapshot(&self, snapshot: &NetworkSnapshot) -> Result<()> {
+            let mut g = self.state.lock().unwrap();
+            g.restore_calls += 1;
+            g.proxy_enable = snapshot.proxy_enable;
+            g.proxy_server = snapshot.proxy_server.clone();
+            g.proxy_override = snapshot.proxy_override.clone();
+            g.dns_servers = snapshot.dns_servers.clone();
+            Ok(())
+        }
+    }
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let os = Arc::new(Mutex::new(CountingOsState {
+        proxy_enable: true,
+        proxy_server: "corp.proxy.local:3128".to_string(),
+        proxy_override: "localhost;*.corp.local".to_string(),
+        dns_servers: vec!["10.0.0.53".to_string()],
+        restore_calls: 0,
+    }));
+    let guard = NetGuard::with_adapter(
+        tmp.path(),
+        CountingAdapter {
+            state: Arc::clone(&os),
+        },
+    );
+
+    // 1. Never taken over: disabling must be a no-op and MUST NOT wipe pre-existing external proxy.
+    let restored_none = guard.disable_system_proxy().expect("idempotent disable");
+    assert!(!restored_none);
+    {
+        let g = os.lock().unwrap();
+        assert_eq!(g.restore_calls, 0);
+        assert!(g.proxy_enable);
+        assert_eq!(g.proxy_server, "corp.proxy.local:3128");
+        assert_eq!(g.proxy_override, "localhost;*.corp.local");
+        assert_eq!(g.dns_servers, vec!["10.0.0.53".to_string()]);
+    }
+
+    // 2. Take over, disable once (restores exact external proxy), then disable again (idempotent).
+    guard
+        .enable_system_proxy("127.0.0.1", 20808)
+        .expect("enable");
+    assert_eq!(os.lock().unwrap().proxy_server, "127.0.0.1:20808");
+    assert!(guard.is_armed());
+
+    let restored_first = guard.disable_system_proxy().expect("first disable");
+    assert!(restored_first);
+    assert!(!guard.is_armed());
+    assert!(!guard.snapshot_path().exists());
+    {
+        let g = os.lock().unwrap();
+        assert_eq!(g.restore_calls, 1);
+        assert!(g.proxy_enable);
+        assert_eq!(g.proxy_server, "corp.proxy.local:3128");
+        assert_eq!(g.proxy_override, "localhost;*.corp.local");
+        assert_eq!(g.dns_servers, vec!["10.0.0.53".to_string()]);
+    }
+
+    // External tool changes OS proxy afterwards; repeated disable must leave it untouched.
+    os.lock().unwrap().proxy_server = "other.tool:9099".to_string();
+    let restored_second = guard.disable_system_proxy().expect("second disable");
+    assert!(!restored_second);
+    {
+        let g = os.lock().unwrap();
+        assert_eq!(g.restore_calls, 1);
+        assert_eq!(g.proxy_server, "other.tool:9099");
+    }
+
+    // 3. Corrupted JSON snapshot: must report an explicit error and NEVER write an empty snapshot.
+    std::fs::write(guard.snapshot_path(), "{corrupted-json").expect("write corrupted snapshot");
+    let err = guard
+        .disable_system_proxy()
+        .expect_err("corrupted snapshot must fail explicitly");
+    assert!(
+        err.to_string().to_ascii_lowercase().contains("corrupted"),
+        "unexpected error: {}",
+        err
+    );
+    assert!(guard.recover_if_dirty().is_err());
+    assert!(guard.snapshot_path().exists());
+    {
+        let g = os.lock().unwrap();
+        assert_eq!(g.restore_calls, 1);
+        assert_eq!(g.proxy_server, "other.tool:9099");
+        assert_eq!(g.dns_servers, vec!["10.0.0.53".to_string()]);
+    }
+
+    // 4. Corrupted macOS snapshot lacking per-service entries must also fail without resetting DNS.
+    let bad_macos = NetworkSnapshot {
+        platform: "macos:Wi-Fi".to_string(),
+        proxy_enable: false,
+        proxy_server: String::new(),
+        proxy_override: String::new(),
+        dns_servers: Vec::new(),
+        captured_at: "2026-12-01T00:00:00Z".to_string(),
+        active_sentinel: true,
+        macos_services: Vec::new(),
+    };
+    std::fs::write(
+        guard.snapshot_path(),
+        serde_json::to_string_pretty(&bad_macos).unwrap(),
+    )
+    .expect("write bad macos snapshot");
+    assert!(guard.disable_system_proxy().is_err());
+    assert_eq!(os.lock().unwrap().restore_calls, 1);
+}
+
+#[test]
+fn test_netguard_macos_partial_restore_retains_failed_service_then_clears_on_retry() {
+    use bypax_core::model::MacOsServiceSnapshot;
+    use bypax_core::netguard::{
+        restore_macos_snapshot_with_runner, NetworkSetupRunner, RestoreOutcome,
+    };
+
+    struct MockMacOsRunner {
+        fail_service: Arc<Mutex<Option<String>>>,
+        invocations: Arc<Mutex<Vec<Vec<String>>>>,
+    }
+
+    impl NetworkSetupRunner for MockMacOsRunner {
+        fn run(&self, args: &[String]) -> Result<()> {
+            self.invocations.lock().unwrap().push(args.to_vec());
+            let svc = args.get(1).map(|s| s.as_str()).unwrap_or("");
+            let cmd = args.first().map(|s| s.as_str()).unwrap_or("");
+            if self.fail_service.lock().unwrap().as_deref() == Some(svc)
+                && cmd == "-setwebproxystate"
+            {
+                return Err(anyhow::anyhow!(
+                    "networksetup {:?} exited with status 1: permission denied",
+                    args
+                ));
+            }
+            Ok(())
+        }
+    }
+
+    struct MockMacOsAdapter {
+        initial_services: Vec<MacOsServiceSnapshot>,
+        runner: Arc<MockMacOsRunner>,
+    }
+
+    impl SystemNetworkAdapter for MockMacOsAdapter {
+        fn capture_snapshot(&self) -> Result<NetworkSnapshot> {
+            Ok(NetworkSnapshot {
+                platform: "macos:Wi-Fi".to_string(),
+                proxy_enable: false,
+                proxy_server: String::new(),
+                proxy_override: String::new(),
+                dns_servers: vec!["1.1.1.1".to_string()],
+                captured_at: "2026-12-01T00:00:00Z".to_string(),
+                active_sentinel: false,
+                macos_services: self.initial_services.clone(),
+            })
+        }
+
+        fn apply_system_proxy(&self, _host: &str, _port: u16, _bypass: &str) -> Result<()> {
+            Ok(())
+        }
+
+        fn restore_snapshot(&self, snapshot: &NetworkSnapshot) -> Result<()> {
+            match self.restore_snapshot_tracked(snapshot)? {
+                RestoreOutcome::Complete => Ok(()),
+                RestoreOutcome::Partial { errors, .. } => Err(anyhow::anyhow!(errors.join("; "))),
+            }
+        }
+
+        fn restore_snapshot_tracked(&self, snapshot: &NetworkSnapshot) -> Result<RestoreOutcome> {
+            restore_macos_snapshot_with_runner(self.runner.as_ref(), snapshot)
+        }
+    }
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let fail_service = Arc::new(Mutex::new(Some("USB 10/100/1000 LAN".to_string())));
+    let invocations = Arc::new(Mutex::new(Vec::new()));
+    let runner = Arc::new(MockMacOsRunner {
+        fail_service: Arc::clone(&fail_service),
+        invocations: Arc::clone(&invocations),
+    });
+
+    let services = vec![
+        MacOsServiceSnapshot {
+            service_name: "Wi-Fi".to_string(),
+            web_enabled: false,
+            dns_servers: vec!["1.1.1.1".to_string()],
+            ..Default::default()
+        },
+        MacOsServiceSnapshot {
+            service_name: "USB 10/100/1000 LAN".to_string(),
+            web_enabled: true,
+            web_server: "corp.local".to_string(),
+            web_port: 8080,
+            dns_servers: vec!["10.0.0.2".to_string()],
+            ..Default::default()
+        },
+    ];
+
+    let guard = NetGuard::with_adapter(
+        tmp.path(),
+        MockMacOsAdapter {
+            initial_services: services.clone(),
+            runner: Arc::clone(&runner),
+        },
+    );
+    guard
+        .enable_system_proxy("127.0.0.1", 20808)
+        .expect("enable macos proxy");
+    assert!(guard.is_armed());
+
+    // First attempt: 1st service (Wi-Fi) succeeds, 2nd service (USB LAN) fails.
+    let partial_err = guard
+        .disable_system_proxy()
+        .expect_err("2nd service failure must fail restore and retain snapshot");
+    assert!(partial_err.to_string().contains("USB 10/100/1000 LAN"));
+    assert!(guard.snapshot_path().exists(), "snapshot MUST NOT be deleted on partial failure");
+    assert!(guard.is_armed());
+
+    let remaining = guard
+        .load_persisted_snapshot()
+        .expect("remaining snapshot must stay readable");
+    assert_eq!(remaining.macos_services.len(), 1);
+    assert_eq!(remaining.macos_services[0].service_name, "USB 10/100/1000 LAN");
+    assert_eq!(
+        remaining.macos_services[0].dns_servers,
+        vec!["10.0.0.2".to_string()]
+    );
+
+    // Clear recorded invocations and simulate next startup retry after condition clears.
+    invocations.lock().unwrap().clear();
+    *fail_service.lock().unwrap() = None;
+
+    let guard_next_boot = NetGuard::with_adapter(
+        tmp.path(),
+        MockMacOsAdapter {
+            initial_services: services,
+            runner: Arc::clone(&runner),
+        },
+    );
+    let recovered = guard_next_boot
+        .recover_if_dirty()
+        .expect("retry restore must succeed");
+    assert!(recovered);
+    assert!(!guard_next_boot.is_armed());
+    assert!(
+        !guard_next_boot.snapshot_path().exists(),
+        "snapshot must be deleted only after all remaining services succeed"
+    );
+
+    // Retry must only touch the previously failed service, not re-run Wi-Fi.
+    let retry_calls = invocations.lock().unwrap();
+    assert!(!retry_calls.is_empty());
+    assert!(retry_calls
+        .iter()
+        .all(|args| args.get(1).map(|s| s.as_str()) == Some("USB 10/100/1000 LAN")));
+}

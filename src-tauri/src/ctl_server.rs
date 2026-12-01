@@ -157,7 +157,7 @@ async fn dispatch_ctl_request(
                     true,
                 ))
             } else {
-                let core_info = state.stop_core_flow().await;
+                let core_info = state.stop_core_flow().await?;
                 Ok((
                     json!({
                         "controlMode": "live",

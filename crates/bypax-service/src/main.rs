@@ -170,7 +170,7 @@ fn main() -> Result<()> {
             let mut actions = platform_svc::cleanup_legacy_services_and_driver()?;
             if let Some(rt_dir) = runtime_dir {
                 let guard = NetGuard::new(&rt_dir);
-                if guard.disable_system_proxy().is_ok() {
+                if matches!(guard.disable_system_proxy(), Ok(true)) {
                     actions.push("restored:netguard".to_string());
                 }
             }

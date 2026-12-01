@@ -241,14 +241,23 @@ export function TrayPopup() {
   const handleToggleCore = async () => {
     if (busy || !coreInfo?.installed) return;
     setBusy(true);
+    setCaptureErr(null);
     try {
       if (running) {
         const info = await api.stopCore();
         setCoreInfo(info);
+        setCaptureMode("off");
+        setSettings((prev) =>
+          prev ? { ...prev, systemProxyEnabled: info.netguardArmed } : prev,
+        );
+        await refreshAll();
       } else {
         const [info] = await api.startCore();
         setCoreInfo(info);
       }
+    } catch (err) {
+      setCaptureErr(String(err));
+      await refreshAll();
     } finally {
       setBusy(false);
     }

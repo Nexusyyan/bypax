@@ -769,6 +769,12 @@ export default function App() {
       if (coreInfo.running) {
         const info = await api.stopCore();
         setCoreInfo(info);
+        setCaptureMode("off");
+        setSettings((prev) => ({
+          ...prev,
+          systemProxyEnabled: info.netguardArmed,
+        }));
+        await reloadBootstrap();
         pushToast(dict.toast.coreStopped, "neutral");
       } else {
         const [info, report] = await api.startCore();
@@ -779,6 +785,7 @@ export default function App() {
     } catch (err) {
       const msg = String(err);
       pushToast(msg.includes("CORE_NOT_INSTALLED") ? dict.toast.coreMissingAction : msg, "err");
+      void reloadBootstrap();
     } finally {
       setCoreBusy(false);
     }
@@ -1333,11 +1340,13 @@ export default function App() {
   };
 
   const handleUpdateSettings = async (next: AppSettings) => {
+    const prevSettings = settings;
     setSettings(next);
     try {
       const nextCompiled = await api.updateSettings(next);
       setCompiled(nextCompiled);
     } catch (err) {
+      setSettings(prevSettings);
       pushToast(String(err), "err");
       void reloadBootstrap();
     }

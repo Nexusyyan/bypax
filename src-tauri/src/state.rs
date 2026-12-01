@@ -9,7 +9,7 @@ use bypax_core::model::{
     AppProxyRule, AppSettings, CaptureMode, CompileOutput, ConnectionHistoryRecord, ConnectionItem,
     CoreInfo, PreflightReport,
 };
-use bypax_core::netguard::NetGuard;
+use bypax_core::netguard::{NetGuard, OsNetworkAdapter, SystemNetworkAdapter};
 use bypax_core::rule_cache::RuleCache;
 use bypax_core::storage::{classify_platform, extract_host, DataPaths, Store};
 use bypax_core::supervisor::{CoreSupervisor, LogRing, MAX_LOG_RING_ENTRIES};
@@ -157,15 +157,48 @@ fn to_history_record(item: ConnectionItem, closed_at: &str) -> ConnectionHistory
     }
 }
 
+pub trait LocalCoreRuntime: Send {
+    fn is_running(&mut self) -> bool;
+    fn apply_config(
+        &mut self,
+        sing_box_path: &std::path::Path,
+        candidate_config: serde_json::Value,
+    ) -> anyhow::Result<PreflightReport>;
+    fn stop(&mut self);
+    fn require_running_pid(&mut self) -> anyhow::Result<u32>;
+}
+
+impl LocalCoreRuntime for CoreSupervisor {
+    fn is_running(&mut self) -> bool {
+        CoreSupervisor::is_running(self)
+    }
+
+    fn apply_config(
+        &mut self,
+        sing_box_path: &std::path::Path,
+        candidate_config: serde_json::Value,
+    ) -> anyhow::Result<PreflightReport> {
+        CoreSupervisor::apply_config(self, sing_box_path, candidate_config)
+    }
+
+    fn stop(&mut self) {
+        CoreSupervisor::stop(self);
+    }
+
+    fn require_running_pid(&mut self) -> anyhow::Result<u32> {
+        CoreSupervisor::require_running_pid(self)
+    }
+}
+
 pub struct AppState {
     pub paths: DataPaths,
     pub updates_dir: PathBuf,
     pub update_result_file: PathBuf,
     pub store: Mutex<Store>,
-    pub netguard: Mutex<NetGuard>,
+    pub netguard: Mutex<NetGuard<Arc<dyn SystemNetworkAdapter>>>,
     pub rule_cache: RuleCache,
     pub core_manager: CoreManager,
-    pub supervisor: Mutex<CoreSupervisor>,
+    pub supervisor: Mutex<Box<dyn LocalCoreRuntime>>,
     pub logs: Arc<Mutex<LogRing>>,
     pub app_log_file: Option<Arc<RotatingLogFile>>,
     pub control_secret: String,
@@ -194,8 +227,14 @@ impl AppState {
         let _ = std::fs::create_dir_all(&updates_dir);
 
         let store = Store::open(&paths.db_path)?;
-        let netguard = NetGuard::new(&paths.runtime_dir);
-        let recovered_from_crash = netguard.recover_if_dirty().unwrap_or(false);
+        let netguard = NetGuard::with_adapter(
+            &paths.runtime_dir,
+            Arc::new(OsNetworkAdapter) as Arc<dyn SystemNetworkAdapter>,
+        );
+        let (recovered_from_crash, recovery_error) = match netguard.recover_if_dirty() {
+            Ok(v) => (v, None),
+            Err(err) => (false, Some(err.to_string())),
+        };
         let last_update_result = take_last_update_result(&update_result_file);
 
         let app_log_file = RotatingLogFile::open(
@@ -223,6 +262,15 @@ impl AppState {
                     "netguard: detected unclean exit snapshot and restored OS proxy/DNS cleanly",
                 );
             }
+            if let Some(ref err) = recovery_error {
+                guard.push(
+                    "ERROR",
+                    format!(
+                        "netguard: failed to recover dirty exit snapshot (kept on disk for retry/inspection): {}",
+                        err
+                    ),
+                );
+            }
             if let Some(ref res) = last_update_result {
                 if res.success {
                     guard.push(
@@ -247,7 +295,8 @@ impl AppState {
 
         let rule_cache = RuleCache::new(paths.rule_sets_dir.clone());
         let core_manager = CoreManager::new(paths.core_dir.clone());
-        let supervisor = CoreSupervisor::new(paths.runtime_dir.clone(), Arc::clone(&logs));
+        let supervisor: Box<dyn LocalCoreRuntime> =
+            Box::new(CoreSupervisor::new(paths.runtime_dir.clone(), Arc::clone(&logs)));
         let control_secret = generate_session_token();
         let (ipc_token, service_endpoint) = if cfg!(target_os = "windows") {
             // Windows uses an ephemeral per-GUI-session named pipe + random token strictly
@@ -379,7 +428,7 @@ impl AppState {
         }
     }
 
-    pub fn compile_current(&self) -> Result<CompileOutput, String> {
+    pub fn compile_with_settings(&self, settings: &AppSettings) -> Result<CompileOutput, String> {
         let store = self
             .store
             .lock()
@@ -389,7 +438,6 @@ impl AppState {
         let rules = store.list_rules().map_err(|e| e.to_string())?;
         let app_rules = store.list_app_proxy_rules().map_err(|e| e.to_string())?;
         let extra_ports = store.list_inbound_ports().map_err(|e| e.to_string())?;
-        let settings = store.load_settings().map_err(|e| e.to_string())?;
         let cache_db = self.paths.runtime_dir.join("cache.db");
 
         SingBox114Compiler::compile(&CompileInput {
@@ -398,13 +446,24 @@ impl AppState {
             rules: &rules,
             app_rules: &app_rules,
             extra_ports: &extra_ports,
-            settings: &settings,
+            settings,
             control_secret: &self.control_secret,
             cache_db_path: Some(&cache_db),
             rule_cache: Some(&self.rule_cache),
             platform: CompilePlatform::current(),
         })
         .map_err(|e| e.to_string())
+    }
+
+    pub fn compile_current(&self) -> Result<CompileOutput, String> {
+        let settings = {
+            let store = self
+                .store
+                .lock()
+                .map_err(|_| "store lock poisoned".to_string())?;
+            store.load_settings().map_err(|e| e.to_string())?
+        };
+        self.compile_with_settings(&settings)
     }
 
     pub fn build_core_info(&self) -> CoreInfo {
@@ -1461,7 +1520,38 @@ impl AppState {
         }
     }
 
-    pub async fn stop_core_flow(&self) -> CoreInfo {
+    /// Restores any app-owned NetGuard system proxy snapshot and syncs persisted
+    /// `system_proxy_enabled = false`. Never wipes pre-existing external proxies when
+    /// NetGuard was not armed.
+    pub fn restore_owned_system_proxy(&self, log_prefix: &str) -> Result<bool, String> {
+        let restored = {
+            let guard = self
+                .netguard
+                .lock()
+                .map_err(|_| "netguard lock poisoned".to_string())?;
+            guard.disable_system_proxy().map_err(|e| e.to_string())?
+        };
+        if let Ok(store) = self.store.lock() {
+            if let Ok(mut settings) = store.load_settings() {
+                if settings.system_proxy_enabled {
+                    settings.system_proxy_enabled = false;
+                    let _ = store.save_settings(&settings);
+                }
+            }
+        }
+        if restored {
+            self.push_log(
+                "INFO",
+                format!(
+                    "{}: restored app-owned system proxy snapshot before stopping listener",
+                    log_prefix
+                ),
+            );
+        }
+        Ok(restored)
+    }
+
+    async fn stop_core_processes_only(&self) {
         self.flush_active_connections();
         if self.app_proxy_active.swap(false, Ordering::Relaxed) {
             let _ = self
@@ -1477,7 +1567,48 @@ impl AppState {
         if let Ok(mut sup) = self.supervisor.lock() {
             sup.stop();
         }
+    }
+
+    /// Manual core stop (main UI, tray, or CLI/MCP): restores app-owned system proxy
+    /// snapshot BEFORE closing the proxy listener so clients never blackhole on a dead port.
+    pub async fn stop_core_flow(&self) -> Result<CoreInfo, String> {
+        self.restore_owned_system_proxy("stop-core")?;
+        self.stop_core_processes_only().await;
+        Ok(self.build_core_info())
+    }
+
+    /// Internal core stop used solely during binary swap/restart where the core will be
+    /// restarted immediately on the same port. Callers MUST invoke
+    /// `restore_system_proxy_after_core_failure` if the subsequent restart fails.
+    pub async fn stop_core_for_restart(&self) -> CoreInfo {
+        self.stop_core_processes_only().await;
         self.build_core_info()
+    }
+
+    /// Safety net for internal core swap/restart: if bringing the core back up fails,
+    /// restore any app-owned system proxy snapshot so the OS is never left pointing to a dead port.
+    pub fn restore_system_proxy_after_core_failure(&self, reason: &str) {
+        match self.restore_owned_system_proxy("core-restart-fallback") {
+            Ok(true) => {
+                self.push_log(
+                    "WARN",
+                    format!(
+                        "netguard: restored system proxy because core restart failed ({})",
+                        reason
+                    ),
+                );
+            }
+            Ok(false) => {}
+            Err(err) => {
+                self.push_log(
+                    "ERROR",
+                    format!(
+                        "netguard: failed to restore system proxy after core restart failure ({}): {}",
+                        reason, err
+                    ),
+                );
+            }
+        }
     }
 
     pub async fn apply_capture_mode(&self, mode: CaptureMode) -> Result<CaptureModeResult, String> {
@@ -1821,11 +1952,22 @@ impl AppState {
             return Ok(None);
         }
         let compiled = self.compile_current()?;
+        self.apply_local_reload(&bin_path, compiled.config)
+    }
+
+    fn apply_local_reload(
+        &self,
+        bin_path: &std::path::Path,
+        config: serde_json::Value,
+    ) -> Result<Option<PreflightReport>, String> {
         let mut sup = self
             .supervisor
             .lock()
             .map_err(|_| "supervisor lock poisoned".to_string())?;
-        let report = match sup.apply_config(&bin_path, compiled.config) {
+        if !sup.is_running() {
+            return Ok(None);
+        }
+        let report = match sup.apply_config(bin_path, config) {
             Ok(r) => r,
             Err(e) => {
                 let msg = format!("reload failed: {}", e);
@@ -1844,12 +1986,16 @@ impl AppState {
         Ok(Some(report))
     }
 
-    pub async fn reload_core_if_running_async(&self) -> Result<Option<PreflightReport>, String> {
+    async fn reload_core_with_candidate_async(
+        &self,
+        candidate_settings: &AppSettings,
+        compiled: &CompileOutput,
+        sync_app_proxy_after: bool,
+    ) -> Result<Option<PreflightReport>, String> {
         if self.core_via_service.load(Ordering::Relaxed) {
             let Some(bin_path) = self.core_manager.resolve_binary_path() else {
                 return Ok(None);
             };
-            let compiled = self.compile_current()?;
             let preflight = SingBox114Compiler::preflight_check(&bin_path, &compiled.config)
                 .map_err(|e| e.to_string())?;
             if !preflight.ok {
@@ -1864,29 +2010,325 @@ impl AppState {
             }
             let config_json = serde_json::to_string(&compiled.config).map_err(|e| e.to_string())?;
             let tun_mode = self.tun_active.load(Ordering::Relaxed);
-            self.service_request(
-                ServiceCommand::StartCore {
-                    sing_box_path: bin_path.to_string_lossy().to_string(),
-                    config_json,
-                    tun_mode,
-                    gui_pid: Some(std::process::id()),
-                },
-                Duration::from_secs(6),
-            )
-            .await?;
+            let resp = self
+                .service_request(
+                    ServiceCommand::StartCore {
+                        sing_box_path: bin_path.to_string_lossy().to_string(),
+                        config_json,
+                        tun_mode,
+                        gui_pid: Some(std::process::id()),
+                    },
+                    Duration::from_secs(6),
+                )
+                .await?;
+            if !resp.ok || !resp.core_running.unwrap_or(false) {
+                if resp.core_running == Some(false) {
+                    self.core_via_service.store(false, Ordering::Relaxed);
+                    self.tun_active.store(false, Ordering::Relaxed);
+                }
+                let msg = if resp.message.is_empty() {
+                    "Privileged service failed to reload proxy core".to_string()
+                } else {
+                    resp.message
+                };
+                self.push_log("ERROR", format!("service reload failed: {}", msg));
+                return Err(msg);
+            }
+            self.sync_clash_control(candidate_settings).await;
             return Ok(Some(preflight));
         }
-        let report = self.reload_core_if_running()?;
+
+        let running = self
+            .supervisor
+            .lock()
+            .map(|mut s| s.is_running())
+            .unwrap_or(false);
+        if !running {
+            return Ok(None);
+        }
+        let Some(bin_path) = self.core_manager.resolve_binary_path() else {
+            return Ok(None);
+        };
+        let report = self.apply_local_reload(&bin_path, compiled.config.clone())?;
         if report.as_ref().is_some_and(|r| r.ok) {
-            let settings_opt = self.store.lock().ok().and_then(|s| s.load_settings().ok());
-            if let Some(settings) = settings_opt {
-                self.sync_clash_control(&settings).await;
-            }
-            if cfg!(target_os = "windows") && self.app_proxy_active.load(Ordering::Relaxed) {
+            self.sync_clash_control(candidate_settings).await;
+            if sync_app_proxy_after
+                && cfg!(target_os = "windows")
+                && self.app_proxy_active.load(Ordering::Relaxed)
+            {
                 self.sync_app_proxy_with_helper("core reload").await;
             }
         }
         Ok(report)
+    }
+
+    pub async fn reload_core_if_running_async(&self) -> Result<Option<PreflightReport>, String> {
+        if !self.is_core_running() {
+            return Ok(None);
+        }
+        let settings = {
+            let store = self
+                .store
+                .lock()
+                .map_err(|_| "store lock poisoned".to_string())?;
+            store.load_settings().map_err(|e| e.to_string())?
+        };
+        let compiled = self.compile_with_settings(&settings)?;
+        self.reload_core_with_candidate_async(&settings, &compiled, true)
+            .await
+    }
+
+    fn validate_candidate_ports(
+        settings: &AppSettings,
+        extra_ports: &[bypax_core::model::InboundPort],
+    ) -> Result<(), String> {
+        if settings.mixed_port == 0 {
+            return Err("Mixed listen port must be between 1 and 65535".to_string());
+        }
+        if settings.control_port == 0 {
+            return Err("Control port must be between 1 and 65535".to_string());
+        }
+        if settings.mixed_port == settings.control_port {
+            return Err(format!(
+                "Mixed listen port ({}) cannot match control port ({})",
+                settings.mixed_port, settings.control_port
+            ));
+        }
+        if cfg!(target_os = "windows") && settings.app_proxy_enabled {
+            if settings.app_proxy_port == 0 {
+                return Err("App Proxy listen port must be between 1 and 65535".to_string());
+            }
+            if settings.app_proxy_port == settings.mixed_port
+                || settings.app_proxy_port == settings.control_port
+            {
+                return Err(format!(
+                    "App Proxy port ({}) conflicts with mixed/control port",
+                    settings.app_proxy_port
+                ));
+            }
+        }
+        for ep in extra_ports.iter().filter(|p| p.enabled) {
+            if ep.port == settings.mixed_port || ep.port == settings.control_port {
+                return Err(format!(
+                    "Listen port {} conflicts with dedicated inbound port :{}",
+                    ep.port, ep.port
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn probe_local_port_available(port: u16, label: &str) -> Result<(), String> {
+        std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port))
+            .map(drop)
+            .map_err(|e| format!("{} port {} is unavailable: {}", label, port, e))
+    }
+
+    /// Transactionally validates candidate settings, verifies core reload (when running),
+    /// and ONLY THEN switches an armed system proxy and commits persisted settings to SQLite.
+    /// On any failure, active listener, system proxy, and saved settings remain consistent.
+    pub async fn apply_settings_update(&self, settings: AppSettings) -> Result<CompileOutput, String> {
+        let (prev_settings, extra_ports) = {
+            let store = self
+                .store
+                .lock()
+                .map_err(|_| "store lock poisoned".to_string())?;
+            (
+                store.load_settings().map_err(|e| e.to_string())?,
+                store.list_inbound_ports().map_err(|e| e.to_string())?,
+            )
+        };
+
+        Self::validate_candidate_ports(&settings, &extra_ports)?;
+        let compiled = self.compile_with_settings(&settings)?;
+
+        let prev_port = prev_settings.mixed_port;
+        let prev_control_port = prev_settings.control_port;
+        let prev_app_port = prev_settings.app_proxy_port;
+        let prev_autostart = prev_settings.launch_at_login;
+        let port_changed = prev_port != settings.mixed_port;
+        let needs_core_reload = prev_settings.affects_core_config(&settings);
+        let needs_app_proxy_sync = prev_settings.affects_app_proxy_engine(&settings);
+        let core_was_running = self.is_core_running();
+
+        let mut core_reloaded = false;
+        if core_was_running && needs_core_reload {
+            if port_changed {
+                Self::probe_local_port_available(settings.mixed_port, "Mixed listen")?;
+            }
+            if prev_control_port != settings.control_port {
+                Self::probe_local_port_available(settings.control_port, "Control")?;
+            }
+            if cfg!(target_os = "windows")
+                && settings.app_proxy_enabled
+                && prev_app_port != settings.app_proxy_port
+            {
+                Self::probe_local_port_available(settings.app_proxy_port, "App Proxy")?;
+            }
+
+            match self
+                .reload_core_with_candidate_async(&settings, &compiled, false)
+                .await
+            {
+                Ok(Some(report)) if report.ok => {
+                    core_reloaded = true;
+                }
+                Ok(Some(report)) => {
+                    if !self.is_core_running() {
+                        self.restore_system_proxy_after_core_failure(
+                            "settings reload preflight left core stopped",
+                        );
+                    }
+                    let detail = report.stderr.trim();
+                    return Err(if detail.is_empty() {
+                        format!(
+                            "Core reload rejected by preflight check (exit {})",
+                            report.exit_code
+                        )
+                    } else {
+                        format!(
+                            "Core reload rejected by preflight check (exit {}): {}",
+                            report.exit_code, detail
+                        )
+                    });
+                }
+                Ok(None) => {
+                    if !self.is_core_running() {
+                        self.restore_system_proxy_after_core_failure(
+                            "settings reload aborted because core is no longer running",
+                        );
+                    }
+                    return Err("CORE_NOT_INSTALLED".to_string());
+                }
+                Err(err) => {
+                    if !self.is_core_running() {
+                        self.restore_system_proxy_after_core_failure(
+                            "settings reload and rollback left core stopped",
+                        );
+                    }
+                    return Err(err);
+                }
+            }
+        }
+
+        let mut autostart_changed = false;
+        if prev_autostart != settings.launch_at_login {
+            if let Err(err) = bypax_core::autostart::set_autostart_enabled(settings.launch_at_login)
+            {
+                if core_reloaded {
+                    if let Ok(prev_compiled) = self.compile_with_settings(&prev_settings) {
+                        let _ = self
+                            .reload_core_with_candidate_async(&prev_settings, &prev_compiled, false)
+                            .await;
+                    }
+                    if !self.is_core_running() {
+                        self.restore_system_proxy_after_core_failure(
+                            "settings rollback after autostart failure left core stopped",
+                        );
+                    }
+                }
+                return Err(err.to_string());
+            }
+            autostart_changed = true;
+            self.push_log(
+                "INFO",
+                format!(
+                    "autostart: {} launch at OS login",
+                    if settings.launch_at_login {
+                        "enabled"
+                    } else {
+                        "disabled"
+                    }
+                ),
+            );
+        }
+
+        let mut proxy_port_switched = false;
+        if port_changed {
+            let switch_res = {
+                let guard = self
+                    .netguard
+                    .lock()
+                    .map_err(|_| "netguard lock poisoned".to_string())?;
+                if guard.is_armed() {
+                    guard
+                        .enable_system_proxy("127.0.0.1", settings.mixed_port)
+                        .map(|_| true)
+                        .map_err(|e| e.to_string())
+                } else {
+                    Ok(false)
+                }
+            };
+            match switch_res {
+                Ok(switched) => proxy_port_switched = switched,
+                Err(err) => {
+                    if autostart_changed {
+                        let _ = bypax_core::autostart::set_autostart_enabled(prev_autostart);
+                    }
+                    if core_reloaded {
+                        if let Ok(prev_compiled) = self.compile_with_settings(&prev_settings) {
+                            let _ = self
+                                .reload_core_with_candidate_async(
+                                    &prev_settings,
+                                    &prev_compiled,
+                                    false,
+                                )
+                                .await;
+                        }
+                        if !self.is_core_running() {
+                            self.restore_system_proxy_after_core_failure(
+                                "settings rollback after proxy switch failure left core stopped",
+                            );
+                        }
+                    }
+                    return Err(format!(
+                        "Failed to update system proxy to port {}: {}",
+                        settings.mixed_port, err
+                    ));
+                }
+            }
+        }
+
+        let save_res = {
+            let store = self
+                .store
+                .lock()
+                .map_err(|_| "store lock poisoned".to_string())?;
+            store.save_settings(&settings).map_err(|e| e.to_string())
+        };
+        if let Err(err) = save_res {
+            if proxy_port_switched {
+                if let Ok(guard) = self.netguard.lock() {
+                    let _ = guard.enable_system_proxy("127.0.0.1", prev_port);
+                }
+            }
+            if autostart_changed {
+                let _ = bypax_core::autostart::set_autostart_enabled(prev_autostart);
+            }
+            if core_reloaded {
+                if let Ok(prev_compiled) = self.compile_with_settings(&prev_settings) {
+                    let _ = self
+                        .reload_core_with_candidate_async(&prev_settings, &prev_compiled, false)
+                        .await;
+                }
+                if !self.is_core_running() {
+                    self.restore_system_proxy_after_core_failure(
+                        "settings rollback after persistence failure left core stopped",
+                    );
+                }
+            }
+            return Err(err);
+        }
+
+        if cfg!(target_os = "windows") && self.app_proxy_active.load(Ordering::Relaxed) {
+            if core_reloaded {
+                self.sync_app_proxy_with_helper("core reload").await;
+            } else if needs_app_proxy_sync {
+                self.sync_app_proxy_with_helper("settings update").await;
+            }
+        }
+
+        Ok(compiled)
     }
 
     /// Queries Plane 1 `LookupAppProxyOrigins` and `AppProxyStatus` to attribute
@@ -2263,13 +2705,13 @@ impl AppState {
             .join();
         }
 
-        if let Ok(mut sup) = self.supervisor.lock() {
-            sup.stop();
-        }
         if let Ok(guard) = self.netguard.lock() {
             if guard.is_armed() {
                 let _ = guard.disable_system_proxy();
             }
+        }
+        if let Ok(mut sup) = self.supervisor.lock() {
+            sup.stop();
         }
     }
 }
@@ -2543,17 +2985,20 @@ mod tests {
         );
     }
 
-    fn build_isolated_test_state(root: &std::path::Path) -> AppState {
+    fn build_isolated_test_state_with(
+        root: &std::path::Path,
+        adapter: Arc<dyn SystemNetworkAdapter>,
+        runtime: Box<dyn LocalCoreRuntime>,
+    ) -> AppState {
         let paths = DataPaths::from_root(root.to_path_buf(), true).expect("data paths");
         let updates_dir = paths.runtime_dir.join("updates");
         let update_result_file = paths.runtime_dir.join("last-update-result.json");
         let _ = std::fs::create_dir_all(&updates_dir);
         let store = Store::open(&paths.db_path).expect("open store");
-        let netguard = NetGuard::new(&paths.runtime_dir);
+        let netguard = NetGuard::with_adapter(&paths.runtime_dir, adapter);
         let logs = Arc::new(Mutex::new(LogRing::new(MAX_LOG_RING_ENTRIES)));
         let rule_cache = RuleCache::new(paths.rule_sets_dir.clone());
         let core_manager = CoreManager::new(paths.core_dir.clone());
-        let supervisor = CoreSupervisor::new(paths.runtime_dir.clone(), Arc::clone(&logs));
         let process_tracker = Arc::new(SnapshotProcessTracker::new(Duration::from_millis(800)));
 
         AppState {
@@ -2564,7 +3009,7 @@ mod tests {
             netguard: Mutex::new(netguard),
             rule_cache,
             core_manager,
-            supervisor: Mutex::new(supervisor),
+            supervisor: Mutex::new(runtime),
             logs,
             app_log_file: None,
             control_secret: "test-secret".to_string(),
@@ -2584,6 +3029,70 @@ mod tests {
             last_update_result: Mutex::new(None),
             last_service_error: Mutex::new(None),
         }
+    }
+
+    #[derive(Default)]
+    struct TestOsProxyState {
+        proxy_enable: bool,
+        proxy_server: String,
+        proxy_override: String,
+        dns_servers: Vec<String>,
+        events: Vec<String>,
+    }
+
+    struct TestMockNetAdapter {
+        state: Arc<Mutex<TestOsProxyState>>,
+    }
+
+    impl SystemNetworkAdapter for TestMockNetAdapter {
+        fn capture_snapshot(&self) -> anyhow::Result<bypax_core::model::NetworkSnapshot> {
+            let g = self.state.lock().unwrap();
+            Ok(bypax_core::model::NetworkSnapshot {
+                platform: "mock".to_string(),
+                proxy_enable: g.proxy_enable,
+                proxy_server: g.proxy_server.clone(),
+                proxy_override: g.proxy_override.clone(),
+                dns_servers: g.dns_servers.clone(),
+                captured_at: "2026-12-01T00:00:00Z".to_string(),
+                active_sentinel: false,
+                macos_services: Vec::new(),
+            })
+        }
+
+        fn apply_system_proxy(&self, host: &str, port: u16, bypass: &str) -> anyhow::Result<()> {
+            let mut g = self.state.lock().unwrap();
+            g.proxy_enable = true;
+            g.proxy_server = format!("{}:{}", host, port);
+            g.proxy_override = bypass.to_string();
+            g.events.push(format!("proxy:apply:{}:{}", host, port));
+            Ok(())
+        }
+
+        fn restore_snapshot(
+            &self,
+            snapshot: &bypax_core::model::NetworkSnapshot,
+        ) -> anyhow::Result<()> {
+            let mut g = self.state.lock().unwrap();
+            g.proxy_enable = snapshot.proxy_enable;
+            g.proxy_server = snapshot.proxy_server.clone();
+            g.proxy_override = snapshot.proxy_override.clone();
+            g.dns_servers = snapshot.dns_servers.clone();
+            g.events.push("proxy:restore".to_string());
+            Ok(())
+        }
+    }
+
+    fn build_isolated_test_state(root: &std::path::Path) -> AppState {
+        let os = Arc::new(Mutex::new(TestOsProxyState::default()));
+        let paths = DataPaths::from_root(root.to_path_buf(), true).expect("data paths");
+        let logs = Arc::new(Mutex::new(LogRing::new(MAX_LOG_RING_ENTRIES)));
+        let supervisor: Box<dyn LocalCoreRuntime> =
+            Box::new(CoreSupervisor::new(paths.runtime_dir.clone(), logs));
+        build_isolated_test_state_with(
+            root,
+            Arc::new(TestMockNetAdapter { state: os }),
+            supervisor,
+        )
     }
 
     #[tokio::test]
@@ -2661,5 +3170,487 @@ mod tests {
             .expect("load settings");
         assert!(!settings.system_proxy_enabled);
         assert!(!state.netguard.lock().expect("netguard lock").is_armed());
+    }
+
+    struct MockCoreState {
+        running: bool,
+        active_port: Option<u16>,
+        next_preflight_ok: bool,
+        next_apply_err: Option<String>,
+        next_apply_err_stops_core: bool,
+        events: Arc<Mutex<TestOsProxyState>>,
+    }
+
+    struct MockLocalCoreRuntime {
+        state: Arc<Mutex<MockCoreState>>,
+    }
+
+    impl LocalCoreRuntime for MockLocalCoreRuntime {
+        fn is_running(&mut self) -> bool {
+            self.state.lock().unwrap().running
+        }
+
+        fn apply_config(
+            &mut self,
+            _sing_box_path: &std::path::Path,
+            candidate_config: serde_json::Value,
+        ) -> anyhow::Result<PreflightReport> {
+            let mut st = self.state.lock().unwrap();
+            let port = candidate_config["inbounds"]
+                .as_array()
+                .and_then(|arr| {
+                    arr.iter()
+                        .find(|i| i["tag"] == "mixed-in")
+                        .or_else(|| arr.iter().find(|i| i["type"] == "mixed"))
+                })
+                .and_then(|i| i["listen_port"].as_u64())
+                .map(|p| p as u16);
+
+            if !st.next_preflight_ok {
+                st.events
+                    .lock()
+                    .unwrap()
+                    .events
+                    .push(format!("core:preflight_fail:{:?}", port));
+                return Ok(PreflightReport {
+                    ok: false,
+                    exit_code: 1,
+                    stdout: String::new(),
+                    stderr: "simulated preflight failure".to_string(),
+                    deprecated_warnings: Vec::new(),
+                });
+            }
+            if let Some(err) = st.next_apply_err.take() {
+                if st.next_apply_err_stops_core {
+                    st.next_apply_err_stops_core = false;
+                    st.running = false;
+                    st.active_port = None;
+                }
+                st.events
+                    .lock()
+                    .unwrap()
+                    .events
+                    .push(format!("core:apply_err:{:?}", port));
+                return Err(anyhow::anyhow!(err));
+            }
+            st.running = true;
+            st.active_port = port;
+            st.events
+                .lock()
+                .unwrap()
+                .events
+                .push(format!("core:apply:{}", port.unwrap_or(0)));
+            Ok(PreflightReport {
+                ok: true,
+                exit_code: 0,
+                stdout: "ok".to_string(),
+                stderr: String::new(),
+                deprecated_warnings: Vec::new(),
+            })
+        }
+
+        fn stop(&mut self) {
+            let mut st = self.state.lock().unwrap();
+            st.running = false;
+            st.active_port = None;
+            st.events.lock().unwrap().events.push("core:stop".to_string());
+        }
+
+        fn require_running_pid(&mut self) -> anyhow::Result<u32> {
+            if self.state.lock().unwrap().running {
+                Ok(4242)
+            } else {
+                Err(anyhow::anyhow!("mock core not running"))
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn manual_stop_core_restores_system_proxy_before_stopping_listener() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let os = Arc::new(Mutex::new(TestOsProxyState {
+            proxy_enable: true,
+            proxy_server: "corp.proxy:8080".to_string(),
+            proxy_override: "localhost;*.corp".to_string(),
+            dns_servers: vec!["10.0.0.53".to_string()],
+            events: Vec::new(),
+        }));
+        let core_st = Arc::new(Mutex::new(MockCoreState {
+            running: true,
+            active_port: Some(21808),
+            next_preflight_ok: true,
+            next_apply_err: None,
+            next_apply_err_stops_core: false,
+            events: Arc::clone(&os),
+        }));
+        let state = build_isolated_test_state_with(
+            tmp.path(),
+            Arc::new(TestMockNetAdapter {
+                state: Arc::clone(&os),
+            }),
+            Box::new(MockLocalCoreRuntime {
+                state: Arc::clone(&core_st),
+            }),
+        );
+
+        let node = bypax_core::model::NodeIR::new(
+            "n-1",
+            bypax_core::model::Protocol::Socks,
+            "Test Node",
+            "127.0.0.1",
+            21808,
+            "Test",
+        );
+        {
+            let mut store = state.store.lock().unwrap();
+            store.upsert_nodes(&[node]).unwrap();
+            let mut s = store.load_settings().unwrap();
+            s.mixed_port = 21808;
+            store.save_settings(&s).unwrap();
+        }
+
+        let enabled_info = state
+            .toggle_system_proxy_safe(true, "test")
+            .await
+            .expect("enable system proxy");
+        assert!(enabled_info.netguard_armed);
+        assert_eq!(os.lock().unwrap().proxy_server, "127.0.0.1:21808");
+        os.lock().unwrap().events.clear();
+
+        // Manual stop MUST restore app-owned system proxy BEFORE stopping listener.
+        let stopped_info = state.stop_core_flow().await.expect("manual stop core");
+        assert!(!stopped_info.running);
+        assert!(!stopped_info.netguard_armed);
+        assert!(!core_st.lock().unwrap().running);
+
+        let settings = state.store.lock().unwrap().load_settings().unwrap();
+        assert!(!settings.system_proxy_enabled);
+
+        let os_guard = os.lock().unwrap();
+        assert!(os_guard.proxy_enable);
+        assert_eq!(os_guard.proxy_server, "corp.proxy:8080");
+        assert_eq!(os_guard.proxy_override, "localhost;*.corp");
+        assert_eq!(
+            os_guard.events,
+            vec!["proxy:restore".to_string(), "core:stop".to_string()],
+            "system proxy snapshot MUST be restored strictly before core listener stops"
+        );
+    }
+
+    #[tokio::test]
+    async fn internal_core_restart_keeps_proxy_armed_and_restores_on_restart_failure() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let os = Arc::new(Mutex::new(TestOsProxyState {
+            proxy_enable: false,
+            proxy_server: String::new(),
+            proxy_override: "custom.local".to_string(),
+            dns_servers: Vec::new(),
+            events: Vec::new(),
+        }));
+        let core_st = Arc::new(Mutex::new(MockCoreState {
+            running: true,
+            active_port: Some(21808),
+            next_preflight_ok: true,
+            next_apply_err: None,
+            next_apply_err_stops_core: false,
+            events: Arc::clone(&os),
+        }));
+        let state = build_isolated_test_state_with(
+            tmp.path(),
+            Arc::new(TestMockNetAdapter {
+                state: Arc::clone(&os),
+            }),
+            Box::new(MockLocalCoreRuntime {
+                state: Arc::clone(&core_st),
+            }),
+        );
+
+        let node = bypax_core::model::NodeIR::new(
+            "n-1",
+            bypax_core::model::Protocol::Socks,
+            "Test Node",
+            "127.0.0.1",
+            21808,
+            "Test",
+        );
+        {
+            let mut store = state.store.lock().unwrap();
+            store.upsert_nodes(&[node]).unwrap();
+            let mut s = store.load_settings().unwrap();
+            s.mixed_port = 21808;
+            store.save_settings(&s).unwrap();
+        }
+
+        state
+            .toggle_system_proxy_safe(true, "test")
+            .await
+            .expect("enable system proxy");
+
+        // Internal restart stop must NOT tear down armed proxy while binary swap is in progress.
+        let mid_info = state.stop_core_for_restart().await;
+        assert!(!mid_info.running);
+        assert!(mid_info.netguard_armed);
+        assert_eq!(os.lock().unwrap().proxy_server, "127.0.0.1:21808");
+
+        // If the subsequent restart fails, fallback MUST restore OS proxy and clear settings flag.
+        state.restore_system_proxy_after_core_failure("simulated restart failure");
+        assert!(!state.netguard.lock().unwrap().is_armed());
+        assert!(!state.store.lock().unwrap().load_settings().unwrap().system_proxy_enabled);
+        let os_guard = os.lock().unwrap();
+        assert!(!os_guard.proxy_enable);
+        assert_eq!(os_guard.proxy_override, "custom.local");
+    }
+
+    #[tokio::test]
+    async fn update_settings_port_change_verifies_reload_before_switching_proxy_and_persisting() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let os = Arc::new(Mutex::new(TestOsProxyState::default()));
+
+        // Pick two ephemeral local ports safely without colliding with any host proxy.
+        let initial_port = {
+            let l = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let free_target_port = {
+            let l = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+            l.local_addr().unwrap().port()
+        };
+        // Keep this listener bound to simulate an already-occupied port.
+        let occupied_listener =
+            std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let occupied_port = occupied_listener.local_addr().unwrap().port();
+
+        let core_st = Arc::new(Mutex::new(MockCoreState {
+            running: true,
+            active_port: Some(initial_port),
+            next_preflight_ok: false,
+            next_apply_err: None,
+            next_apply_err_stops_core: false,
+            events: Arc::clone(&os),
+        }));
+        let state = build_isolated_test_state_with(
+            tmp.path(),
+            Arc::new(TestMockNetAdapter {
+                state: Arc::clone(&os),
+            }),
+            Box::new(MockLocalCoreRuntime {
+                state: Arc::clone(&core_st),
+            }),
+        );
+
+        // Place a dummy binary file so `core_manager.resolve_binary_path()` resolves locally.
+        std::fs::write(state.core_manager.binary_path(), b"mock-bin").unwrap();
+
+        let node = bypax_core::model::NodeIR::new(
+            "n-port-test",
+            bypax_core::model::Protocol::Socks,
+            "Test Node",
+            "127.0.0.1",
+            initial_port,
+            "Test",
+        );
+        let initial_settings = {
+            let mut store = state.store.lock().unwrap();
+            store.upsert_nodes(&[node]).unwrap();
+            let mut s = store.load_settings().unwrap();
+            s.mixed_port = initial_port;
+            s.control_port = if initial_port == 19090 { 19091 } else { 19090 };
+            store.save_settings(&s).unwrap();
+            s
+        };
+
+        state
+            .toggle_system_proxy_safe(true, "test")
+            .await
+            .expect("enable system proxy on initial port");
+        assert_eq!(
+            os.lock().unwrap().proxy_server,
+            format!("127.0.0.1:{}", initial_port)
+        );
+        os.lock().unwrap().events.clear();
+
+        // Case 1: Preflight fails during reload -> system proxy, active listener, and DB stay on initial_port.
+        let mut candidate_fail = initial_settings.clone();
+        candidate_fail.mixed_port = free_target_port;
+        candidate_fail.system_proxy_enabled = true;
+        let err1 = state
+            .apply_settings_update(candidate_fail.clone())
+            .await
+            .expect_err("failing preflight must reject port update");
+        assert!(err1.contains("preflight"));
+        assert_eq!(
+            os.lock().unwrap().proxy_server,
+            format!("127.0.0.1:{}", initial_port)
+        );
+        assert_eq!(core_st.lock().unwrap().active_port, Some(initial_port));
+        assert_eq!(
+            state.store.lock().unwrap().load_settings().unwrap().mixed_port,
+            initial_port
+        );
+
+        // Case 2: Runtime apply error -> system proxy, active listener, and DB stay on initial_port.
+        {
+            let mut cs = core_st.lock().unwrap();
+            cs.next_preflight_ok = true;
+            cs.next_apply_err = Some("simulated listener bind failure".to_string());
+        }
+        let err2 = state
+            .apply_settings_update(candidate_fail.clone())
+            .await
+            .expect_err("failing runtime reload must reject port update");
+        assert!(err2.contains("simulated listener bind failure"));
+        assert_eq!(
+            os.lock().unwrap().proxy_server,
+            format!("127.0.0.1:{}", initial_port)
+        );
+        assert_eq!(core_st.lock().unwrap().active_port, Some(initial_port));
+        assert_eq!(
+            state.store.lock().unwrap().load_settings().unwrap().mixed_port,
+            initial_port
+        );
+
+        // Case 3: Target port already occupied on 127.0.0.1 -> rejected BEFORE core/proxy/DB mutation.
+        let mut candidate_busy = initial_settings.clone();
+        candidate_busy.mixed_port = occupied_port;
+        candidate_busy.system_proxy_enabled = true;
+        let err3 = state
+            .apply_settings_update(candidate_busy)
+            .await
+            .expect_err("occupied port must be rejected");
+        assert!(err3.contains("unavailable"));
+        assert_eq!(
+            os.lock().unwrap().proxy_server,
+            format!("127.0.0.1:{}", initial_port)
+        );
+        assert_eq!(core_st.lock().unwrap().active_port, Some(initial_port));
+        assert_eq!(
+            state.store.lock().unwrap().load_settings().unwrap().mixed_port,
+            initial_port
+        );
+        drop(occupied_listener);
+
+        // Case 4: Reload succeeds -> core reloads FIRST, THEN system proxy switches, THEN DB commits.
+        os.lock().unwrap().events.clear();
+        state
+            .apply_settings_update(candidate_fail)
+            .await
+            .expect("valid reload must succeed");
+        assert_eq!(core_st.lock().unwrap().active_port, Some(free_target_port));
+        assert_eq!(
+            os.lock().unwrap().proxy_server,
+            format!("127.0.0.1:{}", free_target_port)
+        );
+        assert_eq!(
+            state.store.lock().unwrap().load_settings().unwrap().mixed_port,
+            free_target_port
+        );
+        assert_eq!(
+            os.lock().unwrap().events,
+            vec![
+                format!("core:apply:{}", free_target_port),
+                format!("proxy:apply:127.0.0.1:{}", free_target_port),
+            ],
+            "core reload MUST complete strictly before system proxy switches to new port"
+        );
+    }
+
+    #[tokio::test]
+    async fn update_settings_reload_and_rollback_failure_restores_system_proxy() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let os = Arc::new(Mutex::new(TestOsProxyState {
+            proxy_enable: true,
+            proxy_server: "corp.proxy:8080".to_string(),
+            proxy_override: "localhost;*.corp".to_string(),
+            dns_servers: vec!["10.0.0.53".to_string()],
+            events: Vec::new(),
+        }));
+
+        let initial_port = {
+            let l = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let target_port = {
+            let l = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+            l.local_addr().unwrap().port()
+        };
+
+        let core_st = Arc::new(Mutex::new(MockCoreState {
+            running: true,
+            active_port: Some(initial_port),
+            next_preflight_ok: true,
+            next_apply_err: Some("simulated reload and rollback failure".to_string()),
+            next_apply_err_stops_core: true,
+            events: Arc::clone(&os),
+        }));
+        let state = build_isolated_test_state_with(
+            tmp.path(),
+            Arc::new(TestMockNetAdapter {
+                state: Arc::clone(&os),
+            }),
+            Box::new(MockLocalCoreRuntime {
+                state: Arc::clone(&core_st),
+            }),
+        );
+        std::fs::write(state.core_manager.binary_path(), b"mock-bin").unwrap();
+
+        let node = bypax_core::model::NodeIR::new(
+            "n-rollback-fail",
+            bypax_core::model::Protocol::Socks,
+            "Test Node",
+            "127.0.0.1",
+            initial_port,
+            "Test",
+        );
+        let initial_settings = {
+            let mut store = state.store.lock().unwrap();
+            store.upsert_nodes(&[node]).unwrap();
+            let mut s = store.load_settings().unwrap();
+            s.mixed_port = initial_port;
+            s.control_port = if initial_port == 19090 { 19091 } else { 19090 };
+            store.save_settings(&s).unwrap();
+            s
+        };
+
+        state
+            .toggle_system_proxy_safe(true, "test")
+            .await
+            .expect("enable system proxy");
+        assert!(state.netguard.lock().unwrap().is_armed());
+        assert_eq!(
+            os.lock().unwrap().proxy_server,
+            format!("127.0.0.1:{}", initial_port)
+        );
+        os.lock().unwrap().events.clear();
+
+        let mut candidate = initial_settings.clone();
+        candidate.mixed_port = target_port;
+        candidate.system_proxy_enabled = true;
+
+        let err = state
+            .apply_settings_update(candidate)
+            .await
+            .expect_err("reload + rollback failure must return error");
+        assert!(err.contains("simulated reload and rollback failure"));
+
+        // Core is stopped, so NetGuard MUST restore pre-existing OS proxy and clear system_proxy_enabled.
+        assert!(!state.is_core_running());
+        assert!(!state.netguard.lock().unwrap().is_armed());
+
+        let persisted = state.store.lock().unwrap().load_settings().unwrap();
+        assert_eq!(persisted.mixed_port, initial_port);
+        assert!(!persisted.system_proxy_enabled);
+
+        let os_guard = os.lock().unwrap();
+        assert!(os_guard.proxy_enable);
+        assert_eq!(os_guard.proxy_server, "corp.proxy:8080");
+        assert_eq!(os_guard.proxy_override, "localhost;*.corp");
+        assert_eq!(
+            os_guard.events,
+            vec![
+                format!("core:apply_err:Some({})", target_port),
+                "proxy:restore".to_string(),
+            ],
+            "failed reload that leaves core stopped must restore OS proxy snapshot"
+        );
     }
 }

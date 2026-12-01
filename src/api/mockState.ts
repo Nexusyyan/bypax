@@ -2114,6 +2114,12 @@ export const mockBackend = {
   stopCore(): CoreInfo {
     ensureInit();
     store.coreInfo.running = false;
+    store.coreInfo.netguardArmed = false;
+    store.settings.systemProxyEnabled = false;
+    store.captureMode = "off";
+    store.serviceStatus.appProxyRunning = false;
+    store.serviceStatus.tunRunning = false;
+    store.appProxyStatus.running = false;
     return { ...store.coreInfo };
   },
 
