@@ -1891,7 +1891,7 @@ pub(crate) fn compile_dns_server(tag: &str, raw_spec: &str, detour: Option<&str>
     (Value::Object(obj), needs_bootstrap)
 }
 
-pub(crate) fn offline_srs_fallback_domains(tag: &str) -> Vec<&'static str> {
+pub fn offline_srs_fallback_domains(tag: &str) -> Vec<&'static str> {
     match tag {
         "geosite-cn" => vec!["cn", "baidu.com", "qq.com", "bilibili.com", "taobao.com", "jd.com", "zhihu.com"],
         "geosite-private" => MESH_AND_LOCAL_DOMAIN_SUFFIXES.to_vec(),

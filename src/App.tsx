@@ -49,6 +49,8 @@ import type {
   PrivilegedServiceStatus,
   ProxyChain,
   RouteMode,
+  RouteRegressionCase,
+  RouteRegressionRunReport,
   RulePresetSpec,
   RuleSetStatus,
   ServiceActionKind,
@@ -254,6 +256,9 @@ export default function App() {
   const [subscriptions, setSubscriptions] = useState<SubscriptionGroup[]>([]);
   const [subscriptionUndos, setSubscriptionUndos] = useState<SubscriptionUndoInfo[]>([]);
   const [rules, setRules] = useState<SimpleRoutingRule[]>([]);
+  const [routeRegressionCases, setRouteRegressionCases] = useState<RouteRegressionCase[]>([]);
+  const [regressionReport, setRegressionReport] = useState<RouteRegressionRunReport | null>(null);
+  const [runningRegression, setRunningRegression] = useState(false);
   const [rulePresets, setRulePresets] = useState<RulePresetSpec[]>([]);
   const [ruleSets, setRuleSets] = useState<RuleSetStatus[]>([]);
   const [extraPorts, setExtraPorts] = useState<InboundPort[]>([]);
@@ -377,6 +382,7 @@ export default function App() {
       setSubscriptions(data.subscriptions);
       setSubscriptionUndos(data.subscriptionUndos ?? []);
       setRules(data.rules);
+      setRouteRegressionCases(data.routeRegressionCases ?? []);
       setRuleSets(data.ruleSets);
       setExtraPorts(data.extraPorts);
       setCompiled(data.compiled);
@@ -965,6 +971,61 @@ export default function App() {
     } catch (err) {
       pushToast(String(err), "err");
       throw err;
+    }
+  };
+
+  const handleSaveRegressionCase = async (testCase: RouteRegressionCase): Promise<void> => {
+    try {
+      await api.saveRouteRegressionCase(testCase);
+      await reloadBootstrap();
+      pushToast(dict.toast.regressionCaseSaved, "ok");
+    } catch (err) {
+      pushToast(String(err), "err");
+      throw err;
+    }
+  };
+
+  const handleDeleteRegressionCase = async (id: string): Promise<void> => {
+    try {
+      await api.deleteRouteRegressionCase(id);
+      setRegressionReport((prev) => {
+        if (!prev) return null;
+        const filtered = prev.results.filter((r) => r.caseId !== id);
+        return {
+          ...prev,
+          total: filtered.length,
+          passed: filtered.filter((r) => r.status === "pass").length,
+          failed: filtered.filter((r) => r.status === "fail").length,
+          unknown: filtered.filter((r) => r.status === "unknown").length,
+          changed: filtered.filter((r) => r.changed).length,
+          results: filtered,
+        };
+      });
+      await reloadBootstrap();
+      pushToast(dict.toast.regressionCaseDeleted, "neutral");
+    } catch (err) {
+      pushToast(String(err), "err");
+    }
+  };
+
+  const handleRunRegressionCases = async (): Promise<void> => {
+    setRunningRegression(true);
+    try {
+      const report = await api.runRouteRegressionCases();
+      setRegressionReport(report);
+      await reloadBootstrap();
+      const tone = report.failed > 0 ? "err" : report.unknown > 0 ? "warn" : "ok";
+      pushToast(
+        dict.toast.regressionRunSummary
+          .replace("{passed}", String(report.passed))
+          .replace("{failed}", String(report.failed))
+          .replace("{unknown}", String(report.unknown)),
+        tone,
+      );
+    } catch (err) {
+      pushToast(String(err), "err");
+    } finally {
+      setRunningRegression(false);
     }
   };
 
@@ -1701,6 +1762,9 @@ export default function App() {
               mainNodeId={settings.mainNodeId}
               appRules={appRules}
               appPresets={appPresets}
+              regressionCases={routeRegressionCases}
+              regressionReport={regressionReport}
+              runningRegression={runningRegression}
               serviceStatus={serviceStatus}
               driverStatus={driverStatus}
               appProxyStatus={appProxyStatus}
@@ -1719,6 +1783,9 @@ export default function App() {
               onDeleteRule={handleDeleteAppRule}
               onReorderRules={handleReorderAppRules}
               onRunDryRun={handleRunAppDryRun}
+              onSaveRegressionCase={handleSaveRegressionCase}
+              onDeleteRegressionCase={handleDeleteRegressionCase}
+              onRunRegressionCases={handleRunRegressionCases}
               onLoadProcesses={handleLoadProcesses}
               onIncludeExternalChild={handleIncludeExternalChild}
               onIgnoreExternalChild={handleIgnoreExternalChild}
@@ -1737,6 +1804,9 @@ export default function App() {
               nodes={nodes}
               chains={chains}
               rules={rules}
+              regressionCases={routeRegressionCases}
+              regressionReport={regressionReport}
+              runningRegression={runningRegression}
               rulePresets={rulePresets}
               ruleSets={ruleSets}
               extraPorts={extraPorts}
@@ -1751,6 +1821,9 @@ export default function App() {
               onSyncRuleSets={handleSyncRuleSets}
               onApplyStrategy={handleApplyStrategy}
               onTestRoute={handleTestRoute}
+              onSaveRegressionCase={handleSaveRegressionCase}
+              onDeleteRegressionCase={handleDeleteRegressionCase}
+              onRunRegressionCases={handleRunRegressionCases}
               onSavePort={(p) => void handleSavePort(p)}
               onDeletePort={(id) => void handleDeletePort(id)}
               onGoToNodes={() => setActiveTab("nodes")}

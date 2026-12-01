@@ -38,6 +38,8 @@ import type {
   ProcessInfoDto,
   ProxyChain,
   RouteMode,
+  RouteRegressionCase,
+  RouteRegressionRunReport,
   RouteTestResult,
   RulePresetSpec,
   RuleSetStatus,
@@ -373,6 +375,26 @@ export const api = {
       input,
       processName: processName || null,
     });
+  },
+
+  async listRouteRegressionCases(): Promise<RouteRegressionCase[]> {
+    if (!isTauriEnv()) return mockBackend.listRouteRegressionCases();
+    return invoke<RouteRegressionCase[]>("list_route_regression_cases");
+  },
+
+  async saveRouteRegressionCase(testCase: RouteRegressionCase): Promise<RouteRegressionCase> {
+    if (!isTauriEnv()) return mockBackend.saveRouteRegressionCase(testCase);
+    return invoke<RouteRegressionCase>("save_route_regression_case", { case: testCase });
+  },
+
+  async deleteRouteRegressionCase(id: string): Promise<boolean> {
+    if (!isTauriEnv()) return mockBackend.deleteRouteRegressionCase(id);
+    return invoke<boolean>("delete_route_regression_case", { id });
+  },
+
+  async runRouteRegressionCases(): Promise<RouteRegressionRunReport> {
+    if (!isTauriEnv()) return mockBackend.runRouteRegressionCases();
+    return invoke<RouteRegressionRunReport>("run_route_regression_cases");
   },
 
   async saveInboundPort(port: InboundPort): Promise<CompileOutput> {

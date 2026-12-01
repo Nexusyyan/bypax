@@ -44,6 +44,9 @@ import type {
   ProxyChain,
   RouteCaseStatus,
   RouteMode,
+  RouteRegressionCase,
+  RouteRegressionCaseResult,
+  RouteRegressionRunReport,
   RouteTestResult,
   RulePresetSpec,
   RuleSetStatus,
@@ -126,6 +129,7 @@ interface MockStore {
   subscriptionPreviews: Record<string, MockStagedPreview>;
   subscriptionUndos: Record<string, MockUndoSnapshot>;
   rules: SimpleRoutingRule[];
+  routeRegressionCases: RouteRegressionCase[];
   ruleSets: RuleSetStatus[];
   extraPorts: InboundPort[];
   appRules: AppProxyRule[];
@@ -602,6 +606,7 @@ const store: MockStore = {
   subscriptionPreviews: {},
   subscriptionUndos: {},
   rules: [],
+  routeRegressionCases: [],
   ruleSets: [],
   extraPorts: [],
   appRules: [],
@@ -781,6 +786,49 @@ function ensureInit(): void {
   store.subscriptionPreviews = {};
   store.subscriptionUndos = {};
   store.rules = sc === "empty" ? [] : MOCK_ROUTING_RULES.map((r) => ({ ...r }));
+  store.routeRegressionCases =
+    sc === "empty"
+      ? []
+      : [
+          {
+            id: "rc-intranet-direct",
+            name: "Intranet site direct",
+            processName: null,
+            exePath: null,
+            ancestorName: null,
+            targetHost: "portal.corp.local",
+            targetPort: 443,
+            protocol: "tcp",
+            expectedTarget: "direct",
+            notes: "Internal portal must always bypass proxy",
+            createdAt: "2026-11-26T15:00:00Z",
+            updatedAt: "2026-11-26T15:00:00Z",
+            lastStatus: null,
+            lastActualTarget: null,
+            lastMatchedRuleId: null,
+            lastMatchedRuleName: null,
+            lastRunAt: null,
+          },
+          {
+            id: "rc-antigravity-main",
+            name: "Antigravity -> Main Exit",
+            processName: "Antigravity.exe",
+            exePath: null,
+            ancestorName: null,
+            targetHost: "api.openai.com",
+            targetPort: 443,
+            protocol: "tcp",
+            expectedTarget: "main",
+            notes: "IDE traffic must route via Main Exit",
+            createdAt: "2026-11-26T15:01:00Z",
+            updatedAt: "2026-11-26T15:01:00Z",
+            lastStatus: null,
+            lastActualTarget: null,
+            lastMatchedRuleId: null,
+            lastMatchedRuleName: null,
+            lastRunAt: null,
+          },
+        ];
   store.ruleSets = [
     { tag: "geosite-private", cachedLocally: true, bytes: 18420, fallbackMode: false },
     { tag: "geosite-openai", cachedLocally: true, bytes: 6420, fallbackMode: false },
@@ -1153,6 +1201,7 @@ export const mockBackend = {
         previousNodeCount: snap.nodes.length,
       })),
       rules: store.rules.map((r) => ({ ...r })),
+      routeRegressionCases: store.routeRegressionCases.map((c) => ({ ...c })),
       extraPorts: store.extraPorts.map((p) => ({ ...p })),
       ruleSets: store.ruleSets.map((rs) => ({ ...rs })),
       compiled: buildCompiled(),
@@ -1759,6 +1808,355 @@ export const mockBackend = {
       savedAt: snap.savedAt,
       previousNodeCount: snap.nodes.length,
     }));
+  },
+
+  listRouteRegressionCases(): RouteRegressionCase[] {
+    ensureInit();
+    return store.routeRegressionCases.map((c) => ({ ...c }));
+  },
+
+  saveRouteRegressionCase(testCase: RouteRegressionCase): RouteRegressionCase {
+    ensureInit();
+    const name = testCase.name.trim();
+    const targetHost = testCase.targetHost.trim();
+    if (!name) throw new Error("Test case name cannot be empty");
+    if (!targetHost) throw new Error("Target host or IP cannot be empty");
+    const now = new Date().toISOString();
+    const existing = store.routeRegressionCases.find((c) => c.id === testCase.id);
+    const saved: RouteRegressionCase = {
+      ...testCase,
+      id: testCase.id?.trim() || `rc-mock-${++mockCaseSeq}`,
+      name,
+      processName: testCase.processName?.trim() || null,
+      exePath: testCase.exePath?.trim() || null,
+      ancestorName: testCase.ancestorName?.trim() || null,
+      targetHost,
+      targetPort: testCase.targetPort > 0 ? testCase.targetPort : 443,
+      protocol: testCase.protocol || "tcp",
+      expectedTarget: testCase.expectedTarget.trim() || "direct",
+      notes: testCase.notes?.trim() || null,
+      createdAt: existing?.createdAt || testCase.createdAt || now,
+      updatedAt: now,
+      lastStatus: testCase.lastStatus ?? existing?.lastStatus ?? null,
+      lastActualTarget: testCase.lastActualTarget ?? existing?.lastActualTarget ?? null,
+      lastMatchedRuleId: testCase.lastMatchedRuleId ?? existing?.lastMatchedRuleId ?? null,
+      lastMatchedRuleName: testCase.lastMatchedRuleName ?? existing?.lastMatchedRuleName ?? null,
+      lastRunAt: testCase.lastRunAt ?? existing?.lastRunAt ?? null,
+    };
+    store.routeRegressionCases = existing
+      ? store.routeRegressionCases.map((c) => (c.id === saved.id ? saved : c))
+      : [...store.routeRegressionCases, saved];
+    return { ...saved };
+  },
+
+  deleteRouteRegressionCase(id: string): boolean {
+    ensureInit();
+    const before = store.routeRegressionCases.length;
+    store.routeRegressionCases = store.routeRegressionCases.filter((c) => c.id !== id);
+    return store.routeRegressionCases.length < before;
+  },
+
+  runRouteRegressionCases(): RouteRegressionRunReport {
+    ensureInit();
+    const ranAt = new Date().toISOString();
+    const canon = (raw: string): string => {
+      const t = raw.trim();
+      const lower = t.toLowerCase();
+      if (lower === "direct" || lower === "reject" || lower === "main" || lower === "follow") {
+        return lower;
+      }
+      if (lower.startsWith("auto:")) return `auto:${t.slice(5).trim().toUpperCase()}`;
+      if (t.startsWith("chain:")) return t;
+      return t.startsWith("node:") ? t : `node:${t}`;
+    };
+    const describe = (target: string): string => {
+      if (target === "direct") return "Direct";
+      if (target === "reject") return "Reject";
+      if (target === "main") {
+        const mn = store.nodes.find((n) => n.id === store.settings.mainNodeId) ?? store.nodes[0];
+        return mn ? `Main Exit: ${mn.remark}` : "Main Exit";
+      }
+      if (target === "follow") return "Follow Routing";
+      if (target.startsWith("auto:")) return `Auto Region ${target.slice(5).toUpperCase()}`;
+      if (target.startsWith("chain:")) {
+        const ch = store.chains.find((c) => c.id === target.slice(6));
+        return ch ? `Chain: ${ch.name}` : target;
+      }
+      const nid = target.startsWith("node:") ? target.slice(5) : target;
+      const n = store.nodes.find((x) => x.id === nid);
+      return n ? `Node: ${n.remark}` : target;
+    };
+    const isIpv4 = (h: string) => /^\d{1,3}(\.\d{1,3}){3}$/.test(h);
+    const isPrivateIp = (h: string) =>
+      h === "localhost" ||
+      /^127\./.test(h) ||
+      /^10\./.test(h) ||
+      /^192\.168\./.test(h) ||
+      /^172\.(1[6-9]|2\d|3[0-1])\./.test(h) ||
+      /^100\.(6[4-9]|[7-9]\d|1[0-1]\d|12[0-7])\./.test(h);
+    const isLocalSuffix = (h: string) =>
+      [".local", ".lan", ".internal", ".home.arpa", ".ts.net"].some(
+        (suf) => h === suf.slice(1) || h.endsWith(suf),
+      );
+    const domainMatches = (host: string, pat: string) => {
+      const clean = pat.trim().toLowerCase().replace(/^\*\./, "").replace(/^\./, "");
+      return clean.length > 0 && (host === clean || host.endsWith(`.${clean}`));
+    };
+
+    const results: RouteRegressionCaseResult[] = [];
+    let passed = 0;
+    let failed = 0;
+    let unknown = 0;
+    let changed = 0;
+
+    const sortedAppRules = [...store.appRules]
+      .filter((r) => r.enabled)
+      .sort((a, b) => a.priority - b.priority);
+    const sortedRouting = [...store.rules]
+      .filter((r) => r.enabled)
+      .sort((a, b) => a.priority - b.priority || a.id.localeCompare(b.id));
+
+    for (const tc of store.routeRegressionCases) {
+      const host = tc.targetHost
+        .trim()
+        .toLowerCase()
+        .replace(/^https?:\/\//, "")
+        .split("/")[0]
+        .split(":")[0];
+      const ipLiteral = isIpv4(host);
+      const proc = (tc.processName ?? "").trim().toLowerCase();
+      const exe = (tc.exePath ?? "").trim().toLowerCase();
+      const proto = (tc.protocol || "tcp").toLowerCase();
+      const port = tc.targetPort || 443;
+
+      let status: RouteCaseStatus = "fail";
+      let actualTarget: string | null = null;
+      let actualLabel = "Unknown";
+      let matchedLayer = "fallback";
+      let matchedRuleId: string | null = null;
+      let matchedRuleName: string | null = null;
+      let matchedBy = "final";
+      let unknownReason: string | null = null;
+      const traceSteps: string[] = [];
+
+      let decided = false;
+
+      // 1. App Proxy rules
+      if (!(ipLiteral && isPrivateIp(host) && store.settings.appProxyBypassLan)) {
+        for (const r of sortedAppRules) {
+          if (r.protocols.length > 0 && !r.protocols.includes(proto === "quic" ? "udp" : proto)) {
+            continue;
+          }
+          if (r.dstPorts.length > 0 && !r.dstPorts.includes(port)) continue;
+          const hasProcCriteria =
+            r.processNames.length > 0 ||
+            r.pathPrefixes.length > 0 ||
+            r.pathContains.length > 0 ||
+            r.macBundlePaths.length > 0;
+          if (hasProcCriteria) {
+            const byName = proc.length > 0 && r.processNames.some((p) => p.toLowerCase() === proc);
+            const byPath =
+              exe.length > 0 &&
+              (r.pathPrefixes.some((p) => exe.startsWith(p.toLowerCase())) ||
+                r.pathContains.some((p) => exe.includes(p.toLowerCase())) ||
+                r.macBundlePaths.some((p) => exe.startsWith(p.toLowerCase())));
+            if (!byName && !byPath) {
+              if (r.processNames.length === 0 && proc.length > 0 && exe.length === 0) {
+                status = "unknown";
+                matchedLayer = "app_proxy";
+                matchedRuleId = r.id;
+                matchedRuleName = r.name;
+                matchedBy = "runtime_exe_path_required";
+                unknownReason = `App rule '${r.name}' matches by executable path, which requires runtime path info`;
+                traceSteps.push(unknownReason);
+                decided = true;
+                break;
+              }
+              continue;
+            }
+          }
+          if (r.dstCidrs.length > 0 && !ipLiteral) {
+            status = "unknown";
+            matchedLayer = "app_proxy";
+            matchedRuleId = r.id;
+            matchedRuleName = r.name;
+            matchedBy = "runtime_dns_for_app_cidr";
+            unknownReason = `App rule '${r.name}' filters by destination CIDR, which requires runtime DNS for '${host}'`;
+            traceSteps.push(unknownReason);
+            decided = true;
+            break;
+          }
+          if (r.domains.length > 0 && ipLiteral && proto === "tcp") {
+            status = "unknown";
+            matchedLayer = "app_proxy";
+            matchedRuleId = r.id;
+            matchedRuleName = r.name;
+            matchedBy = "runtime_sni_required";
+            unknownReason = `App rule '${r.name}' has domain overrides requiring runtime TLS SNI for '${host}'`;
+            traceSteps.push(unknownReason);
+            decided = true;
+            break;
+          }
+          let target = r.target || "follow";
+          const domHit = !ipLiteral ? r.domains.find((d) => domainMatches(host, d.pattern)) : undefined;
+          if (domHit) {
+            target = domHit.action === "direct" ? "direct" : domHit.action === "reject" ? "reject" : target;
+          }
+          if (target === "follow" && canon(tc.expectedTarget) !== "follow") {
+            traceSteps.push(`App rule '${r.name}' delegates to Routing rules`);
+            break;
+          }
+          actualTarget = target;
+          actualLabel = describe(target);
+          matchedLayer = "app_proxy";
+          matchedRuleId = r.id;
+          matchedRuleName = r.name;
+          matchedBy = domHit ? `app_domain_override:${domHit.pattern}:${domHit.action}` : "app_rule";
+          status = canon(tc.expectedTarget) === canon(target) ? "pass" : "fail";
+          traceSteps.push(`App Proxy: matched '${r.name}' -> ${actualLabel}`);
+          decided = true;
+          break;
+        }
+      }
+
+      // 2. Private IP / LAN suffix
+      if (!decided && ((ipLiteral && isPrivateIp(host)) || (!ipLiteral && isLocalSuffix(host)))) {
+        actualTarget = "direct";
+        actualLabel = "Direct";
+        matchedLayer = "builtin";
+        matchedRuleName = "Private & LAN Bypass";
+        matchedBy = ipLiteral ? "ip_is_private" : "private_domain_suffix";
+        status = canon(tc.expectedTarget) === "direct" ? "pass" : "fail";
+        traceSteps.push(`Built-in LAN bypass (${matchedBy}) -> Direct`);
+        decided = true;
+      }
+
+      // 3. Route Mode Direct / Global
+      if (!decided && store.settings.routeMode === "direct") {
+        actualTarget = "direct";
+        actualLabel = "Direct";
+        matchedLayer = "mode";
+        matchedRuleName = "Direct Mode";
+        matchedBy = "clash_mode:direct";
+        status = canon(tc.expectedTarget) === "direct" ? "pass" : "fail";
+        decided = true;
+      } else if (!decided && store.settings.routeMode === "global") {
+        actualTarget = "main";
+        actualLabel = describe("main");
+        matchedLayer = "mode";
+        matchedRuleName = "Global Mode";
+        matchedBy = "clash_mode:global";
+        status = canon(tc.expectedTarget) === "main" ? "pass" : "fail";
+        decided = true;
+      }
+
+      // 4. Routing Rules
+      if (!decided) {
+        for (const r of sortedRouting) {
+          let hitBy: string | null = null;
+          if (!ipLiteral && r.patterns.some((p) => domainMatches(host, p))) {
+            hitBy = "domain_suffix";
+          } else if (
+            !ipLiteral &&
+            (r.domainKeywords ?? []).some((k) => k.trim() && host.includes(k.trim().toLowerCase()))
+          ) {
+            hitBy = "domain_keyword";
+          } else if (proc.length > 0 && r.processNames.some((p) => p.toLowerCase() === proc)) {
+            hitBy = `process_name:${proc}`;
+          }
+          if (hitBy) {
+            actualTarget = r.target;
+            actualLabel = describe(r.target);
+            matchedLayer = "routing";
+            matchedRuleId = r.id;
+            matchedRuleName = r.titleEn || r.title;
+            matchedBy = hitBy;
+            status = canon(tc.expectedTarget) === canon(r.target) ? "pass" : "fail";
+            traceSteps.push(`Routing: matched '${matchedRuleName}' (${hitBy}) -> ${actualLabel}`);
+            decided = true;
+            break;
+          }
+          if (!ipLiteral && ((r.ipCidrs?.length ?? 0) > 0 || (r.ruleSet ?? "").toLowerCase().startsWith("geoip-"))) {
+            status = "unknown";
+            matchedLayer = "routing";
+            matchedRuleId = r.id;
+            matchedRuleName = r.titleEn || r.title;
+            matchedBy = "runtime_dns_for_ip_rule";
+            unknownReason = `Routing rule '${matchedRuleName}' requires runtime DNS resolution for '${host}'`;
+            traceSteps.push(unknownReason);
+            decided = true;
+            break;
+          }
+        }
+      }
+
+      // 5. Fallback
+      if (!decided) {
+        actualTarget = "main";
+        actualLabel = describe("main");
+        matchedLayer = "fallback";
+        matchedRuleName = "Default Fallback";
+        matchedBy = "final";
+        status = canon(tc.expectedTarget) === "main" ? "pass" : "fail";
+        traceSteps.push(`Default fallback -> ${actualLabel}`);
+      }
+
+      const hasChanged =
+        tc.lastStatus != null &&
+        (tc.lastStatus !== status ||
+          (tc.lastActualTarget ?? null) !== actualTarget ||
+          (tc.lastMatchedRuleId ?? null) !== matchedRuleId);
+
+      if (status === "pass") passed += 1;
+      else if (status === "fail") failed += 1;
+      else if (status === "unknown") unknown += 1;
+      if (hasChanged) changed += 1;
+
+      results.push({
+        caseId: tc.id,
+        caseName: tc.name,
+        status,
+        changed: hasChanged,
+        previousStatus: tc.lastStatus ?? null,
+        previousActualTarget: tc.lastActualTarget ?? null,
+        previousMatchedRuleName: tc.lastMatchedRuleName ?? null,
+        expectedTarget: tc.expectedTarget,
+        expectedLabel: describe(tc.expectedTarget),
+        actualTarget,
+        actualLabel,
+        matchedLayer,
+        matchedRuleId,
+        matchedRuleName,
+        matchedBy,
+        unknownReason,
+        traceSteps,
+      });
+    }
+
+    // Persist last run metadata on each case for next-run delta comparison.
+    const byId = new Map(results.map((r) => [r.caseId, r]));
+    store.routeRegressionCases = store.routeRegressionCases.map((tc) => {
+      const r = byId.get(tc.id);
+      if (!r) return tc;
+      return {
+        ...tc,
+        lastStatus: r.status,
+        lastActualTarget: r.actualTarget ?? null,
+        lastMatchedRuleId: r.matchedRuleId ?? null,
+        lastMatchedRuleName: r.matchedRuleName ?? null,
+        lastRunAt: ranAt,
+      };
+    });
+
+    return {
+      ranAt,
+      total: results.length,
+      passed,
+      failed,
+      unknown,
+      changed,
+      results,
+    };
   },
 
   updateSubscription(sub: SubscriptionGroup, refreshNow = false): SubscriptionGroup {

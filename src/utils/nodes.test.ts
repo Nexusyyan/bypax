@@ -924,4 +924,103 @@ describe("Bypax frontend utilities, brand hygiene & i18n parity", () => {
     expect(afterDelete.nodes.filter((n) => n.subscriptionId === subA.id)).toHaveLength(0);
     expect(afterDelete.nodes.filter((n) => n.subscriptionId === subB.id)).toHaveLength(2);
   });
+
+  it("supports subscription diff preview, stale token rejection, one-step undo, and offline route regression cases", () => {
+    // 1. Feature 01 preview -> cancel -> stale token rejection -> commit -> undo (sibling isolated)
+    const siblingSub = mockBackend.importSubscription("SiblingSub", "https://sib.example.com/sub");
+    const beforeBoot = mockBackend.getBootstrapState();
+    const studioBefore = beforeBoot.nodes.filter((n) => n.subscriptionId === "sub-studio");
+    const siblingBeforeIds = beforeBoot.nodes
+      .filter((n) => n.subscriptionId === siblingSub.id)
+      .map((n) => n.id);
+    expect(studioBefore.length).toBeGreaterThanOrEqual(2);
+
+    const previewCancel = mockBackend.previewSubscriptionRefresh("sub-studio");
+    expect(previewCancel.added.length).toBe(1);
+    expect(previewCancel.removed.length).toBe(1);
+    expect(previewCancel.changed.length).toBe(1);
+    expect(previewCancel.affectedReferences.length).toBeGreaterThan(0);
+
+    // Cancel leaves both subscriptions completely unchanged.
+    expect(mockBackend.cancelSubscriptionPreview(previewCancel.previewToken)).toBe(true);
+    const afterCancel = mockBackend.getBootstrapState();
+    expect(
+      afterCancel.nodes.filter((n) => n.subscriptionId === "sub-studio").map((n) => n.id),
+    ).toEqual(studioBefore.map((n) => n.id));
+    expect(() =>
+      mockBackend.commitSubscriptionRefresh("sub-studio", previewCancel.previewToken),
+    ).toThrow(/STALE_PREVIEW/);
+
+    // Concurrent previews: committing p1 invalidates p2.
+    const p1 = mockBackend.previewSubscriptionRefresh("sub-studio");
+    const p2 = mockBackend.previewSubscriptionRefresh("sub-studio");
+    const committed = mockBackend.commitSubscriptionRefresh("sub-studio", p1.previewToken);
+    expect(committed.undoInfo.subscriptionId).toBe("sub-studio");
+    expect(() =>
+      mockBackend.commitSubscriptionRefresh("sub-studio", p2.previewToken),
+    ).toThrow(/STALE_PREVIEW/);
+
+    // Undo restores exact original node IDs for sub-studio while sibling stays untouched.
+    const undone = mockBackend.undoSubscriptionRefresh("sub-studio");
+    expect(undone.restoredNodes).toBe(studioBefore.length);
+    const afterUndo = mockBackend.getBootstrapState();
+    expect(
+      afterUndo.nodes.filter((n) => n.subscriptionId === "sub-studio").map((n) => n.id),
+    ).toEqual(studioBefore.map((n) => n.id));
+    expect(
+      afterUndo.nodes.filter((n) => n.subscriptionId === siblingSub.id).map((n) => n.id),
+    ).toEqual(siblingBeforeIds);
+    expect(() => mockBackend.undoSubscriptionRefresh("sub-studio")).toThrow();
+
+    // 2. Feature 07 savable route regression cases & priority reorder detection offline.
+    const bootCases = mockBackend.getBootstrapState();
+    const initialCases = bootCases.routeRegressionCases ?? [];
+    expect(initialCases.length).toBeGreaterThanOrEqual(2);
+
+    const run1 = mockBackend.runRouteRegressionCases();
+    expect(run1.failed).toBe(0);
+    expect(run1.passed).toBeGreaterThanOrEqual(2);
+    expect(run1.changed).toBe(0);
+
+    // Add a higher-priority conflicting App Proxy rule for Antigravity -> direct.
+    const overrideRes = mockBackend.saveAppRule({
+      id: "app-anti-override-test",
+      name: "Antigravity Direct Override",
+      enabled: true,
+      priority: 0,
+      presetId: null,
+      processNames: ["Antigravity.exe"],
+      pathPrefixes: [],
+      pathContains: [],
+      macBundlePaths: [],
+      ignoredExternalChildren: [],
+      includeChildren: true,
+      domains: [],
+      dstCidrs: [],
+      dstPorts: [],
+      protocols: ["tcp"],
+      target: "direct",
+    });
+    const reorderedIds = [
+      "app-anti-override-test",
+      ...overrideRes.rules.filter((r) => r.id !== "app-anti-override-test").map((r) => r.id),
+    ];
+    mockBackend.reorderAppRules(reorderedIds);
+
+    const run2 = mockBackend.runRouteRegressionCases();
+    const intra2 = run2.results.find((r) => r.caseId === "rc-intranet-direct");
+    const anti2 = run2.results.find((r) => r.caseId === "rc-antigravity-main");
+    expect(intra2?.status).toBe("pass");
+    expect(intra2?.changed).toBe(false);
+    expect(anti2?.status).toBe("fail");
+    expect(anti2?.changed).toBe(true);
+    expect(anti2?.matchedRuleName).toBe("Antigravity Direct Override");
+
+    // Restore order (remove override) -> both pass again.
+    mockBackend.deleteAppRule("app-anti-override-test");
+    const run3 = mockBackend.runRouteRegressionCases();
+    expect(run3.failed).toBe(0);
+    expect(run3.results.find((r) => r.caseId === "rc-antigravity-main")?.status).toBe("pass");
+    expect(run3.results.find((r) => r.caseId === "rc-antigravity-main")?.changed).toBe(true);
+  });
 });

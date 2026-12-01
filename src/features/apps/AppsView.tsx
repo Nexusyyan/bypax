@@ -43,6 +43,8 @@ import type {
   PrivilegedServiceStatus,
   ProcessInfoDto,
   ProxyChain,
+  RouteRegressionCase,
+  RouteRegressionRunReport,
   ServiceActionKind,
 } from "../../types";
 import {
@@ -50,6 +52,10 @@ import {
   formatLatency,
   resolveActiveRecoveryFault,
 } from "../../utils/nodes";
+import {
+  RouteRegressionPanel,
+  type RouteRegressionDraftSeed,
+} from "../routing/RouteRegressionPanel";
 import { DryRunDrawer } from "./DryRunDrawer";
 import { ProcessPickerModal } from "./ProcessPickerModal";
 import {
@@ -68,6 +74,9 @@ interface AppsViewProps {
   mainNodeId?: string | null;
   appRules: AppProxyRule[];
   appPresets: AppPresetStatus[];
+  regressionCases: RouteRegressionCase[];
+  regressionReport: RouteRegressionRunReport | null;
+  runningRegression: boolean;
   serviceStatus: PrivilegedServiceStatus;
   driverStatus: DriverProbeDto | null;
   appProxyStatus: AppProxyStatusDto | null;
@@ -86,6 +95,9 @@ interface AppsViewProps {
   onDeleteRule: (id: string) => Promise<void>;
   onReorderRules: (ids: string[]) => Promise<void>;
   onRunDryRun: (query: AppRuleTestQuery) => Promise<AppRuleTestTrace | null>;
+  onSaveRegressionCase: (testCase: RouteRegressionCase) => Promise<void>;
+  onDeleteRegressionCase: (id: string) => Promise<void>;
+  onRunRegressionCases: () => Promise<void>;
   onLoadProcesses: () => Promise<{
     processes: ProcessInfoDto[];
     installed: InstalledAppItem[];
@@ -149,6 +161,9 @@ export function AppsView({
   mainNodeId,
   appRules,
   appPresets,
+  regressionCases,
+  regressionReport,
+  runningRegression,
   serviceStatus,
   driverStatus,
   appProxyStatus,
@@ -167,6 +182,9 @@ export function AppsView({
   onDeleteRule,
   onReorderRules,
   onRunDryRun,
+  onSaveRegressionCase,
+  onDeleteRegressionCase,
+  onRunRegressionCases,
   onLoadProcesses,
   onIncludeExternalChild,
   onIgnoreExternalChild,
@@ -190,6 +208,8 @@ export function AppsView({
 
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [drawerProcess, setDrawerProcess] = useState("node.exe");
+  const [regressionOpen, setRegressionOpen] = useState(false);
+  const [regressionSeed, setRegressionSeed] = useState<RouteRegressionDraftSeed | null>(null);
   const [highlightedRuleId, setHighlightedRuleId] = useState<string | null>(null);
 
   const menuRef = useRef<HTMLDivElement | null>(null);
@@ -874,6 +894,19 @@ export function AppsView({
           >
             <FlaskConical className="h-3.5 w-3.5 text-[var(--text-secondary)]" strokeWidth={1.5} />
             {dict.apps.btnDryRun}
+          </button>
+          <button
+            type="button"
+            onClick={() => setRegressionOpen(true)}
+            className="ui-btn-secondary h-8"
+          >
+            <Check className="h-3.5 w-3.5 text-[var(--text-secondary)]" strokeWidth={1.6} />
+            {dict.apps.btnRegressionCases}
+            {regressionCases.length > 0 && (
+              <span className="rounded-[5px] border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-1.5 py-0.5 font-mono text-[10.5px] num-tabular text-[var(--text-secondary)]">
+                {regressionCases.length}
+              </span>
+            )}
           </button>
           <button type="button" onClick={() => void openPicker()} className="ui-btn-secondary h-8">
             <ListPlus className="h-3.5 w-3.5 text-[var(--text-secondary)]" strokeWidth={1.5} />
@@ -1770,8 +1803,61 @@ export function AppsView({
           initialProcess={drawerProcess}
           onRunTest={onRunDryRun}
           onTestInRouting={onTestInRouting}
+          onSaveAsCase={(seed) => {
+            setDrawerOpen(false);
+            setRegressionSeed(seed);
+            setRegressionOpen(true);
+          }}
           onClose={() => setDrawerOpen(false)}
         />
+      )}
+
+      {/* Route Regression Cases Drawer */}
+      {regressionOpen && (
+        <div
+          className="fixed inset-0 z-50 flex justify-end"
+          style={{ backgroundColor: "var(--backdrop-scrim)" }}
+          onMouseDown={(e) => {
+            if (e.target === e.currentTarget) setRegressionOpen(false);
+          }}
+        >
+          <aside
+            role="dialog"
+            aria-modal="true"
+            aria-label={dict.routing.regressionTitle}
+            className="flex h-full w-full max-w-[500px] flex-col border-l border-[var(--border-strong)] bg-[var(--bg-surface)] shadow-[var(--shadow-card-lg)]"
+          >
+            <div className="flex shrink-0 items-center justify-between border-b border-[var(--border-hairline)] px-5 py-3.5">
+              <h2 className="text-[16px] font-semibold tracking-[-0.015em] text-[var(--text-primary)]">
+                {dict.routing.regressionTitle}
+              </h2>
+              <button
+                type="button"
+                onClick={() => setRegressionOpen(false)}
+                aria-label={dict.nodes.cancel}
+                className="ui-btn-ghost h-7 w-7 p-0"
+              >
+                <X className="h-4 w-4" strokeWidth={1.5} />
+              </button>
+            </div>
+            <div className="min-h-0 flex-1 overflow-y-auto p-4">
+              <RouteRegressionPanel
+                dict={dict}
+                cases={regressionCases}
+                lastReport={regressionReport}
+                running={runningRegression}
+                nodes={nodes}
+                chains={chains}
+                mainNodeId={mainNodeId}
+                compact
+                draftSeed={regressionSeed}
+                onSaveCase={onSaveRegressionCase}
+                onDeleteCase={onDeleteRegressionCase}
+                onRunAll={onRunRegressionCases}
+              />
+            </div>
+          </aside>
+        </div>
       )}
     </section>
   );

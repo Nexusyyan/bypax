@@ -2,9 +2,9 @@ use crate::state::{AppState, CaptureModeResult, CliIntegrationInfo, PrivilegedSe
 use crate::tray;
 use bypax_appproxy::{
     detect_external_children as detect_ext_children_impl, detect_preset_statuses,
-    list_installed_apps as list_installed_apps_impl, preset_to_rule, AppPresetStatus,
-    AppRuleTestQuery, AppRuleTestTrace, ExternalChildAlert, InstalledAppItem, ProcessTracker,
-    RuleEngine,
+    evaluate_route_regression_suite, list_installed_apps as list_installed_apps_impl,
+    preset_to_rule, AppPresetStatus, AppRuleTestQuery, AppRuleTestTrace, ExternalChildAlert,
+    InstalledAppItem, ProcessTracker, RouteRegressionEvalContext, RuleEngine,
 };
 use bypax_core::compiler::{chain_outbound_tag, SingBox114Compiler};
 use bypax_core::control::ControlClient;
@@ -12,7 +12,7 @@ use bypax_core::core_manager::{CoreDownloadProgressEvent, CoreUpdateCheckReport}
 use bypax_core::model::{
     AppProxyRule, AppSettings, CaptureMode, CompileOutput, ConnectionHistoryRecord, ConnectionItem,
     CoreInfo, InboundPort, LatencyResult, LogEntry, NodeIR, PlatformTrafficStat, PreflightReport,
-    ProxyChain, RouteMode, RouteTestResult,
+    ProxyChain, RouteMode, RouteRegressionCase, RouteRegressionRunReport, RouteTestResult,
     RulePresetSpec, SimpleRoutingRule, SubscriptionCommitResult, SubscriptionGroup,
     SubscriptionRefreshPreview, SubscriptionUndoInfo, SubscriptionUndoResult, TrafficSample,
 };
@@ -49,6 +49,7 @@ pub struct BootstrapPayload {
     pub subscriptions: Vec<SubscriptionGroup>,
     pub subscription_undos: Vec<SubscriptionUndoInfo>,
     pub rules: Vec<SimpleRoutingRule>,
+    pub route_regression_cases: Vec<RouteRegressionCase>,
     pub app_rules: Vec<AppProxyRule>,
     pub app_presets: Vec<AppPresetStatus>,
     pub extra_ports: Vec<InboundPort>,
@@ -241,6 +242,7 @@ pub async fn get_bootstrap_state(state: State<'_, AppState>) -> Result<Bootstrap
         subscriptions,
         subscription_undos,
         rules,
+        route_regression_cases,
         app_rules,
         extra_ports,
     ) = {
@@ -255,6 +257,9 @@ pub async fn get_bootstrap_state(state: State<'_, AppState>) -> Result<Bootstrap
             store.list_subscriptions().map_err(|e| e.to_string())?,
             store.list_subscription_undos().map_err(|e| e.to_string())?,
             store.list_rules().map_err(|e| e.to_string())?,
+            store
+                .list_route_regression_cases()
+                .map_err(|e| e.to_string())?,
             store.list_app_proxy_rules().map_err(|e| e.to_string())?,
             store.list_inbound_ports().map_err(|e| e.to_string())?,
         )
@@ -306,6 +311,7 @@ pub async fn get_bootstrap_state(state: State<'_, AppState>) -> Result<Bootstrap
         subscriptions,
         subscription_undos,
         rules,
+        route_regression_cases,
         app_rules,
         app_presets,
         extra_ports,
@@ -1853,6 +1859,118 @@ pub fn test_route_target(
         Some(&state.rule_cache),
         sb.as_deref(),
     ))
+}
+
+#[tauri::command]
+pub fn list_route_regression_cases(
+    state: State<'_, AppState>,
+) -> Result<Vec<RouteRegressionCase>, String> {
+    let store = state
+        .store
+        .lock()
+        .map_err(|_| "store lock poisoned".to_string())?;
+    store
+        .list_route_regression_cases()
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn save_route_regression_case(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    case: RouteRegressionCase,
+) -> Result<RouteRegressionCase, String> {
+    let saved = {
+        let mut store = state
+            .store
+            .lock()
+            .map_err(|_| "store lock poisoned".to_string())?;
+        store
+            .upsert_route_regression_case(&case)
+            .map_err(|e| e.to_string())?
+    };
+    state.push_log(
+        "INFO",
+        format!(
+            "route-regression: saved case [{}] -> {}",
+            saved.name, saved.expected_target
+        ),
+    );
+    notify_sync(&app);
+    Ok(saved)
+}
+
+#[tauri::command]
+pub fn delete_route_regression_case(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<bool, String> {
+    let removed = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| "store lock poisoned".to_string())?;
+        store
+            .delete_route_regression_case(&id)
+            .map_err(|e| e.to_string())?
+    };
+    if removed {
+        notify_sync(&app);
+    }
+    Ok(removed)
+}
+
+#[tauri::command]
+pub fn run_route_regression_cases(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<RouteRegressionRunReport, String> {
+    let (cases, app_rules, routing_rules, settings, nodes, chains) = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| "store lock poisoned".to_string())?;
+        (
+            store
+                .list_route_regression_cases()
+                .map_err(|e| e.to_string())?,
+            store.list_app_proxy_rules().map_err(|e| e.to_string())?,
+            store.list_rules().map_err(|e| e.to_string())?,
+            store.load_settings().map_err(|e| e.to_string())?,
+            store.list_nodes().map_err(|e| e.to_string())?,
+            store.list_proxy_chains().map_err(|e| e.to_string())?,
+        )
+    };
+    let sb = state.core_manager.resolve_binary_path();
+    let ctx = RouteRegressionEvalContext {
+        app_rules: &app_rules,
+        routing_rules: &routing_rules,
+        settings: &settings,
+        nodes: &nodes,
+        chains: &chains,
+        rule_cache: Some(&state.rule_cache),
+        sing_box_path: sb.as_deref(),
+    };
+    let report = evaluate_route_regression_suite(&cases, &ctx);
+    {
+        let mut store = state
+            .store
+            .lock()
+            .map_err(|_| "store lock poisoned".to_string())?;
+        store
+            .record_route_regression_results(&report.ran_at, &report.results)
+            .map_err(|e| e.to_string())?;
+    }
+    state.push_log(
+        "INFO",
+        format!(
+            "route-regression: ran {} cases (pass={}, fail={}, unknown={}, changed={})",
+            report.total, report.passed, report.failed, report.unknown, report.changed
+        ),
+    );
+    notify_sync(&app);
+    Ok(report)
 }
 
 #[tauri::command]

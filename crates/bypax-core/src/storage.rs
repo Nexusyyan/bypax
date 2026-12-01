@@ -1,7 +1,7 @@
 use crate::model::{
     AppProxyRule, AppSettings, ConnectionHistoryRecord, DomainOverride, InboundPort,
     LegacySubscriptionAmbiguity, LegacySubscriptionCandidate, NetworkSnapshot, NodeIR,
-    PlatformTrafficStat, ProxyChain,
+    PlatformTrafficStat, ProxyChain, RouteRegressionCase, RouteRegressionCaseResult,
     RulePresetSpec, SimpleRoutingRule, SubscriptionAffectedReference, SubscriptionCommitResult, SubscriptionFieldDiff, SubscriptionGroup, SubscriptionNodeChange,
     SubscriptionNodeSummary, SubscriptionRefreshPreview, SubscriptionUndoInfo,
     SubscriptionUndoResult,
@@ -1203,6 +1203,11 @@ impl Store {
                 snapshot_json TEXT NOT NULL,
                 saved_at TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS route_regression_cases (
+                id TEXT PRIMARY KEY,
+                sort_order INTEGER NOT NULL DEFAULT 0,
+                payload TEXT NOT NULL
+            );
             ",
         )?;
         self.migrate_nodes_subscription_id()?;
@@ -2282,6 +2287,157 @@ impl Store {
             }
         }
         Ok(out)
+    }
+
+    pub fn list_route_regression_cases(&self) -> Result<Vec<RouteRegressionCase>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT payload FROM route_regression_cases ORDER BY sort_order ASC, rowid ASC",
+        )?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            if let Ok(case) = serde_json::from_str::<RouteRegressionCase>(&row?) {
+                out.push(case);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn upsert_route_regression_case(
+        &mut self,
+        case: &RouteRegressionCase,
+    ) -> Result<RouteRegressionCase> {
+        let mut clean = case.clone();
+        clean.name = clean.name.trim().to_string();
+        if clean.name.is_empty() {
+            return Err(anyhow!("Test case name cannot be empty"));
+        }
+        clean.target_host = clean.target_host.trim().to_string();
+        if clean.target_host.is_empty() {
+            return Err(anyhow!("Target host or IP cannot be empty"));
+        }
+        if clean.target_port == 0 {
+            clean.target_port = 443;
+        }
+        clean.protocol = match clean.protocol.trim().to_ascii_lowercase().as_str() {
+            "udp" => "udp".to_string(),
+            "quic" => "quic".to_string(),
+            _ => "tcp".to_string(),
+        };
+        clean.process_name = clean
+            .process_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        clean.exe_path = clean
+            .exe_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        clean.ancestor_name = clean
+            .ancestor_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        clean.expected_target = clean.expected_target.trim().to_string();
+        if clean.expected_target.is_empty() {
+            return Err(anyhow!("Expected exit cannot be empty"));
+        }
+        clean.notes = clean
+            .notes
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        let now = chrono::Utc::now().to_rfc3339();
+        if clean.id.trim().is_empty() {
+            clean.id = format!("rc-{}", &uuid::Uuid::new_v4().simple().to_string()[..10]);
+        }
+        if clean.created_at.trim().is_empty() {
+            clean.created_at = now.clone();
+        }
+        clean.updated_at = now;
+
+        // Preserve prior run history if editing an existing case without resetting explicitly.
+        let existing_raw: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT payload FROM route_regression_cases WHERE id = ?1",
+                params![clean.id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(raw) = existing_raw {
+            if let Ok(prev) = serde_json::from_str::<RouteRegressionCase>(&raw) {
+                clean.created_at = prev.created_at;
+                if clean.last_status.is_none() {
+                    clean.last_status = prev.last_status;
+                    clean.last_actual_target = prev.last_actual_target;
+                    clean.last_matched_rule_id = prev.last_matched_rule_id;
+                    clean.last_matched_rule_name = prev.last_matched_rule_name;
+                    clean.last_run_at = prev.last_run_at;
+                }
+            }
+        }
+
+        let max_order: i64 = self.conn.query_row(
+            "SELECT COALESCE(MAX(sort_order), 0) FROM route_regression_cases",
+            [],
+            |r| r.get(0),
+        )?;
+        let payload = serde_json::to_string(&clean)?;
+        self.conn.execute(
+            "INSERT INTO route_regression_cases (id, sort_order, payload)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(id) DO UPDATE SET payload = excluded.payload",
+            params![clean.id, max_order + 1, payload],
+        )?;
+        Ok(clean)
+    }
+
+    pub fn delete_route_regression_case(&self, id: &str) -> Result<bool> {
+        let changed = self.conn.execute(
+            "DELETE FROM route_regression_cases WHERE id = ?1",
+            params![id.trim()],
+        )?;
+        Ok(changed > 0)
+    }
+
+    pub fn record_route_regression_results(
+        &mut self,
+        ran_at: &str,
+        results: &[RouteRegressionCaseResult],
+    ) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        for res in results {
+            let raw_opt: Option<String> = tx
+                .query_row(
+                    "SELECT payload FROM route_regression_cases WHERE id = ?1",
+                    params![res.case_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(raw) = raw_opt {
+                if let Ok(mut case) = serde_json::from_str::<RouteRegressionCase>(&raw) {
+                    case.last_status = Some(res.status);
+                    case.last_actual_target = res.actual_target.clone();
+                    case.last_matched_rule_id = res.matched_rule_id.clone();
+                    case.last_matched_rule_name = res.matched_rule_name.clone();
+                    case.last_run_at = Some(ran_at.to_string());
+                    let updated = serde_json::to_string(&case)?;
+                    tx.execute(
+                        "UPDATE route_regression_cases SET payload = ?2 WHERE id = ?1",
+                        params![case.id, updated],
+                    )?;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn count_subscription_nodes(&self, subscription_id: &str) -> Result<usize> {
