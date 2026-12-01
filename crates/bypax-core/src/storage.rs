@@ -1,11 +1,16 @@
 use crate::model::{
     AppProxyRule, AppSettings, ConnectionHistoryRecord, DomainOverride, InboundPort,
-    NetworkSnapshot, NodeIR, PlatformTrafficStat, ProxyChain, RulePresetSpec, SimpleRoutingRule,
-    SubscriptionGroup,
+    LegacySubscriptionAmbiguity, LegacySubscriptionCandidate, NetworkSnapshot, NodeIR,
+    PlatformTrafficStat, ProxyChain,
+    RulePresetSpec, SimpleRoutingRule, SubscriptionAffectedReference, SubscriptionCommitResult, SubscriptionFieldDiff, SubscriptionGroup, SubscriptionNodeChange,
+    SubscriptionNodeSummary, SubscriptionRefreshPreview, SubscriptionUndoInfo,
+    SubscriptionUndoResult,
 };
 use anyhow::{anyhow, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
-use std::collections::HashMap;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
@@ -474,6 +479,620 @@ pub fn classify_platform(host: &str, process: &str) -> String {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StagedSubscriptionPreview {
+    subscription_id: String,
+    group_name: String,
+    base_revision: String,
+    resolved_nodes: Vec<NodeIR>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StoredSubscriptionUndoSnapshot {
+    subscription: SubscriptionGroup,
+    nodes: Vec<(i64, NodeIR)>,
+    previous_main_node_id: Option<String>,
+    main_node_was_in_subscription: bool,
+    saved_at: String,
+}
+
+struct SubscriptionDiffMatch {
+    resolved_nodes: Vec<NodeIR>,
+    added: Vec<SubscriptionNodeSummary>,
+    removed: Vec<SubscriptionNodeSummary>,
+    changed: Vec<SubscriptionNodeChange>,
+    unchanged_count: usize,
+}
+
+fn mask_secret_presence(val: &Option<String>) -> String {
+    match val.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(_) => "(set)".to_string(),
+        None => "(none)".to_string(),
+    }
+}
+
+fn opt_str_display(val: &Option<String>) -> String {
+    val.as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("(none)")
+        .to_string()
+}
+
+fn push_diff(
+    out: &mut Vec<SubscriptionFieldDiff>,
+    field: &str,
+    before: String,
+    after: String,
+) {
+    if before != after {
+        out.push(SubscriptionFieldDiff {
+            field: field.to_string(),
+            before,
+            after,
+        });
+    }
+}
+
+fn push_secret_diff(
+    out: &mut Vec<SubscriptionFieldDiff>,
+    field: &str,
+    before: &Option<String>,
+    after: &Option<String>,
+) {
+    if before != after {
+        let b = mask_secret_presence(before);
+        let a = if before.is_some() && after.is_some() {
+            "(updated)".to_string()
+        } else {
+            mask_secret_presence(after)
+        };
+        out.push(SubscriptionFieldDiff {
+            field: field.to_string(),
+            before: b,
+            after: a,
+        });
+    }
+}
+
+fn diff_node_parameters(old: &NodeIR, new: &NodeIR) -> Vec<SubscriptionFieldDiff> {
+    let mut diffs = Vec::new();
+    push_diff(&mut diffs, "remark", old.remark.clone(), new.remark.clone());
+    push_diff(
+        &mut diffs,
+        "protocol",
+        old.protocol.as_singbox_type().to_string(),
+        new.protocol.as_singbox_type().to_string(),
+    );
+    push_diff(&mut diffs, "server", old.server.clone(), new.server.clone());
+    push_diff(&mut diffs, "port", old.port.to_string(), new.port.to_string());
+    if old.server_ports != new.server_ports {
+        push_diff(
+            &mut diffs,
+            "serverPorts",
+            if old.server_ports.is_empty() {
+                "(none)".to_string()
+            } else {
+                old.server_ports.join(",")
+            },
+            if new.server_ports.is_empty() {
+                "(none)".to_string()
+            } else {
+                new.server_ports.join(",")
+            },
+        );
+    }
+    push_diff(
+        &mut diffs,
+        "hopInterval",
+        opt_str_display(&old.hop_interval),
+        opt_str_display(&new.hop_interval),
+    );
+    push_secret_diff(&mut diffs, "uuid", &old.uuid, &new.uuid);
+    push_diff(
+        &mut diffs,
+        "username",
+        opt_str_display(&old.username),
+        opt_str_display(&new.username),
+    );
+    push_secret_diff(&mut diffs, "password", &old.password, &new.password);
+    push_diff(
+        &mut diffs,
+        "method",
+        opt_str_display(&old.method),
+        opt_str_display(&new.method),
+    );
+    push_diff(
+        &mut diffs,
+        "flow",
+        opt_str_display(&old.flow),
+        opt_str_display(&new.flow),
+    );
+    push_diff(
+        &mut diffs,
+        "security",
+        opt_str_display(&old.security),
+        opt_str_display(&new.security),
+    );
+    if old.alter_id != new.alter_id {
+        push_diff(
+            &mut diffs,
+            "alterId",
+            old.alter_id.map(|v| v.to_string()).unwrap_or_else(|| "(none)".to_string()),
+            new.alter_id.map(|v| v.to_string()).unwrap_or_else(|| "(none)".to_string()),
+        );
+    }
+    push_diff(
+        &mut diffs,
+        "congestionControl",
+        opt_str_display(&old.congestion_control),
+        opt_str_display(&new.congestion_control),
+    );
+    if old.up_mbps != new.up_mbps {
+        push_diff(
+            &mut diffs,
+            "upMbps",
+            old.up_mbps.map(|v| v.to_string()).unwrap_or_else(|| "(none)".to_string()),
+            new.up_mbps.map(|v| v.to_string()).unwrap_or_else(|| "(none)".to_string()),
+        );
+    }
+    if old.down_mbps != new.down_mbps {
+        push_diff(
+            &mut diffs,
+            "downMbps",
+            old.down_mbps.map(|v| v.to_string()).unwrap_or_else(|| "(none)".to_string()),
+            new.down_mbps.map(|v| v.to_string()).unwrap_or_else(|| "(none)".to_string()),
+        );
+    }
+    push_diff(
+        &mut diffs,
+        "obfsType",
+        opt_str_display(&old.obfs_type),
+        opt_str_display(&new.obfs_type),
+    );
+    push_secret_diff(&mut diffs, "obfsPassword", &old.obfs_password, &new.obfs_password);
+    push_diff(
+        &mut diffs,
+        "httpPath",
+        opt_str_display(&old.http_path),
+        opt_str_display(&new.http_path),
+    );
+    push_diff(
+        &mut diffs,
+        "socksVersion",
+        opt_str_display(&old.socks_version),
+        opt_str_display(&new.socks_version),
+    );
+    push_secret_diff(&mut diffs, "wgPrivateKey", &old.wg_private_key, &new.wg_private_key);
+    push_diff(
+        &mut diffs,
+        "wgPeerPublicKey",
+        opt_str_display(&old.wg_peer_public_key),
+        opt_str_display(&new.wg_peer_public_key),
+    );
+    push_secret_diff(
+        &mut diffs,
+        "wgPresharedKey",
+        &old.wg_preshared_key,
+        &new.wg_preshared_key,
+    );
+    if old.wg_local_address != new.wg_local_address {
+        push_diff(
+            &mut diffs,
+            "wgLocalAddress",
+            old.wg_local_address.join(","),
+            new.wg_local_address.join(","),
+        );
+    }
+    if old.wg_mtu != new.wg_mtu {
+        push_diff(
+            &mut diffs,
+            "wgMtu",
+            old.wg_mtu.map(|v| v.to_string()).unwrap_or_else(|| "(none)".to_string()),
+            new.wg_mtu.map(|v| v.to_string()).unwrap_or_else(|| "(none)".to_string()),
+        );
+    }
+
+    let old_tls_en = old.tls.as_ref().map(|t| t.enabled).unwrap_or(false);
+    let new_tls_en = new.tls.as_ref().map(|t| t.enabled).unwrap_or(false);
+    if old_tls_en != new_tls_en {
+        push_diff(
+            &mut diffs,
+            "tls.enabled",
+            old_tls_en.to_string(),
+            new_tls_en.to_string(),
+        );
+    }
+    let old_sni = old.tls.as_ref().and_then(|t| t.server_name.clone());
+    let new_sni = new.tls.as_ref().and_then(|t| t.server_name.clone());
+    push_diff(&mut diffs, "tls.sni", opt_str_display(&old_sni), opt_str_display(&new_sni));
+    let old_ins = old.tls.as_ref().map(|t| t.insecure).unwrap_or(false);
+    let new_ins = new.tls.as_ref().map(|t| t.insecure).unwrap_or(false);
+    if old_ins != new_ins {
+        push_diff(
+            &mut diffs,
+            "tls.insecure",
+            old_ins.to_string(),
+            new_ins.to_string(),
+        );
+    }
+    let old_fp = old.tls.as_ref().and_then(|t| t.fingerprint.clone());
+    let new_fp = new.tls.as_ref().and_then(|t| t.fingerprint.clone());
+    push_diff(
+        &mut diffs,
+        "tls.fingerprint",
+        opt_str_display(&old_fp),
+        opt_str_display(&new_fp),
+    );
+    let old_alpn = old
+        .tls
+        .as_ref()
+        .map(|t| t.alpn.join(","))
+        .unwrap_or_default();
+    let new_alpn = new
+        .tls
+        .as_ref()
+        .map(|t| t.alpn.join(","))
+        .unwrap_or_default();
+    if old_alpn != new_alpn {
+        push_diff(
+            &mut diffs,
+            "tls.alpn",
+            if old_alpn.is_empty() { "(none)".to_string() } else { old_alpn },
+            if new_alpn.is_empty() { "(none)".to_string() } else { new_alpn },
+        );
+    }
+    let old_pbk = old.tls.as_ref().and_then(|t| t.reality_public_key.clone());
+    let new_pbk = new.tls.as_ref().and_then(|t| t.reality_public_key.clone());
+    push_diff(
+        &mut diffs,
+        "tls.realityPublicKey",
+        opt_str_display(&old_pbk),
+        opt_str_display(&new_pbk),
+    );
+    let old_sid = old.tls.as_ref().and_then(|t| t.reality_short_id.clone());
+    let new_sid = new.tls.as_ref().and_then(|t| t.reality_short_id.clone());
+    push_diff(
+        &mut diffs,
+        "tls.realityShortId",
+        opt_str_display(&old_sid),
+        opt_str_display(&new_sid),
+    );
+
+    let old_tr_type = old.transport.as_ref().map(|t| t.transport_type.clone());
+    let new_tr_type = new.transport.as_ref().map(|t| t.transport_type.clone());
+    push_diff(
+        &mut diffs,
+        "transport.type",
+        opt_str_display(&old_tr_type),
+        opt_str_display(&new_tr_type),
+    );
+    let old_tr_path = old.transport.as_ref().and_then(|t| t.path.clone());
+    let new_tr_path = new.transport.as_ref().and_then(|t| t.path.clone());
+    push_diff(
+        &mut diffs,
+        "transport.path",
+        opt_str_display(&old_tr_path),
+        opt_str_display(&new_tr_path),
+    );
+    let old_tr_host = old.transport.as_ref().and_then(|t| t.host.clone());
+    let new_tr_host = new.transport.as_ref().and_then(|t| t.host.clone());
+    push_diff(
+        &mut diffs,
+        "transport.host",
+        opt_str_display(&old_tr_host),
+        opt_str_display(&new_tr_host),
+    );
+    let old_tr_svc = old.transport.as_ref().and_then(|t| t.service_name.clone());
+    let new_tr_svc = new.transport.as_ref().and_then(|t| t.service_name.clone());
+    push_diff(
+        &mut diffs,
+        "transport.serviceName",
+        opt_str_display(&old_tr_svc),
+        opt_str_display(&new_tr_svc),
+    );
+    push_diff(
+        &mut diffs,
+        "detour",
+        opt_str_display(&old.detour),
+        opt_str_display(&new.detour),
+    );
+
+    diffs
+}
+
+fn match_subscription_nodes(
+    existing_nodes: &[NodeIR],
+    incoming_nodes: &[NodeIR],
+) -> SubscriptionDiffMatch {
+    let mut matched_old_for_incoming: Vec<Option<usize>> = vec![None; incoming_nodes.len()];
+    let mut old_used: Vec<bool> = vec![false; existing_nodes.len()];
+
+    // Pass 1: exact (protocol, server_lower, port, remark) match.
+    type ExactKey = (String, String, u16, String);
+    let mut exact_buckets: HashMap<ExactKey, Vec<usize>> = HashMap::new();
+    for (j, old) in existing_nodes.iter().enumerate() {
+        let key = (
+            old.protocol.as_singbox_type().to_string(),
+            old.server.to_ascii_lowercase(),
+            old.port,
+            old.remark.clone(),
+        );
+        exact_buckets.entry(key).or_default().push(j);
+    }
+    for (i, incoming) in incoming_nodes.iter().enumerate() {
+        let key = (
+            incoming.protocol.as_singbox_type().to_string(),
+            incoming.server.to_ascii_lowercase(),
+            incoming.port,
+            incoming.remark.clone(),
+        );
+        if let Some(bucket) = exact_buckets.get_mut(&key) {
+            if let Some(pos) = bucket.iter().position(|&j| !old_used[j]) {
+                let j = bucket.remove(pos);
+                matched_old_for_incoming[i] = Some(j);
+                old_used[j] = true;
+            }
+        }
+    }
+
+    // Pass 2: unique remark match among remaining unmatched nodes (same remark, updated endpoint/params).
+    let mut old_remark_counts: HashMap<&str, usize> = HashMap::new();
+    let mut old_remark_idx: HashMap<&str, usize> = HashMap::new();
+    for (j, old) in existing_nodes.iter().enumerate() {
+        if !old_used[j] {
+            *old_remark_counts.entry(old.remark.as_str()).or_insert(0) += 1;
+            old_remark_idx.insert(old.remark.as_str(), j);
+        }
+    }
+    let mut new_remark_counts: HashMap<&str, usize> = HashMap::new();
+    for (i, inc) in incoming_nodes.iter().enumerate() {
+        if matched_old_for_incoming[i].is_none() {
+            *new_remark_counts.entry(inc.remark.as_str()).or_insert(0) += 1;
+        }
+    }
+    for (i, inc) in incoming_nodes.iter().enumerate() {
+        if matched_old_for_incoming[i].is_some() {
+            continue;
+        }
+        if old_remark_counts.get(inc.remark.as_str()).copied() == Some(1)
+            && new_remark_counts.get(inc.remark.as_str()).copied() == Some(1)
+        {
+            if let Some(&j) = old_remark_idx.get(inc.remark.as_str()) {
+                if !old_used[j] {
+                    matched_old_for_incoming[i] = Some(j);
+                    old_used[j] = true;
+                }
+            }
+        }
+    }
+
+    // Pass 3: unique (protocol, server_lower, port) match among remaining unmatched nodes
+    // so renamed nodes preserve their stable ID and surface a clear remark change.
+    type EndpointKey = (String, String, u16);
+    let mut old_ep_counts: HashMap<EndpointKey, usize> = HashMap::new();
+    let mut old_ep_idx: HashMap<EndpointKey, usize> = HashMap::new();
+    for (j, old) in existing_nodes.iter().enumerate() {
+        if !old_used[j] {
+            let key = (
+                old.protocol.as_singbox_type().to_string(),
+                old.server.to_ascii_lowercase(),
+                old.port,
+            );
+            *old_ep_counts.entry(key.clone()).or_insert(0) += 1;
+            old_ep_idx.insert(key, j);
+        }
+    }
+    let mut new_ep_counts: HashMap<EndpointKey, usize> = HashMap::new();
+    for (i, inc) in incoming_nodes.iter().enumerate() {
+        if matched_old_for_incoming[i].is_none() {
+            let key = (
+                inc.protocol.as_singbox_type().to_string(),
+                inc.server.to_ascii_lowercase(),
+                inc.port,
+            );
+            *new_ep_counts.entry(key).or_insert(0) += 1;
+        }
+    }
+    for (i, inc) in incoming_nodes.iter().enumerate() {
+        if matched_old_for_incoming[i].is_some() {
+            continue;
+        }
+        let key = (
+            inc.protocol.as_singbox_type().to_string(),
+            inc.server.to_ascii_lowercase(),
+            inc.port,
+        );
+        if old_ep_counts.get(&key).copied() == Some(1)
+            && new_ep_counts.get(&key).copied() == Some(1)
+        {
+            if let Some(&j) = old_ep_idx.get(&key) {
+                if !old_used[j] {
+                    matched_old_for_incoming[i] = Some(j);
+                    old_used[j] = true;
+                }
+            }
+        }
+    }
+
+    let mut resolved_nodes = Vec::with_capacity(incoming_nodes.len());
+    let mut added = Vec::new();
+    let mut changed = Vec::new();
+    let mut unchanged_count = 0usize;
+
+    for (i, incoming) in incoming_nodes.iter().enumerate() {
+        let mut node = incoming.clone();
+        if let Some(j) = matched_old_for_incoming[i] {
+            let old = &existing_nodes[j];
+            node.id = old.id.clone();
+            if node.real_delay_ms.is_none() {
+                node.real_delay_ms = old.real_delay_ms;
+            }
+            let diffs = diff_node_parameters(old, &node);
+            if diffs.is_empty() {
+                unchanged_count += 1;
+            } else {
+                changed.push(SubscriptionNodeChange {
+                    node_id: old.id.clone(),
+                    before: SubscriptionNodeSummary::from(old),
+                    after: SubscriptionNodeSummary::from(&node),
+                    changes: diffs,
+                });
+            }
+        } else {
+            added.push(SubscriptionNodeSummary::from(&node));
+        }
+        resolved_nodes.push(node);
+    }
+
+    let mut removed = Vec::new();
+    for (j, old) in existing_nodes.iter().enumerate() {
+        if !old_used[j] {
+            removed.push(SubscriptionNodeSummary::from(old));
+        }
+    }
+
+    SubscriptionDiffMatch {
+        resolved_nodes,
+        added,
+        removed,
+        changed,
+        unchanged_count,
+    }
+}
+
+fn bump_subscription_revision_conn(conn: &Connection, subscription_id: &str) -> Result<()> {
+    let sub_id = subscription_id.trim();
+    if sub_id.is_empty() {
+        return Ok(());
+    }
+    let now = chrono::Utc::now().to_rfc3339();
+    conn.execute(
+        "INSERT INTO subscription_revisions (subscription_id, revision, updated_at)
+         VALUES (?1, 1, ?2)
+         ON CONFLICT(subscription_id) DO UPDATE SET
+             revision = revision + 1,
+             updated_at = excluded.updated_at",
+        params![sub_id, now],
+    )?;
+    Ok(())
+}
+
+fn compute_subscription_revision_token_conn(
+    conn: &Connection,
+    subscription_id: &str,
+) -> Result<String> {
+    let sub_id = subscription_id.trim();
+    let rev: i64 = conn
+        .query_row(
+            "SELECT revision FROM subscription_revisions WHERE subscription_id = ?1",
+            params![sub_id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .unwrap_or(0);
+    let sub_payload: String = conn
+        .query_row(
+            "SELECT payload FROM subscriptions WHERE id = ?1",
+            params![sub_id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .ok_or_else(|| anyhow!("Subscription '{}' not found", sub_id))?;
+    let sub: SubscriptionGroup = serde_json::from_str(&sub_payload)?;
+
+    let mut hasher = Sha256::new();
+    hasher.update(sub_id.as_bytes());
+    hasher.update(b"|");
+    hasher.update(sub.name.as_bytes());
+    hasher.update(b"|");
+    hasher.update(sub.url.as_bytes());
+    hasher.update(b"|");
+    if let Some(ref ts) = sub.last_updated {
+        hasher.update(ts.as_bytes());
+    }
+    hasher.update(b"|");
+
+    let mut stmt = conn.prepare(
+        "SELECT id, group_name, payload FROM nodes WHERE subscription_id = ?1 ORDER BY sort_order ASC, rowid ASC",
+    )?;
+    let rows = stmt.query_map(params![sub_id], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+        ))
+    })?;
+    for row in rows {
+        let (id, group_name, payload) = row?;
+        hasher.update(id.as_bytes());
+        hasher.update(b":");
+        hasher.update(group_name.as_bytes());
+        hasher.update(b":");
+        hasher.update(payload.as_bytes());
+        hasher.update(b"\n");
+    }
+
+    let unowned_count: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM nodes WHERE subscription_id IS NULL AND group_name = ?1",
+        params![sub.name],
+        |r| r.get(0),
+    )?;
+    hasher.update(format!("unowned:{}", unowned_count).as_bytes());
+
+    let digest = hex::encode(hasher.finalize());
+    Ok(format!("r{}:{}", rev, &digest[..16]))
+}
+
+fn detect_legacy_subscription_ambiguity_conn(
+    conn: &Connection,
+    sub: &SubscriptionGroup,
+) -> Result<Option<LegacySubscriptionAmbiguity>> {
+    let mut stmt = conn.prepare("SELECT payload FROM subscriptions ORDER BY rowid ASC")?;
+    let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+    let mut same_name_subs: Vec<SubscriptionGroup> = Vec::new();
+    for row in rows {
+        if let Ok(s) = serde_json::from_str::<SubscriptionGroup>(&row?) {
+            if s.name == sub.name {
+                same_name_subs.push(s);
+            }
+        }
+    }
+    if same_name_subs.len() <= 1 {
+        return Ok(None);
+    }
+
+    let unowned_count: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM nodes WHERE subscription_id IS NULL AND group_name = ?1",
+        params![sub.name],
+        |r| r.get(0),
+    )?;
+    if unowned_count <= 0 {
+        return Ok(None);
+    }
+
+    let mut candidates = Vec::with_capacity(same_name_subs.len());
+    for cand in same_name_subs {
+        let owned: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM nodes WHERE subscription_id = ?1",
+            params![cand.id],
+            |r| r.get(0),
+        )?;
+        candidates.push(LegacySubscriptionCandidate {
+            id: cand.id,
+            name: cand.name,
+            url: cand.url,
+            node_count: owned.max(0) as usize,
+        });
+    }
+
+    Ok(Some(LegacySubscriptionAmbiguity {
+        group_name: sub.name.clone(),
+        unowned_node_count: unowned_count as usize,
+        candidates,
+    }))
+}
+
 pub struct Store {
     conn: Connection,
 }
@@ -565,6 +1184,25 @@ impl Store {
             );
             CREATE INDEX IF NOT EXISTS idx_conn_history_closed ON connection_history(closed_at DESC);
             CREATE INDEX IF NOT EXISTS idx_conn_history_platform ON connection_history(platform);
+            CREATE TABLE IF NOT EXISTS subscription_revisions (
+                subscription_id TEXT PRIMARY KEY,
+                revision INTEGER NOT NULL DEFAULT 0,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS subscription_previews (
+                preview_token TEXT PRIMARY KEY,
+                subscription_id TEXT NOT NULL,
+                base_revision TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_sub_previews_sub_id
+                ON subscription_previews(subscription_id);
+            CREATE TABLE IF NOT EXISTS subscription_undo_snapshots (
+                subscription_id TEXT PRIMARY KEY,
+                snapshot_json TEXT NOT NULL,
+                saved_at TEXT NOT NULL
+            );
             ",
         )?;
         self.migrate_nodes_subscription_id()?;
@@ -746,7 +1384,13 @@ impl Store {
             [],
             |r| r.get(0),
         )?;
+        let mut touched_subs: HashSet<String> = HashSet::new();
         for (i, node) in nodes.iter().enumerate() {
+            if let Some(ref sid) = node.subscription_id {
+                if !sid.trim().is_empty() {
+                    touched_subs.insert(sid.trim().to_string());
+                }
+            }
             let payload = serde_json::to_string(node)?;
             tx.execute(
                 "INSERT INTO nodes (id, group_name, subscription_id, sort_order, payload)
@@ -764,69 +1408,15 @@ impl Store {
                 ],
             )?;
         }
+        for sid in touched_subs {
+            bump_subscription_revision_conn(&tx, &sid)?;
+        }
         tx.commit()?;
         Ok(())
     }
 
     fn preserve_node_identities(existing_nodes: &[NodeIR], incoming_nodes: &[NodeIR]) -> Vec<NodeIR> {
-        type NodeIdentityKey = (String, String, u16, String);
-        type PreservedNodeMeta = (String, Option<i32>);
-        let mut exact_map: HashMap<NodeIdentityKey, Vec<PreservedNodeMeta>> = HashMap::new();
-        let mut remark_counts: HashMap<String, usize> = HashMap::new();
-        let mut remark_map: HashMap<String, PreservedNodeMeta> = HashMap::new();
-        for old in &existing_nodes {
-            let key = (
-                old.protocol.as_singbox_type().to_string(),
-                old.server.to_ascii_lowercase(),
-                old.port,
-                old.remark.clone(),
-            );
-            exact_map
-                .entry(key)
-                .or_default()
-                .push((old.id.clone(), old.real_delay_ms));
-            *remark_counts.entry(old.remark.clone()).or_insert(0) += 1;
-            remark_map.insert(old.remark.clone(), (old.id.clone(), old.real_delay_ms));
-        }
-
-        let mut used_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
-        let mut preserved_nodes: Vec<NodeIR> = Vec::with_capacity(incoming_nodes.len());
-        for incoming in incoming_nodes {
-            let mut node = incoming.clone();
-            let exact_key = (
-                node.protocol.as_singbox_type().to_string(),
-                node.server.to_ascii_lowercase(),
-                node.port,
-                node.remark.clone(),
-            );
-            let matched = exact_map
-                .get_mut(&exact_key)
-                .and_then(|bucket| {
-                    bucket
-                        .iter()
-                        .position(|(id, _)| !used_ids.contains(id))
-                        .map(|idx| bucket.remove(idx))
-                })
-                .or_else(|| {
-                    if remark_counts.get(&node.remark).copied() == Some(1) {
-                        remark_map
-                            .get(&node.remark)
-                            .filter(|(id, _)| !used_ids.contains(id))
-                            .cloned()
-                    } else {
-                        None
-                    }
-                });
-            if let Some((old_id, old_delay)) = matched {
-                used_ids.insert(old_id.clone());
-                node.id = old_id;
-                if node.real_delay_ms.is_none() {
-                    node.real_delay_ms = old_delay;
-                }
-            }
-            preserved_nodes.push(node);
-        }
-        preserved_nodes
+        match_subscription_nodes(existing_nodes, incoming_nodes).resolved_nodes
     }
 
     /// Replaces all nodes belonging to `subscription_id` without ever touching nodes from
@@ -891,6 +1481,7 @@ impl Store {
                 ],
             )?;
         }
+        bump_subscription_revision_conn(&tx, sub_id)?;
         tx.commit()?;
         Ok(preserved_nodes)
     }
@@ -933,6 +1524,9 @@ impl Store {
                 updated += 1;
             }
         }
+        if updated > 0 {
+            bump_subscription_revision_conn(&tx, sub_id)?;
+        }
         tx.commit()?;
         Ok(updated)
     }
@@ -948,6 +1542,9 @@ impl Store {
             "DELETE FROM nodes WHERE subscription_id = ?1",
             params![sub_id],
         )?;
+        if changed > 0 {
+            let _ = bump_subscription_revision_conn(&self.conn, sub_id);
+        }
         Ok(changed)
     }
 
@@ -968,19 +1565,57 @@ impl Store {
         };
 
         let tx = self.conn.transaction()?;
-        let existing_nodes: Vec<NodeIR> = {
+        let existing_rows: Vec<(i64, NodeIR)> = {
             let mut stmt = tx.prepare(
-                "SELECT payload FROM nodes WHERE subscription_id = ?1 ORDER BY sort_order ASC, rowid ASC",
+                "SELECT sort_order, payload FROM nodes WHERE subscription_id = ?1 ORDER BY sort_order ASC, rowid ASC",
             )?;
-            let rows = stmt.query_map(params![sub.id], |r| r.get::<_, String>(0))?;
+            let rows = stmt.query_map(params![sub.id], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+            })?;
             let mut list = Vec::new();
             for row in rows {
-                if let Ok(n) = serde_json::from_str::<NodeIR>(&row?) {
-                    list.push(n);
+                let (ord, raw) = row?;
+                if let Ok(n) = serde_json::from_str::<NodeIR>(&raw) {
+                    list.push((ord, n));
                 }
             }
             list
         };
+        let existing_nodes: Vec<NodeIR> = existing_rows.iter().map(|(_, n)| n.clone()).collect();
+        let now = chrono::Utc::now().to_rfc3339();
+
+        // Persist one-step undo snapshot when refreshing a subscription that already has nodes.
+        if !existing_rows.is_empty() {
+            let settings: AppSettings = tx
+                .query_row(
+                    "SELECT value FROM kv_store WHERE key = 'settings'",
+                    [],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?
+                .and_then(|raw| serde_json::from_str(&raw).ok())
+                .unwrap_or_default();
+            let main_in_sub = settings
+                .main_node_id
+                .as_deref()
+                .is_some_and(|mid| existing_nodes.iter().any(|n| n.id == mid));
+            let undo_snap = StoredSubscriptionUndoSnapshot {
+                subscription: sub.clone(),
+                nodes: existing_rows,
+                previous_main_node_id: settings.main_node_id.clone(),
+                main_node_was_in_subscription: main_in_sub,
+                saved_at: now.clone(),
+            };
+            let snap_json = serde_json::to_string(&undo_snap)?;
+            tx.execute(
+                "INSERT INTO subscription_undo_snapshots (subscription_id, snapshot_json, saved_at)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(subscription_id) DO UPDATE SET
+                     snapshot_json = excluded.snapshot_json,
+                     saved_at = excluded.saved_at",
+                params![sub.id, snap_json, now],
+            )?;
+        }
 
         let mut preserved_nodes = Self::preserve_node_identities(&existing_nodes, &summary.nodes);
         for node in &mut preserved_nodes {
@@ -1013,7 +1648,7 @@ impl Store {
         }
 
         let mut updated = sub.clone();
-        updated.last_updated = Some(chrono::Utc::now().to_rfc3339());
+        updated.last_updated = Some(now);
         updated.node_count = preserved_nodes.len();
         let sub_json = serde_json::to_string(&updated)?;
         tx.execute(
@@ -1021,8 +1656,632 @@ impl Store {
              ON CONFLICT(id) DO UPDATE SET payload = excluded.payload",
             params![updated.id, sub_json],
         )?;
+        tx.execute(
+            "DELETE FROM subscription_previews WHERE subscription_id = ?1",
+            params![updated.id],
+        )?;
+        bump_subscription_revision_conn(&tx, &updated.id)?;
         tx.commit()?;
         Ok((updated, preserved_nodes))
+    }
+
+    /// Explicitly disambiguates legacy unowned (`subscription_id IS NULL`) nodes when
+    /// multiple legacy subscriptions share the same display group name.
+    /// - `claim_unowned == true`: assigns those legacy rows to `subscription_id`.
+    /// - `claim_unowned == false`: moves those legacy rows into an independent manual group
+    ///   `"<name> (Manual)"` so neither subscription accidentally clobbers them.
+    pub fn resolve_legacy_subscription_ownership(
+        &mut self,
+        subscription_id: &str,
+        claim_unowned: bool,
+    ) -> Result<usize> {
+        let sub_id = subscription_id.trim();
+        let tx = self.conn.transaction()?;
+        let sub_payload: String = tx
+            .query_row(
+                "SELECT payload FROM subscriptions WHERE id = ?1",
+                params![sub_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| anyhow!("Subscription '{}' not found", sub_id))?;
+        let mut sub: SubscriptionGroup = serde_json::from_str(&sub_payload)?;
+
+        let legacy_rows: Vec<(String, String)> = {
+            let mut stmt = tx.prepare(
+                "SELECT id, payload FROM nodes WHERE subscription_id IS NULL AND group_name = ?1 ORDER BY sort_order ASC, rowid ASC",
+            )?;
+            let mapped = stmt.query_map(params![sub.name], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?;
+            let mut list = Vec::new();
+            for row in mapped {
+                list.push(row?);
+            }
+            list
+        };
+
+        let manual_group_name = format!("{} (Manual)", sub.name);
+        let mut updated = 0usize;
+        for (id, raw) in legacy_rows {
+            if let Ok(mut node) = serde_json::from_str::<NodeIR>(&raw) {
+                if claim_unowned {
+                    node.subscription_id = Some(sub.id.clone());
+                    node.group = sub.name.clone();
+                    let payload = serde_json::to_string(&node)?;
+                    tx.execute(
+                        "UPDATE nodes SET subscription_id = ?2, group_name = ?3, payload = ?4 WHERE id = ?1",
+                        params![id, sub.id, sub.name, payload],
+                    )?;
+                } else {
+                    node.subscription_id = None;
+                    node.group = manual_group_name.clone();
+                    let payload = serde_json::to_string(&node)?;
+                    tx.execute(
+                        "UPDATE nodes SET group_name = ?2, payload = ?3 WHERE id = ?1",
+                        params![id, manual_group_name, payload],
+                    )?;
+                }
+                updated += 1;
+            }
+        }
+
+        if claim_unowned {
+            let owned: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM nodes WHERE subscription_id = ?1",
+                params![sub.id],
+                |r| r.get(0),
+            )?;
+            sub.node_count = owned.max(0) as usize;
+            tx.execute(
+                "UPDATE subscriptions SET payload = ?2 WHERE id = ?1",
+                params![sub.id, serde_json::to_string(&sub)?],
+            )?;
+        }
+
+        // Invalidate pending previews and bump revisions for all subscriptions sharing this name.
+        let sibling_ids: Vec<String> = {
+            let mut stmt = tx.prepare("SELECT payload FROM subscriptions")?;
+            let mapped = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            let mut ids = Vec::new();
+            for row in mapped {
+                if let Ok(s) = serde_json::from_str::<SubscriptionGroup>(&row?) {
+                    if s.name == sub.name {
+                        ids.push(s.id);
+                    }
+                }
+            }
+            ids
+        };
+        for sid in sibling_ids {
+            tx.execute(
+                "DELETE FROM subscription_previews WHERE subscription_id = ?1",
+                params![sid],
+            )?;
+            bump_subscription_revision_conn(&tx, &sid)?;
+        }
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    /// Computes a read-only diff preview for a fetched subscription payload and binds it to
+    /// the subscription's exact current revision token. Does NOT mutate nodes, rules, chains,
+    /// settings, or sibling subscriptions.
+    pub fn preview_subscription_payload(
+        &mut self,
+        subscription_id: &str,
+        raw_body: &str,
+        fetched_via: Option<&str>,
+    ) -> Result<SubscriptionRefreshPreview> {
+        let sub_id = subscription_id.trim();
+        let sub = self
+            .list_subscriptions()?
+            .into_iter()
+            .find(|s| s.id == sub_id)
+            .ok_or_else(|| anyhow!("Subscription '{}' not found", sub_id))?;
+
+        // Enforce Phase 1 non-empty / maintenance HTML / expiry notice / bare URL protection.
+        let summary = crate::parser::parse_subscription_payload(raw_body, &sub.name)?;
+
+        let legacy_ambiguity = detect_legacy_subscription_ambiguity_conn(&self.conn, &sub)?;
+        let requires_legacy_disambiguation = legacy_ambiguity.is_some();
+
+        let existing_nodes: Vec<NodeIR> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT payload FROM nodes WHERE subscription_id = ?1 ORDER BY sort_order ASC, rowid ASC",
+            )?;
+            let rows = stmt.query_map(params![sub.id], |r| r.get::<_, String>(0))?;
+            let mut list = Vec::new();
+            for row in rows {
+                if let Ok(n) = serde_json::from_str::<NodeIR>(&row?) {
+                    list.push(n);
+                }
+            }
+            list
+        };
+
+        let mut diff = match_subscription_nodes(&existing_nodes, &summary.nodes);
+        let clean_group = if sub.name.trim().is_empty() {
+            "Subscription"
+        } else {
+            sub.name.trim()
+        };
+        for node in &mut diff.resolved_nodes {
+            node.subscription_id = Some(sub.id.clone());
+            node.group = clean_group.to_string();
+        }
+
+        // Collect all affected references (main exit, routing rules, app rules, chains, ports, DNS).
+        let mut affected_map: HashMap<String, (&'static str, String)> = HashMap::new();
+        for rem in &diff.removed {
+            affected_map.insert(rem.id.clone(), ("removed", rem.remark.clone()));
+        }
+        for ch in &diff.changed {
+            affected_map.insert(ch.node_id.clone(), ("changed", ch.before.remark.clone()));
+        }
+
+        let mut affected_references = Vec::new();
+        if !affected_map.is_empty() {
+            let settings = self.load_settings()?;
+            if let Some(ref mid) = settings.main_node_id {
+                if let Some((impact, remark)) = affected_map.get(mid) {
+                    affected_references.push(SubscriptionAffectedReference {
+                        kind: "main_exit".to_string(),
+                        target_id: "main".to_string(),
+                        target_name: "Main Exit".to_string(),
+                        node_id: mid.clone(),
+                        node_remark: remark.clone(),
+                        impact: (*impact).to_string(),
+                    });
+                }
+            }
+            if let Some((impact, remark)) = affected_map.get(&settings.dns_remote_detour) {
+                affected_references.push(SubscriptionAffectedReference {
+                    kind: "dns_detour".to_string(),
+                    target_id: "dns-remote".to_string(),
+                    target_name: "Remote DNS Detour".to_string(),
+                    node_id: settings.dns_remote_detour.clone(),
+                    node_remark: remark.clone(),
+                    impact: (*impact).to_string(),
+                });
+            }
+            for rule in self.list_rules()? {
+                if let Some((impact, remark)) = affected_map.get(&rule.target) {
+                    let name = if rule.title_en.trim().is_empty() {
+                        rule.title.clone()
+                    } else {
+                        rule.title_en.clone()
+                    };
+                    affected_references.push(SubscriptionAffectedReference {
+                        kind: "routing_rule".to_string(),
+                        target_id: rule.id,
+                        target_name: name,
+                        node_id: rule.target,
+                        node_remark: remark.clone(),
+                        impact: (*impact).to_string(),
+                    });
+                }
+            }
+            for app_rule in self.list_app_proxy_rules()? {
+                let raw_id = app_rule
+                    .target
+                    .strip_prefix("node:")
+                    .unwrap_or(&app_rule.target);
+                if let Some((impact, remark)) = affected_map.get(raw_id) {
+                    affected_references.push(SubscriptionAffectedReference {
+                        kind: "app_rule".to_string(),
+                        target_id: app_rule.id,
+                        target_name: app_rule.name,
+                        node_id: raw_id.to_string(),
+                        node_remark: remark.clone(),
+                        impact: (*impact).to_string(),
+                    });
+                }
+            }
+            for chain in self.list_proxy_chains()? {
+                let mut seen_hops: HashSet<&str> = HashSet::new();
+                for hop in &chain.hops {
+                    if !seen_hops.insert(hop.as_str()) {
+                        continue;
+                    }
+                    if let Some((impact, remark)) = affected_map.get(hop) {
+                        affected_references.push(SubscriptionAffectedReference {
+                            kind: "proxy_chain".to_string(),
+                            target_id: chain.id.clone(),
+                            target_name: chain.name.clone(),
+                            node_id: hop.clone(),
+                            node_remark: remark.clone(),
+                            impact: (*impact).to_string(),
+                        });
+                    }
+                }
+            }
+            for port in self.list_inbound_ports()? {
+                if let Some((impact, remark)) = affected_map.get(&port.target) {
+                    let label = if port.note.trim().is_empty() {
+                        format!(":{}", port.port)
+                    } else {
+                        format!(":{} {}", port.port, port.note.trim())
+                    };
+                    affected_references.push(SubscriptionAffectedReference {
+                        kind: "inbound_port".to_string(),
+                        target_id: port.id,
+                        target_name: label,
+                        node_id: port.target,
+                        node_remark: remark.clone(),
+                        impact: (*impact).to_string(),
+                    });
+                }
+            }
+        }
+
+        let base_revision = compute_subscription_revision_token_conn(&self.conn, &sub.id)?;
+        let preview_token = format!("prev-{}", uuid::Uuid::new_v4().simple());
+        let staged = StagedSubscriptionPreview {
+            subscription_id: sub.id.clone(),
+            group_name: clean_group.to_string(),
+            base_revision: base_revision.clone(),
+            resolved_nodes: diff.resolved_nodes,
+        };
+        let now = chrono::Utc::now().to_rfc3339();
+        self.conn.execute(
+            "INSERT INTO subscription_previews (preview_token, subscription_id, base_revision, payload_json, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                preview_token,
+                sub.id,
+                base_revision,
+                serde_json::to_string(&staged)?,
+                now
+            ],
+        )?;
+
+        Ok(SubscriptionRefreshPreview {
+            preview_token,
+            subscription_id: sub.id,
+            subscription_name: sub.name,
+            base_revision,
+            fetched_via: fetched_via.map(|s| s.to_string()),
+            total_incoming: summary.nodes.len(),
+            unchanged_count: diff.unchanged_count,
+            added: diff.added,
+            removed: diff.removed,
+            changed: diff.changed,
+            affected_references,
+            requires_legacy_disambiguation,
+            legacy_ambiguity,
+            warnings: summary.warnings,
+        })
+    }
+
+    pub fn cancel_subscription_preview(&self, preview_token: &str) -> Result<bool> {
+        let changed = self.conn.execute(
+            "DELETE FROM subscription_previews WHERE preview_token = ?1",
+            params![preview_token.trim()],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Commits a previously staged preview ONLY if its bound revision matches the
+    /// subscription's exact current state and no unresolved legacy same-name ambiguity exists.
+    /// Captures a one-step undo snapshot before mutating only this subscription's nodes.
+    pub fn commit_subscription_preview(
+        &mut self,
+        subscription_id: &str,
+        preview_token: &str,
+    ) -> Result<SubscriptionCommitResult> {
+        let sub_id = subscription_id.trim();
+        let token = preview_token.trim();
+        let tx = self.conn.transaction()?;
+
+        let staged_raw: Option<String> = tx
+            .query_row(
+                "SELECT payload_json FROM subscription_previews WHERE preview_token = ?1 AND subscription_id = ?2",
+                params![token, sub_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(staged_json) = staged_raw else {
+            return Err(anyhow!(
+                "STALE_PREVIEW: Preview expired or already consumed; please recalculate preview"
+            ));
+        };
+        let staged: StagedSubscriptionPreview = serde_json::from_str(&staged_json)?;
+
+        let sub_payload: String = tx
+            .query_row(
+                "SELECT payload FROM subscriptions WHERE id = ?1",
+                params![sub_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| anyhow!("Subscription '{}' not found", sub_id))?;
+        let mut sub: SubscriptionGroup = serde_json::from_str(&sub_payload)?;
+
+        if let Some(amb) = detect_legacy_subscription_ambiguity_conn(&tx, &sub)? {
+            return Err(anyhow!(
+                "LEGACY_SUBSCRIPTION_AMBIGUITY: {} legacy unowned node(s) in group '{}' must be disambiguated before applying refresh",
+                amb.unowned_node_count,
+                amb.group_name
+            ));
+        }
+
+        let current_rev = compute_subscription_revision_token_conn(&tx, sub_id)?;
+        if current_rev != staged.base_revision {
+            return Err(anyhow!(
+                "STALE_PREVIEW: Subscription changed since preview was generated (expected {}, current {}); please recalculate preview",
+                staged.base_revision,
+                current_rev
+            ));
+        }
+
+        let existing_rows: Vec<(i64, NodeIR)> = {
+            let mut stmt = tx.prepare(
+                "SELECT sort_order, payload FROM nodes WHERE subscription_id = ?1 ORDER BY sort_order ASC, rowid ASC",
+            )?;
+            let rows = stmt.query_map(params![sub_id], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+            })?;
+            let mut list = Vec::new();
+            for row in rows {
+                let (ord, raw) = row?;
+                if let Ok(n) = serde_json::from_str::<NodeIR>(&raw) {
+                    list.push((ord, n));
+                }
+            }
+            list
+        };
+
+        let mut settings: AppSettings = tx
+            .query_row(
+                "SELECT value FROM kv_store WHERE key = 'settings'",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default();
+        let main_in_sub = settings
+            .main_node_id
+            .as_deref()
+            .is_some_and(|mid| existing_rows.iter().any(|(_, n)| n.id == mid));
+
+        let now = chrono::Utc::now().to_rfc3339();
+        let prev_count = existing_rows.len();
+        let undo_snap = StoredSubscriptionUndoSnapshot {
+            subscription: sub.clone(),
+            nodes: existing_rows,
+            previous_main_node_id: settings.main_node_id.clone(),
+            main_node_was_in_subscription: main_in_sub,
+            saved_at: now.clone(),
+        };
+        tx.execute(
+            "INSERT INTO subscription_undo_snapshots (subscription_id, snapshot_json, saved_at)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(subscription_id) DO UPDATE SET
+                 snapshot_json = excluded.snapshot_json,
+                 saved_at = excluded.saved_at",
+            params![sub_id, serde_json::to_string(&undo_snap)?, now],
+        )?;
+
+        tx.execute(
+            "DELETE FROM nodes WHERE subscription_id = ?1",
+            params![sub_id],
+        )?;
+        let max_order: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(sort_order), 0) FROM nodes",
+            [],
+            |r| r.get(0),
+        )?;
+        let clean_group = if sub.name.trim().is_empty() {
+            staged.group_name.as_str()
+        } else {
+            sub.name.trim()
+        };
+        for (i, mut node) in staged.resolved_nodes.iter().cloned().enumerate() {
+            node.subscription_id = Some(sub.id.clone());
+            node.group = clean_group.to_string();
+            let payload = serde_json::to_string(&node)?;
+            tx.execute(
+                "INSERT INTO nodes (id, group_name, subscription_id, sort_order, payload)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    node.id,
+                    node.group,
+                    node.subscription_id,
+                    max_order + (i as i64) + 1,
+                    payload
+                ],
+            )?;
+        }
+
+        // If main_node_id belonged to this subscription and was removed, fall back safely
+        // while preserving previous_main_node_id in the undo snapshot.
+        if main_in_sub {
+            let still_present = settings
+                .main_node_id
+                .as_deref()
+                .is_some_and(|mid| staged.resolved_nodes.iter().any(|n| n.id == mid));
+            if !still_present {
+                let fallback_id = staged
+                    .resolved_nodes
+                    .first()
+                    .map(|n| n.id.clone())
+                    .or_else(|| {
+                        tx.query_row(
+                            "SELECT id FROM nodes ORDER BY sort_order ASC, rowid ASC LIMIT 1",
+                            [],
+                            |r| r.get::<_, String>(0),
+                        )
+                        .optional()
+                        .ok()
+                        .flatten()
+                    });
+                settings.main_node_id = fallback_id;
+                tx.execute(
+                    "INSERT INTO kv_store (key, value) VALUES ('settings', ?1)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    params![serde_json::to_string(&settings)?],
+                )?;
+            }
+        }
+
+        sub.last_updated = Some(now.clone());
+        sub.node_count = staged.resolved_nodes.len();
+        tx.execute(
+            "UPDATE subscriptions SET payload = ?2 WHERE id = ?1",
+            params![sub.id, serde_json::to_string(&sub)?],
+        )?;
+        tx.execute(
+            "DELETE FROM subscription_previews WHERE subscription_id = ?1",
+            params![sub.id],
+        )?;
+        bump_subscription_revision_conn(&tx, &sub.id)?;
+        tx.commit()?;
+
+        Ok(SubscriptionCommitResult {
+            applied_nodes: sub.node_count,
+            undo_info: SubscriptionUndoInfo {
+                subscription_id: sub.id.clone(),
+                saved_at: now,
+                previous_node_count: prev_count,
+            },
+            subscription: sub,
+        })
+    }
+
+    /// Restores the immediately preceding version of `subscription_id` (original node IDs,
+    /// metadata, sort order, and main exit reference if applicable) without affecting any
+    /// sibling subscription. Consumes the single-step undo snapshot.
+    pub fn undo_subscription_refresh(
+        &mut self,
+        subscription_id: &str,
+    ) -> Result<SubscriptionUndoResult> {
+        let sub_id = subscription_id.trim();
+        let tx = self.conn.transaction()?;
+
+        let snap_raw: Option<String> = tx
+            .query_row(
+                "SELECT snapshot_json FROM subscription_undo_snapshots WHERE subscription_id = ?1",
+                params![sub_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(snap_json) = snap_raw else {
+            return Err(anyhow!(
+                "No previous subscription snapshot available to undo"
+            ));
+        };
+        let snapshot: StoredSubscriptionUndoSnapshot = serde_json::from_str(&snap_json)?;
+
+        let sub_payload: String = tx
+            .query_row(
+                "SELECT payload FROM subscriptions WHERE id = ?1",
+                params![sub_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| anyhow!("Subscription '{}' not found", sub_id))?;
+        let mut current_sub: SubscriptionGroup = serde_json::from_str(&sub_payload)?;
+
+        tx.execute(
+            "DELETE FROM nodes WHERE subscription_id = ?1",
+            params![sub_id],
+        )?;
+        let active_group_name = if current_sub.name.trim().is_empty() {
+            snapshot.subscription.name.clone()
+        } else {
+            current_sub.name.clone()
+        };
+        for (orig_order, mut node) in snapshot.nodes.iter().cloned() {
+            node.subscription_id = Some(sub_id.to_string());
+            node.group = active_group_name.clone();
+            let payload = serde_json::to_string(&node)?;
+            tx.execute(
+                "INSERT INTO nodes (id, group_name, subscription_id, sort_order, payload)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    node.id,
+                    node.group,
+                    node.subscription_id,
+                    orig_order,
+                    payload
+                ],
+            )?;
+        }
+
+        current_sub.node_count = snapshot.nodes.len();
+        current_sub.last_updated = snapshot.subscription.last_updated.clone();
+        tx.execute(
+            "UPDATE subscriptions SET payload = ?2 WHERE id = ?1",
+            params![current_sub.id, serde_json::to_string(&current_sub)?],
+        )?;
+
+        let mut restored_main_node_id = None;
+        if snapshot.main_node_was_in_subscription {
+            if let Some(ref prev_mid) = snapshot.previous_main_node_id {
+                if snapshot.nodes.iter().any(|(_, n)| n.id == *prev_mid) {
+                    let mut settings: AppSettings = tx
+                        .query_row(
+                            "SELECT value FROM kv_store WHERE key = 'settings'",
+                            [],
+                            |r| r.get::<_, String>(0),
+                        )
+                        .optional()?
+                        .and_then(|raw| serde_json::from_str(&raw).ok())
+                        .unwrap_or_default();
+                    settings.main_node_id = Some(prev_mid.clone());
+                    tx.execute(
+                        "INSERT INTO kv_store (key, value) VALUES ('settings', ?1)
+                         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                        params![serde_json::to_string(&settings)?],
+                    )?;
+                    restored_main_node_id = Some(prev_mid.clone());
+                }
+            }
+        }
+
+        tx.execute(
+            "DELETE FROM subscription_undo_snapshots WHERE subscription_id = ?1",
+            params![sub_id],
+        )?;
+        tx.execute(
+            "DELETE FROM subscription_previews WHERE subscription_id = ?1",
+            params![sub_id],
+        )?;
+        bump_subscription_revision_conn(&tx, sub_id)?;
+        tx.commit()?;
+
+        Ok(SubscriptionUndoResult {
+            restored_nodes: current_sub.node_count,
+            subscription: current_sub,
+            restored_main_node_id,
+        })
+    }
+
+    pub fn list_subscription_undos(&self) -> Result<Vec<SubscriptionUndoInfo>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT subscription_id, snapshot_json, saved_at FROM subscription_undo_snapshots ORDER BY saved_at DESC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (sub_id, snap_json, saved_at) = row?;
+            if let Ok(snap) = serde_json::from_str::<StoredSubscriptionUndoSnapshot>(&snap_json) {
+                out.push(SubscriptionUndoInfo {
+                    subscription_id: sub_id,
+                    saved_at,
+                    previous_node_count: snap.nodes.len(),
+                });
+            }
+        }
+        Ok(out)
     }
 
     pub fn count_subscription_nodes(&self, subscription_id: &str) -> Result<usize> {
@@ -1081,9 +2340,23 @@ impl Store {
     }
 
     pub fn delete_node(&self, id: &str) -> Result<bool> {
+        let sub_id: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT subscription_id FROM nodes WHERE id = ?1",
+                params![id],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten();
         let changed = self
             .conn
             .execute("DELETE FROM nodes WHERE id = ?1", params![id])?;
+        if changed > 0 {
+            if let Some(sid) = sub_id {
+                let _ = bump_subscription_revision_conn(&self.conn, &sid);
+            }
+        }
         Ok(changed > 0)
     }
 
@@ -1260,6 +2533,18 @@ impl Store {
     pub fn delete_subscription(&self, id: &str) -> Result<()> {
         self.conn
             .execute("DELETE FROM subscriptions WHERE id = ?1", params![id])?;
+        let _ = self.conn.execute(
+            "DELETE FROM subscription_previews WHERE subscription_id = ?1",
+            params![id],
+        );
+        let _ = self.conn.execute(
+            "DELETE FROM subscription_undo_snapshots WHERE subscription_id = ?1",
+            params![id],
+        );
+        let _ = self.conn.execute(
+            "DELETE FROM subscription_revisions WHERE subscription_id = ?1",
+            params![id],
+        );
         Ok(())
     }
 

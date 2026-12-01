@@ -119,22 +119,83 @@ export interface SubscriptionGroup {
   userAgent?: string | null;
 }
 
-export interface BatchAssignRoutingPayload {
-  mainNodeId?: string;
-  dnsRemoteDetour?: string;
-  routingRules?: SimpleRoutingRule[];
-  appRules?: AppProxyRule[];
-  inboundPorts?: InboundPort[];
+export interface SubscriptionNodeSummary {
+  id: string;
+  remark: string;
+  protocol: Protocol;
+  server: string;
+  port: number;
+  region: string;
 }
 
-export interface InboundPort {
+export interface SubscriptionFieldDiff {
+  field: string;
+  before: string;
+  after: string;
+}
+
+export interface SubscriptionNodeChange {
+  nodeId: string;
+  before: SubscriptionNodeSummary;
+  after: SubscriptionNodeSummary;
+  changes: SubscriptionFieldDiff[];
+}
+
+export interface SubscriptionAffectedReference {
+  kind: "main_exit" | "routing_rule" | "app_rule" | "proxy_chain" | "inbound_port" | "dns_detour" | string;
+  targetId: string;
+  targetName: string;
+  nodeId: string;
+  nodeRemark: string;
+  impact: "removed" | "changed" | string;
+}
+
+export interface LegacySubscriptionCandidate {
   id: string;
-  port: number;
-  note: string;
-  noteEn: string;
-  target: string;
-  enabled: boolean;
-  allowLan: boolean;
+  name: string;
+  url: string;
+  nodeCount: number;
+}
+
+export interface LegacySubscriptionAmbiguity {
+  groupName: string;
+  unownedNodeCount: number;
+  candidates: LegacySubscriptionCandidate[];
+}
+
+export interface SubscriptionRefreshPreview {
+  previewToken: string;
+  subscriptionId: string;
+  subscriptionName: string;
+  baseRevision: string;
+  fetchedVia?: string | null;
+  totalIncoming: number;
+  unchangedCount: number;
+  added: SubscriptionNodeSummary[];
+  removed: SubscriptionNodeSummary[];
+  changed: SubscriptionNodeChange[];
+  affectedReferences: SubscriptionAffectedReference[];
+  requiresLegacyDisambiguation: boolean;
+  legacyAmbiguity?: LegacySubscriptionAmbiguity | null;
+  warnings: string[];
+}
+
+export interface SubscriptionUndoInfo {
+  subscriptionId: string;
+  savedAt: string;
+  previousNodeCount: number;
+}
+
+export interface SubscriptionCommitResult {
+  subscription: SubscriptionGroup;
+  undoInfo: SubscriptionUndoInfo;
+  appliedNodes: number;
+}
+
+export interface SubscriptionUndoResult {
+  subscription: SubscriptionGroup;
+  restoredNodes: number;
+  restoredMainNodeId?: string | null;
 }
 
 export interface SimpleRoutingRule {
@@ -687,6 +748,7 @@ export interface BootstrapPayload {
   nodes: NodeIR[];
   chains: ProxyChain[];
   subscriptions: SubscriptionGroup[];
+  subscriptionUndos?: SubscriptionUndoInfo[];
   rules: SimpleRoutingRule[];
   extraPorts: InboundPort[];
   ruleSets: RuleSetStatus[];

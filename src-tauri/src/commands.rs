@@ -12,8 +12,9 @@ use bypax_core::core_manager::{CoreDownloadProgressEvent, CoreUpdateCheckReport}
 use bypax_core::model::{
     AppProxyRule, AppSettings, CaptureMode, CompileOutput, ConnectionHistoryRecord, ConnectionItem,
     CoreInfo, InboundPort, LatencyResult, LogEntry, NodeIR, PlatformTrafficStat, PreflightReport,
-    ProxyChain, RouteMode, RouteTestResult, RulePresetSpec, SimpleRoutingRule, SubscriptionGroup,
-    TrafficSample,
+    ProxyChain, RouteMode, RouteTestResult,
+    RulePresetSpec, SimpleRoutingRule, SubscriptionCommitResult, SubscriptionGroup,
+    SubscriptionRefreshPreview, SubscriptionUndoInfo, SubscriptionUndoResult, TrafficSample,
 };
 use bypax_core::parser::{parse_payload, ImportSummary};
 use bypax_core::route_eval::evaluate_route_target;
@@ -46,6 +47,7 @@ pub struct BootstrapPayload {
     pub nodes: Vec<NodeIR>,
     pub chains: Vec<ProxyChain>,
     pub subscriptions: Vec<SubscriptionGroup>,
+    pub subscription_undos: Vec<SubscriptionUndoInfo>,
     pub rules: Vec<SimpleRoutingRule>,
     pub app_rules: Vec<AppProxyRule>,
     pub app_presets: Vec<AppPresetStatus>,
@@ -232,7 +234,16 @@ async fn post_import_sync_core(
 
 #[tauri::command]
 pub async fn get_bootstrap_state(state: State<'_, AppState>) -> Result<BootstrapPayload, String> {
-    let (mut settings, nodes, chains, subscriptions, rules, app_rules, extra_ports) = {
+    let (
+        mut settings,
+        nodes,
+        chains,
+        subscriptions,
+        subscription_undos,
+        rules,
+        app_rules,
+        extra_ports,
+    ) = {
         let store = state
             .store
             .lock()
@@ -242,6 +253,7 @@ pub async fn get_bootstrap_state(state: State<'_, AppState>) -> Result<Bootstrap
             store.list_nodes().map_err(|e| e.to_string())?,
             store.list_proxy_chains().map_err(|e| e.to_string())?,
             store.list_subscriptions().map_err(|e| e.to_string())?,
+            store.list_subscription_undos().map_err(|e| e.to_string())?,
             store.list_rules().map_err(|e| e.to_string())?,
             store.list_app_proxy_rules().map_err(|e| e.to_string())?,
             store.list_inbound_ports().map_err(|e| e.to_string())?,
@@ -292,6 +304,7 @@ pub async fn get_bootstrap_state(state: State<'_, AppState>) -> Result<Bootstrap
         nodes,
         chains,
         subscriptions,
+        subscription_undos,
         rules,
         app_rules,
         app_presets,
@@ -502,6 +515,177 @@ pub async fn refresh_subscription(
     let _ = state.reload_core_if_running_async().await;
     notify_sync(&app);
     Ok(updated)
+}
+
+#[tauri::command]
+pub async fn preview_subscription_refresh(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<SubscriptionRefreshPreview, String> {
+    let existing = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| "store lock poisoned".to_string())?;
+        store
+            .list_subscriptions()
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .find(|s| s.id == id)
+            .ok_or_else(|| "Subscription not found".to_string())?
+    };
+
+    let proxy_port = state.active_local_proxy_port();
+    let effective_ua = default_sub_user_agent(existing.user_agent.as_deref());
+    let (body, via) =
+        fetch_text_via_channels(&existing.url, proxy_port, Some(&effective_ua), None, 20)
+            .await
+            .map_err(|e| e.to_string())?;
+
+    let preview = {
+        let mut store = state
+            .store
+            .lock()
+            .map_err(|_| "store lock poisoned".to_string())?;
+        match store.preview_subscription_payload(&existing.id, &body, Some(&via)) {
+            Ok(p) => p,
+            Err(err) => {
+                let msg = err.to_string();
+                state.push_log(
+                    "WARN",
+                    format!(
+                        "subscription: preview rejected for [{}] ({})",
+                        existing.name, msg
+                    ),
+                );
+                return Err(msg);
+            }
+        }
+    };
+
+    state.push_log(
+        "INFO",
+        format!(
+            "subscription: previewed [{}] (+{} -{} ~{} via {})",
+            preview.subscription_name,
+            preview.added.len(),
+            preview.removed.len(),
+            preview.changed.len(),
+            via,
+        ),
+    );
+    Ok(preview)
+}
+
+#[tauri::command]
+pub async fn commit_subscription_refresh(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+    preview_token: String,
+) -> Result<SubscriptionCommitResult, String> {
+    let result = {
+        let mut store = state
+            .store
+            .lock()
+            .map_err(|_| "store lock poisoned".to_string())?;
+        store
+            .commit_subscription_preview(&id, &preview_token)
+            .map_err(|e| e.to_string())?
+    };
+
+    state.push_log(
+        "INFO",
+        format!(
+            "subscription: committed preview for [{}] ({} nodes; previous {} retained for undo)",
+            result.subscription.name,
+            result.applied_nodes,
+            result.undo_info.previous_node_count
+        ),
+    );
+    let _ = state.reload_core_if_running_async().await;
+    notify_sync(&app);
+    Ok(result)
+}
+
+#[tauri::command]
+pub fn cancel_subscription_preview(
+    state: State<'_, AppState>,
+    preview_token: String,
+) -> Result<bool, String> {
+    let store = state
+        .store
+        .lock()
+        .map_err(|_| "store lock poisoned".to_string())?;
+    store
+        .cancel_subscription_preview(&preview_token)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn undo_subscription_refresh(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<SubscriptionUndoResult, String> {
+    let result = {
+        let mut store = state
+            .store
+            .lock()
+            .map_err(|_| "store lock poisoned".to_string())?;
+        store
+            .undo_subscription_refresh(&id)
+            .map_err(|e| e.to_string())?
+    };
+
+    state.push_log(
+        "INFO",
+        format!(
+            "subscription: undid refresh for [{}] (restored {} nodes)",
+            result.subscription.name, result.restored_nodes
+        ),
+    );
+    let _ = state.reload_core_if_running_async().await;
+    notify_sync(&app);
+    Ok(result)
+}
+
+#[tauri::command]
+pub fn resolve_legacy_subscription_ownership(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+    claim_unowned: bool,
+) -> Result<usize, String> {
+    let updated = {
+        let mut store = state
+            .store
+            .lock()
+            .map_err(|_| "store lock poisoned".to_string())?;
+        store
+            .resolve_legacy_subscription_ownership(&id, claim_unowned)
+            .map_err(|e| e.to_string())?
+    };
+    state.push_log(
+        "INFO",
+        format!(
+            "subscription: resolved {} legacy unowned nodes for [{}] (claim={})",
+            updated, id, claim_unowned
+        ),
+    );
+    notify_sync(&app);
+    Ok(updated)
+}
+
+#[tauri::command]
+pub fn list_subscription_undos(
+    state: State<'_, AppState>,
+) -> Result<Vec<SubscriptionUndoInfo>, String> {
+    let store = state
+        .store
+        .lock()
+        .map_err(|_| "store lock poisoned".to_string())?;
+    store.list_subscription_undos().map_err(|e| e.to_string())
 }
 
 #[tauri::command]

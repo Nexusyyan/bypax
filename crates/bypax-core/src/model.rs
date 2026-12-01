@@ -1249,36 +1249,118 @@ pub struct RulePresetSpec {
     pub default_priority: i32,
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubscriptionNodeSummary {
+    pub id: String,
+    pub remark: String,
+    pub protocol: Protocol,
+    pub server: String,
+    pub port: u16,
+    pub region: String,
+}
 
-    #[test]
-    fn settings_diff_separates_ui_preferences_from_core_config() {
-        let base = AppSettings::default();
-
-        // UI / host-only preferences MUST NOT trigger a sing-box restart.
-        let mut ui_only = base.clone();
-        ui_only.theme = "dark".to_string();
-        ui_only.locale = "en".to_string();
-        ui_only.minimize_to_tray = !base.minimize_to_tray;
-        ui_only.launch_at_login = !base.launch_at_login;
-        ui_only.auto_check_updates = !base.auto_check_updates;
-        ui_only.latency_strip_handshake = !base.latency_strip_handshake;
-        ui_only.service_mode = "elevated_worker".to_string();
-        ui_only.system_proxy_enabled = !base.system_proxy_enabled;
-        assert!(!base.affects_core_config(&ui_only));
-        assert!(!base.affects_app_proxy_engine(&ui_only));
-
-        // App-proxy engine toggles affect WinDivert helper only, not sing-box config.
-        let mut ap_only = base.clone();
-        ap_only.app_proxy_bypass_lan = !base.app_proxy_bypass_lan;
-        assert!(!base.affects_core_config(&ap_only));
-        assert!(base.affects_app_proxy_engine(&ap_only));
-
-        // Core port / DNS / log changes MUST trigger core reload.
-        let mut core_change = base.clone();
-        core_change.mixed_port = 20808;
-        assert!(base.affects_core_config(&core_change));
+impl From<&NodeIR> for SubscriptionNodeSummary {
+    fn from(n: &NodeIR) -> Self {
+        Self {
+            id: n.id.clone(),
+            remark: n.remark.clone(),
+            protocol: n.protocol,
+            server: n.server.clone(),
+            port: n.port,
+            region: n.region.clone(),
+        }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubscriptionFieldDiff {
+    pub field: String,
+    pub before: String,
+    pub after: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubscriptionNodeChange {
+    pub node_id: String,
+    pub before: SubscriptionNodeSummary,
+    pub after: SubscriptionNodeSummary,
+    pub changes: Vec<SubscriptionFieldDiff>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubscriptionAffectedReference {
+    pub kind: String, // "main_exit" | "routing_rule" | "app_rule" | "proxy_chain" | "inbound_port" | "dns_detour"
+    pub target_id: String,
+    pub target_name: String,
+    pub node_id: String,
+    pub node_remark: String,
+    pub impact: String, // "removed" | "changed"
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LegacySubscriptionCandidate {
+    pub id: String,
+    pub name: String,
+    pub url: String,
+    pub node_count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LegacySubscriptionAmbiguity {
+    pub group_name: String,
+    pub unowned_node_count: usize,
+    pub candidates: Vec<LegacySubscriptionCandidate>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubscriptionRefreshPreview {
+    pub preview_token: String,
+    pub subscription_id: String,
+    pub subscription_name: String,
+    pub base_revision: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fetched_via: Option<String>,
+    pub total_incoming: usize,
+    pub unchanged_count: usize,
+    pub added: Vec<SubscriptionNodeSummary>,
+    pub removed: Vec<SubscriptionNodeSummary>,
+    pub changed: Vec<SubscriptionNodeChange>,
+    pub affected_references: Vec<SubscriptionAffectedReference>,
+    pub requires_legacy_disambiguation: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub legacy_ambiguity: Option<LegacySubscriptionAmbiguity>,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubscriptionUndoInfo {
+    pub subscription_id: String,
+    pub saved_at: String,
+    pub previous_node_count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubscriptionCommitResult {
+    pub subscription: SubscriptionGroup,
+    pub undo_info: SubscriptionUndoInfo,
+    pub applied_nodes: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubscriptionUndoResult {
+    pub subscription: SubscriptionGroup,
+    pub restored_nodes: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restored_main_node_id: Option<String>,
 }

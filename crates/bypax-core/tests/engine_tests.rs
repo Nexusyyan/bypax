@@ -3023,3 +3023,366 @@ fn test_legacy_sqlite_schema_migrates_subscription_id_smoothly() -> Result<()> {
 
     Ok(())
 }
+
+#[test]
+fn test_subscription_preview_cancel_commit_undo_and_sibling_isolation() -> Result<()> {
+    use bypax_core::model::{AppProxyRule, ProxyChain, SimpleRoutingRule, SubscriptionGroup};
+
+    let tmp = tempfile::tempdir()?;
+    let mut store = Store::open(&tmp.path().join("sub-preview-undo.db"))?;
+
+    let sub_a = SubscriptionGroup {
+        id: "sub-alpha".to_string(),
+        name: "AlphaAirport".to_string(),
+        url: "https://alpha.example.com/sub".to_string(),
+        auto_update_hours: 24,
+        last_updated: None,
+        node_count: 0,
+        group_by: None,
+        group_rule: None,
+        user_agent: None,
+    };
+    let sub_b = SubscriptionGroup {
+        id: "sub-beta".to_string(),
+        name: "BetaAirport".to_string(),
+        url: "https://beta.example.com/sub".to_string(),
+        auto_update_hours: 24,
+        last_updated: None,
+        node_count: 0,
+        group_by: None,
+        group_rule: None,
+        user_agent: None,
+    };
+
+    let initial_a = [
+        "vless://11111111-1111-1111-1111-111111111111@jp-rem.example.com:443?security=tls&sni=jp-rem.example.com#JP-Remove-Me",
+        "trojan://pass-old@us-chg.example.com:443?sni=old.sni.example#US-Change-Param",
+        "hysteria2://hy2pass@sg-ren.example.com:8443?sni=sg-ren.example.com#SG-Old-Name",
+    ]
+    .join("\n");
+    let initial_b =
+        "vless://22222222-2222-2222-2222-222222222222@de-beta.example.com:443?security=tls#DE-Beta-Stay";
+
+    let (_sub_a, mut nodes_a) = store.apply_subscription_payload(&sub_a, &initial_a)?;
+    let (sub_b_saved, nodes_b) = store.apply_subscription_payload(&sub_b, initial_b)?;
+    assert_eq!(nodes_a.len(), 3);
+    assert_eq!(nodes_b.len(), 1);
+
+    let id_removed = nodes_a[0].id.clone();
+    let id_changed = nodes_a[1].id.clone();
+    let id_renamed = nodes_a[2].id.clone();
+    let id_beta = nodes_b[0].id.clone();
+
+    // Persist cached latency on a node to verify Undo restores it faithfully.
+    nodes_a[0].real_delay_ms = Some(48);
+    store.upsert_nodes(&nodes_a)?;
+
+    // Wire Main Exit, Routing Rule, App Proxy Rule, and Proxy Chain to sub-alpha's nodes.
+    let mut settings = store.load_settings()?;
+    settings.main_node_id = Some(id_removed.clone());
+    store.save_settings(&settings)?;
+
+    store.upsert_rule(&SimpleRoutingRule {
+        id: "r-pinned-us".to_string(),
+        title: "Pinned US".to_string(),
+        title_en: "Pinned US".to_string(),
+        description: "openai.com".to_string(),
+        patterns: vec!["openai.com".to_string()],
+        domain_keywords: Vec::new(),
+        ip_cidrs: Vec::new(),
+        process_names: Vec::new(),
+        rule_set: None,
+        target: id_changed.clone(),
+        enabled: true,
+        priority: 5,
+    })?;
+
+    store.upsert_app_proxy_rule(&AppProxyRule {
+        id: "app-pinned-sg".to_string(),
+        name: "Cursor SG".to_string(),
+        enabled: true,
+        priority: 1,
+        preset_id: None,
+        process_names: vec!["Cursor.exe".to_string()],
+        path_prefixes: Vec::new(),
+        path_contains: Vec::new(),
+        mac_bundle_paths: Vec::new(),
+        ignored_external_children: Vec::new(),
+        include_children: true,
+        domains: Vec::new(),
+        dst_cidrs: Vec::new(),
+        dst_ports: Vec::new(),
+        protocols: vec!["tcp".to_string()],
+        target: format!("node:{id_renamed}"),
+    })?;
+
+    store.upsert_proxy_chain(&ProxyChain {
+        id: "c-alpha-beta".to_string(),
+        name: "JP -> DE Chain".to_string(),
+        hops: vec![id_removed.clone(), id_beta.clone()],
+        enabled: true,
+        real_delay_ms: None,
+        description: None,
+        created_at: "2026-12-01T00:00:00Z".to_string(),
+    })?;
+
+    // 1. Maintenance HTML payload is rejected during preview without changing DB or undo state.
+    let html_maint = "<!doctype html><html><body>503 Under Maintenance</body></html>";
+    assert!(store
+        .preview_subscription_payload("sub-alpha", html_maint, Some("direct"))
+        .is_err());
+    assert_eq!(store.count_subscription_nodes("sub-alpha")?, 3);
+    assert_eq!(store.count_subscription_nodes("sub-beta")?, 1);
+
+    // 2. Valid update payload: removes JP-Remove-Me, changes US-Change-Param (port + SNI),
+    // renames SG-Old-Name -> SG-New-Name (same endpoint), and adds TW-Added.
+    let updated_a = [
+        "trojan://pass-new@us-chg.example.com:8443?sni=new.sni.example#US-Change-Param",
+        "hysteria2://hy2pass@sg-ren.example.com:8443?sni=sg-ren.example.com#SG-New-Name",
+        "vless://33333333-3333-3333-3333-333333333333@tw-new.example.com:443?security=tls#TW-Added",
+    ]
+    .join("\n");
+
+    let preview_cancel = store.preview_subscription_payload("sub-alpha", &updated_a, Some("direct"))?;
+    assert!(!preview_cancel.requires_legacy_disambiguation);
+    assert_eq!(preview_cancel.added.len(), 1);
+    assert_eq!(preview_cancel.added[0].remark, "TW-Added");
+    assert_eq!(preview_cancel.removed.len(), 1);
+    assert_eq!(preview_cancel.removed[0].id, id_removed);
+    assert_eq!(preview_cancel.changed.len(), 2);
+
+    let us_chg = preview_cancel
+        .changed
+        .iter()
+        .find(|c| c.node_id == id_changed)
+        .expect("US node matched by stable ID");
+    assert!(us_chg.changes.iter().any(|d| d.field == "port" && d.before == "443" && d.after == "8443"));
+    assert!(us_chg.changes.iter().any(|d| d.field == "tls.sni" && d.before == "old.sni.example" && d.after == "new.sni.example"));
+
+    let sg_ren = preview_cancel
+        .changed
+        .iter()
+        .find(|c| c.node_id == id_renamed)
+        .expect("renamed SG node preserves stable ID");
+    assert!(sg_ren.changes.iter().any(|d| d.field == "remark" && d.before == "SG-Old-Name" && d.after == "SG-New-Name"));
+
+    // Affected references MUST include Main Exit, Routing Rule, App Rule, and Proxy Chain.
+    assert!(preview_cancel
+        .affected_references
+        .iter()
+        .any(|r| r.kind == "main_exit" && r.node_id == id_removed && r.impact == "removed"));
+    assert!(preview_cancel
+        .affected_references
+        .iter()
+        .any(|r| r.kind == "routing_rule" && r.target_id == "r-pinned-us" && r.impact == "changed"));
+    assert!(preview_cancel
+        .affected_references
+        .iter()
+        .any(|r| r.kind == "app_rule" && r.target_id == "app-pinned-sg" && r.impact == "changed"));
+    assert!(preview_cancel
+        .affected_references
+        .iter()
+        .any(|r| r.kind == "proxy_chain" && r.target_id == "c-alpha-beta" && r.impact == "removed"));
+
+    // 3. Cancel preview leaves BOTH subscriptions completely unchanged; canceled token cannot commit.
+    assert!(store.cancel_subscription_preview(&preview_cancel.preview_token)?);
+    assert_eq!(store.count_subscription_nodes("sub-alpha")?, 3);
+    assert_eq!(store.count_subscription_nodes("sub-beta")?, 1);
+    assert_eq!(store.load_settings()?.main_node_id.as_deref(), Some(id_removed.as_str()));
+    let err_canceled = store
+        .commit_subscription_preview("sub-alpha", &preview_cancel.preview_token)
+        .expect_err("canceled token must be rejected");
+    assert!(err_canceled.to_string().contains("STALE_PREVIEW"));
+
+    // 4. Generate two concurrent previews on same base revision; commit first -> second MUST fail STALE_PREVIEW.
+    let p1 = store.preview_subscription_payload("sub-alpha", &updated_a, Some("direct"))?;
+    let p2 = store.preview_subscription_payload("sub-alpha", &updated_a, Some("direct"))?;
+    assert_eq!(p1.base_revision, p2.base_revision);
+
+    let commit_res = store.commit_subscription_preview("sub-alpha", &p1.preview_token)?;
+    assert_eq!(commit_res.applied_nodes, 3);
+    assert_eq!(commit_res.undo_info.previous_node_count, 3);
+    assert_eq!(store.list_subscription_undos()?.len(), 1);
+
+    let stale_err = store
+        .commit_subscription_preview("sub-alpha", &p2.preview_token)
+        .expect_err("concurrent stale preview token must be rejected");
+    assert!(stale_err.to_string().contains("STALE_PREVIEW"));
+
+    // Verify sub-alpha updated (removed JP, preserved US/SG IDs, added TW) and sub-beta untouched.
+    let nodes_after_commit = store.list_nodes()?;
+    assert!(!nodes_after_commit.iter().any(|n| n.id == id_removed));
+    assert!(nodes_after_commit.iter().any(|n| n.id == id_changed && n.port == 8443));
+    assert!(nodes_after_commit.iter().any(|n| n.id == id_renamed && n.remark == "SG-New-Name"));
+    assert!(nodes_after_commit.iter().any(|n| n.id == id_beta && n.remark == "DE-Beta-Stay"));
+    // Main exit safely fell back since removed node was main exit.
+    assert_ne!(
+        store.load_settings()?.main_node_id.as_deref(),
+        Some(id_removed.as_str())
+    );
+
+    // 5. One-step Undo restores exact original node IDs, parameters, latency, and Main Exit,
+    // while leaving sub-beta and all rule/chain references intact.
+    let undo_res = store.undo_subscription_refresh("sub-alpha")?;
+    assert_eq!(undo_res.restored_nodes, 3);
+    assert_eq!(undo_res.restored_main_node_id.as_deref(), Some(id_removed.as_str()));
+    assert_eq!(
+        store.load_settings()?.main_node_id.as_deref(),
+        Some(id_removed.as_str())
+    );
+
+    let nodes_after_undo = store.list_nodes()?;
+    let restored_jp = nodes_after_undo
+        .iter()
+        .find(|n| n.id == id_removed)
+        .expect("removed node ID restored");
+    assert_eq!(restored_jp.real_delay_ms, Some(48));
+    let restored_us = nodes_after_undo
+        .iter()
+        .find(|n| n.id == id_changed)
+        .expect("changed node restored");
+    assert_eq!(restored_us.port, 443);
+    let restored_sg = nodes_after_undo
+        .iter()
+        .find(|n| n.id == id_renamed)
+        .expect("renamed node restored");
+    assert_eq!(restored_sg.remark, "SG-Old-Name");
+    assert!(!nodes_after_undo.iter().any(|n| n.remark == "TW-Added"));
+
+    // Sibling subscription sub-beta stayed completely untouched throughout.
+    let beta_nodes: Vec<_> = nodes_after_undo
+        .iter()
+        .filter(|n| n.subscription_id.as_deref() == Some("sub-beta"))
+        .collect();
+    assert_eq!(beta_nodes.len(), 1);
+    assert_eq!(beta_nodes[0].id, id_beta);
+    let beta_sub = store
+        .list_subscriptions()?
+        .into_iter()
+        .find(|s| s.id == "sub-beta")
+        .unwrap();
+    assert_eq!(beta_sub.last_updated, sub_b_saved.last_updated);
+
+    // Rules and proxy chain still point to the exact restored node IDs.
+    let chain_after = store
+        .list_proxy_chains()?
+        .into_iter()
+        .find(|c| c.id == "c-alpha-beta")
+        .unwrap();
+    assert_eq!(chain_after.hops, vec![id_removed, id_beta]);
+
+    // Strictly one-step undo: calling Undo a second time returns an error.
+    assert!(store.list_subscription_undos()?.is_empty());
+    assert!(store.undo_subscription_refresh("sub-alpha").is_err());
+
+    Ok(())
+}
+
+#[test]
+fn test_legacy_same_name_subscriptions_require_explicit_disambiguation_before_commit() -> Result<()> {
+    use bypax_core::model::SubscriptionGroup;
+
+    let tmp = tempfile::tempdir()?;
+    let db_path = tmp.path().join("legacy-dup-subs.db");
+
+    // Seed a legacy 4-column DB with TWO subscriptions sharing the exact same display name
+    // and two unowned legacy nodes (`subscription_id IS NULL`).
+    {
+        let conn = rusqlite::Connection::open(&db_path)?;
+        conn.execute_batch(
+            "
+            CREATE TABLE nodes (
+                id TEXT PRIMARY KEY,
+                group_name TEXT NOT NULL,
+                sort_order INTEGER NOT NULL DEFAULT 0,
+                payload TEXT NOT NULL
+            );
+            CREATE TABLE subscriptions (
+                id TEXT PRIMARY KEY,
+                payload TEXT NOT NULL
+            );
+            ",
+        )?;
+        for (id, url) in [
+            ("sub-dup-1", "https://dup1.example.com/sub"),
+            ("sub-dup-2", "https://dup2.example.com/sub"),
+        ] {
+            let sub = SubscriptionGroup {
+                id: id.to_string(),
+                name: "SharedLegacy".to_string(),
+                url: url.to_string(),
+                auto_update_hours: 24,
+                last_updated: None,
+                node_count: 1,
+                group_by: None,
+                group_rule: None,
+                user_agent: None,
+            };
+            conn.execute(
+                "INSERT INTO subscriptions (id, payload) VALUES (?1, ?2)",
+                rusqlite::params![sub.id, serde_json::to_string(&sub)?],
+            )?;
+        }
+        for (idx, nid) in ["n-leg-1", "n-leg-2"].iter().enumerate() {
+            let n = NodeIR::new(
+                *nid,
+                Protocol::Trojan,
+                format!("Legacy-Node-{}", idx + 1),
+                format!("leg{}.example.com", idx + 1),
+                443,
+                "SharedLegacy",
+            );
+            conn.execute(
+                "INSERT INTO nodes (id, group_name, sort_order, payload) VALUES (?1, ?2, ?3, ?4)",
+                rusqlite::params![n.id, n.group, (idx + 1) as i64, serde_json::to_string(&n)?],
+            )?;
+        }
+    }
+
+    let mut store = Store::open(&db_path)?;
+    let incoming = "vless://44444444-4444-4444-4444-444444444444@fresh.example.com:443?security=tls#Fresh-Node";
+
+    // Preview detects legacy same-name ambiguity and blocks commit until disambiguated.
+    let preview = store.preview_subscription_payload("sub-dup-1", incoming, None)?;
+    assert!(preview.requires_legacy_disambiguation);
+    let amb = preview.legacy_ambiguity.as_ref().expect("ambiguity info");
+    assert_eq!(amb.group_name, "SharedLegacy");
+    assert_eq!(amb.unowned_node_count, 2);
+    assert_eq!(amb.candidates.len(), 2);
+
+    let err_commit = store
+        .commit_subscription_preview("sub-dup-1", &preview.preview_token)
+        .expect_err("commit must block until legacy ambiguity is resolved");
+    assert!(err_commit.to_string().contains("LEGACY_SUBSCRIPTION_AMBIGUITY"));
+
+    // Resolve by keeping legacy unowned nodes as a separate manual group.
+    let moved = store.resolve_legacy_subscription_ownership("sub-dup-1", false)?;
+    assert_eq!(moved, 2);
+
+    // Pre-resolution preview token is now invalidated.
+    let stale_after_resolve = store
+        .commit_subscription_preview("sub-dup-1", &preview.preview_token)
+        .expect_err("old preview must be stale after ownership resolution");
+    assert!(stale_after_resolve.to_string().contains("STALE_PREVIEW"));
+
+    // Recalculated preview has no ambiguity and commits cleanly without touching moved manual nodes.
+    let clean_preview = store.preview_subscription_payload("sub-dup-1", incoming, None)?;
+    assert!(!clean_preview.requires_legacy_disambiguation);
+    assert!(clean_preview.legacy_ambiguity.is_none());
+    let committed = store.commit_subscription_preview("sub-dup-1", &clean_preview.preview_token)?;
+    assert_eq!(committed.applied_nodes, 1);
+
+    let all_nodes = store.list_nodes()?;
+    assert_eq!(all_nodes.len(), 3);
+    assert_eq!(
+        all_nodes
+            .iter()
+            .filter(|n| n.subscription_id.is_none() && n.group == "SharedLegacy (Manual)")
+            .count(),
+        2
+    );
+    assert_eq!(store.count_subscription_nodes("sub-dup-1")?, 1);
+    assert_eq!(store.count_subscription_nodes("sub-dup-2")?, 0);
+
+    Ok(())
+}

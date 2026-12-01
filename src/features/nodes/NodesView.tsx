@@ -42,7 +42,11 @@ import type {
   NodeSubGroupMode,
   ProxyChain,
   SimpleRoutingRule,
+  SubscriptionCommitResult,
   SubscriptionGroup,
+  SubscriptionRefreshPreview,
+  SubscriptionUndoInfo,
+  SubscriptionUndoResult,
 } from "../../types";
 import {
   applyGroupOrder,
@@ -69,6 +73,7 @@ import {
 } from "../../utils/nodes";
 import { NodeParamForm } from "./NodeParamForm";
 import { NodeRoutingAssignModal } from "./NodeRoutingAssignModal";
+import { SubscriptionPreviewModal } from "./SubscriptionPreviewModal";
 import { SubscriptionsDialog } from "./SubscriptionsDialog";
 
 const SUBGROUP_PREFS_STORAGE_KEY = "bypax-node-subgroup-prefs-v1";
@@ -146,6 +151,7 @@ interface NodesViewProps {
   nodes: NodeIR[];
   chains: ProxyChain[];
   subscriptions: SubscriptionGroup[];
+  subscriptionUndos: SubscriptionUndoInfo[];
   rules: SimpleRoutingRule[];
   appRules: AppProxyRule[];
   extraPorts: InboundPort[];
@@ -174,7 +180,14 @@ interface NodesViewProps {
     autoUpdateHours?: number,
     userAgent?: string,
   ) => Promise<void>;
-  onRefreshSubscription: (id: string) => Promise<void>;
+  onPreviewSubscriptionRefresh: (id: string) => Promise<SubscriptionRefreshPreview>;
+  onCommitSubscriptionRefresh: (
+    id: string,
+    previewToken: string,
+  ) => Promise<SubscriptionCommitResult>;
+  onCancelSubscriptionPreview: (previewToken: string) => Promise<void>;
+  onUndoSubscriptionRefresh: (id: string) => Promise<SubscriptionUndoResult>;
+  onResolveLegacySubscriptionOwnership: (id: string, claimUnowned: boolean) => Promise<number>;
   onUpdateSubscription: (
     sub: SubscriptionGroup,
     refreshNow?: boolean,
@@ -198,6 +211,7 @@ export function NodesView({
   nodes,
   chains,
   subscriptions,
+  subscriptionUndos,
   rules,
   appRules,
   extraPorts,
@@ -221,7 +235,11 @@ export function NodesView({
   onRunRealDelayTest,
   onImportPayload,
   onImportSubscription,
-  onRefreshSubscription,
+  onPreviewSubscriptionRefresh,
+  onCommitSubscriptionRefresh,
+  onCancelSubscriptionPreview,
+  onUndoSubscriptionRefresh,
+  onResolveLegacySubscriptionOwnership,
   onUpdateSubscription,
   onDeleteSubscription,
   onBatchAssignRouting,
@@ -252,10 +270,17 @@ export function NodesView({
   const [subUa, setSubUa] = useState("");
   const [importing, setImporting] = useState(false);
 
-  // Floating Subscriptions dialog state
+  // Floating Subscriptions dialog + diff preview modal state
   const [showSubs, setShowSubs] = useState(false);
   const [refreshingSubId, setRefreshingSubId] = useState<string | null>(null);
+  const [undoingSubId, setUndoingSubId] = useState<string | null>(null);
   const [failedSubIds, setFailedSubIds] = useState<Set<string>>(new Set());
+  const [activePreview, setActivePreview] = useState<SubscriptionRefreshPreview | null>(null);
+  const [committingPreview, setCommittingPreview] = useState(false);
+  const [recalculatingPreview, setRecalculatingPreview] = useState(false);
+  const [resolvingLegacy, setResolvingLegacy] = useState(false);
+  const [stalePreviewError, setStalePreviewError] = useState<string | null>(null);
+  const [commitPreviewError, setCommitPreviewError] = useState<string | null>(null);
 
   // Multi-select routing assignment modal state
   const [assignTarget, setAssignTarget] = useState<NodesListEntry | null>(null);
@@ -833,8 +858,11 @@ export function NodesView({
 
   const handleSubRefresh = async (id: string) => {
     setRefreshingSubId(id);
+    setStalePreviewError(null);
+    setCommitPreviewError(null);
     try {
-      await onRefreshSubscription(id);
+      const preview = await onPreviewSubscriptionRefresh(id);
+      setActivePreview(preview);
       setFailedSubIds((prev) => {
         const next = new Set(prev);
         next.delete(id);
@@ -844,6 +872,80 @@ export function NodesView({
       setFailedSubIds((prev) => new Set(prev).add(id));
     } finally {
       setRefreshingSubId(null);
+    }
+  };
+
+  const handleClosePreview = () => {
+    const token = activePreview?.previewToken;
+    setActivePreview(null);
+    setStalePreviewError(null);
+    setCommitPreviewError(null);
+    if (token) {
+      void onCancelSubscriptionPreview(token);
+    }
+  };
+
+  const handleConfirmPreview = async () => {
+    if (!activePreview) return;
+    setCommittingPreview(true);
+    setStalePreviewError(null);
+    setCommitPreviewError(null);
+    try {
+      await onCommitSubscriptionRefresh(activePreview.subscriptionId, activePreview.previewToken);
+      setActivePreview(null);
+    } catch (err) {
+      const msg = String(err);
+      if (msg.includes("STALE_PREVIEW")) {
+        setStalePreviewError(msg.replace(/^Error:\s*/i, "").replace(/^STALE_PREVIEW:\s*/i, ""));
+      } else {
+        setCommitPreviewError(msg);
+      }
+    } finally {
+      setCommittingPreview(false);
+    }
+  };
+
+  const handleRecalculatePreview = async () => {
+    if (!activePreview) return;
+    const subId = activePreview.subscriptionId;
+    const oldToken = activePreview.previewToken;
+    setRecalculatingPreview(true);
+    setStalePreviewError(null);
+    setCommitPreviewError(null);
+    try {
+      await onCancelSubscriptionPreview(oldToken);
+      const next = await onPreviewSubscriptionRefresh(subId);
+      setActivePreview(next);
+    } catch (err) {
+      setCommitPreviewError(String(err));
+    } finally {
+      setRecalculatingPreview(false);
+    }
+  };
+
+  const handleResolveLegacyInPreview = async (claimUnowned: boolean) => {
+    if (!activePreview) return;
+    const subId = activePreview.subscriptionId;
+    setResolvingLegacy(true);
+    setStalePreviewError(null);
+    setCommitPreviewError(null);
+    try {
+      await onResolveLegacySubscriptionOwnership(subId, claimUnowned);
+      const next = await onPreviewSubscriptionRefresh(subId);
+      setActivePreview(next);
+    } catch (err) {
+      setCommitPreviewError(String(err));
+    } finally {
+      setResolvingLegacy(false);
+    }
+  };
+
+  const handleSubUndo = async (id: string) => {
+    setUndoingSubId(id);
+    try {
+      await onUndoSubscriptionRefresh(id);
+    } finally {
+      setUndoingSubId(null);
     }
   };
 
@@ -2473,13 +2575,31 @@ export function NodesView({
         open={showSubs}
         dict={dict}
         subscriptions={subscriptions}
+        subscriptionUndos={subscriptionUndos}
         refreshingSubId={refreshingSubId}
+        undoingSubId={undoingSubId}
         failedSubIds={failedSubIds}
         onClose={() => setShowSubs(false)}
         onRefresh={handleSubRefresh}
+        onUndo={handleSubUndo}
         onImport={onImportSubscription}
         onUpdate={handleUpdateSubscriptionWithOrder}
         onDelete={(id, deleteNodes) => onDeleteSubscription(id, deleteNodes)}
+      />
+
+      {/* Subscription Diff Preview Modal */}
+      <SubscriptionPreviewModal
+        preview={activePreview}
+        dict={dict}
+        committing={committingPreview}
+        recalculating={recalculatingPreview}
+        resolvingLegacy={resolvingLegacy}
+        staleError={stalePreviewError}
+        commitError={commitPreviewError}
+        onClose={handleClosePreview}
+        onConfirm={handleConfirmPreview}
+        onRecalculate={handleRecalculatePreview}
+        onResolveLegacy={handleResolveLegacyInPreview}
       />
 
       {/* Floating Drag Ghost Pill for Group Tab Reordering */}

@@ -45,7 +45,11 @@ import type {
   ServiceActionKind,
   SetCaptureModeResult,
   SimpleRoutingRule,
+  SubscriptionCommitResult,
   SubscriptionGroup,
+  SubscriptionRefreshPreview,
+  SubscriptionUndoInfo,
+  SubscriptionUndoResult,
   SyncRuleSetsResult,
   UpdateApplyResult,
 } from "../types";
@@ -90,6 +94,54 @@ export const api = {
       return mockBackend.refreshSubscription(id);
     }
     return invoke<SubscriptionGroup>("refresh_subscription", { id });
+  },
+
+  async previewSubscriptionRefresh(id: string): Promise<SubscriptionRefreshPreview> {
+    if (!isTauriEnv()) {
+      return mockBackend.previewSubscriptionRefresh(id);
+    }
+    return invoke<SubscriptionRefreshPreview>("preview_subscription_refresh", { id });
+  },
+
+  async commitSubscriptionRefresh(
+    id: string,
+    previewToken: string,
+  ): Promise<SubscriptionCommitResult> {
+    if (!isTauriEnv()) {
+      return mockBackend.commitSubscriptionRefresh(id, previewToken);
+    }
+    return invoke<SubscriptionCommitResult>("commit_subscription_refresh", { id, previewToken });
+  },
+
+  async cancelSubscriptionPreview(previewToken: string): Promise<boolean> {
+    if (!isTauriEnv()) {
+      return mockBackend.cancelSubscriptionPreview(previewToken);
+    }
+    return invoke<boolean>("cancel_subscription_preview", { previewToken });
+  },
+
+  async undoSubscriptionRefresh(id: string): Promise<SubscriptionUndoResult> {
+    if (!isTauriEnv()) {
+      return mockBackend.undoSubscriptionRefresh(id);
+    }
+    return invoke<SubscriptionUndoResult>("undo_subscription_refresh", { id });
+  },
+
+  async resolveLegacySubscriptionOwnership(
+    id: string,
+    claimUnowned: boolean,
+  ): Promise<number> {
+    if (!isTauriEnv()) {
+      return mockBackend.resolveLegacySubscriptionOwnership(id, claimUnowned);
+    }
+    return invoke<number>("resolve_legacy_subscription_ownership", { id, claimUnowned });
+  },
+
+  async listSubscriptionUndos(): Promise<SubscriptionUndoInfo[]> {
+    if (!isTauriEnv()) {
+      return mockBackend.listSubscriptionUndos();
+    }
+    return invoke<SubscriptionUndoInfo[]>("list_subscription_undos");
   },
 
   async updateSubscription(

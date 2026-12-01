@@ -7,21 +7,25 @@ import {
   Pencil,
   Plus,
   RefreshCw,
+  RotateCcw,
   Trash2,
 } from "lucide-react";
 import { DraggableDialog } from "../../components/DraggableDialog";
 import type { Dict } from "../../i18n";
-import type { NodeSubGroupMode, SubscriptionGroup } from "../../types";
+import type { NodeSubGroupMode, SubscriptionGroup, SubscriptionUndoInfo } from "../../types";
 import { normalizeSubGroupMode } from "../../utils/nodeGrouping";
 
 interface SubscriptionsDialogProps {
   open: boolean;
   dict: Dict;
   subscriptions: SubscriptionGroup[];
+  subscriptionUndos: SubscriptionUndoInfo[];
   refreshingSubId: string | null;
+  undoingSubId: string | null;
   failedSubIds: Set<string>;
   onClose: () => void;
   onRefresh: (id: string) => Promise<void>;
+  onUndo: (id: string) => Promise<void>;
   onImport: (
     name: string,
     url: string,
@@ -72,10 +76,13 @@ export function SubscriptionsDialog({
   open,
   dict,
   subscriptions,
+  subscriptionUndos,
   refreshingSubId,
+  undoingSubId,
   failedSubIds,
   onClose,
   onRefresh,
+  onUndo,
   onImport,
   onUpdate,
   onDelete,
@@ -306,6 +313,8 @@ export function SubscriptionsDialog({
         ) : (
           subscriptions.map((sub) => {
             const busy = refreshingSubId === sub.id;
+            const undoing = undoingSubId === sub.id;
+            const undoInfo = subscriptionUndos.find((u) => u.subscriptionId === sub.id) ?? null;
             const failed = failedSubIds.has(sub.id);
             const isEditing = editingId === sub.id;
             const isDeleting = deletingId === sub.id;
@@ -356,6 +365,26 @@ export function SubscriptionsDialog({
                   </div>
 
                   <div className="flex shrink-0 items-center gap-1">
+                    {undoInfo && (
+                      <button
+                        type="button"
+                        disabled={undoing || busy}
+                        onClick={() => void onUndo(sub.id)}
+                        title={dict.nodes.subUndoHint.replace(
+                          "{count}",
+                          String(undoInfo.previousNodeCount),
+                        )}
+                        className="ui-btn-secondary h-7 px-2 text-[11.5px]"
+                      >
+                        <RotateCcw
+                          className={`h-3 w-3 text-[var(--text-secondary)] ${
+                            undoing ? "animate-spin" : ""
+                          }`}
+                          strokeWidth={1.6}
+                        />
+                        <span className="hidden sm:inline">{dict.nodes.subUndoBtn}</span>
+                      </button>
+                    )}
                     <button
                       type="button"
                       onClick={() => (isEditing ? setEditingId(null) : startEdit(sub))}
@@ -370,7 +399,7 @@ export function SubscriptionsDialog({
                     </button>
                     <button
                       type="button"
-                      disabled={busy}
+                      disabled={busy || undoing}
                       onClick={() => void onRefresh(sub.id)}
                       className="ui-btn-secondary h-7 px-2 text-[11.5px]"
                     >
