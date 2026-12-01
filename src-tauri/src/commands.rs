@@ -390,40 +390,36 @@ pub async fn import_subscription(
             .await
             .map_err(|e| e.to_string())?;
 
-    let summary = parse_payload(&body, &clean_name).map_err(|e| e.to_string())?;
-    let sub = SubscriptionGroup {
+    let draft_sub = SubscriptionGroup {
         id: format!("sub-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]),
         name: clean_name.clone(),
         url: clean_url,
         auto_update_hours: auto_update_hours.unwrap_or(24),
-        last_updated: Some(chrono::Utc::now().to_rfc3339()),
-        node_count: summary.nodes.len(),
+        last_updated: None,
+        node_count: 0,
         group_by: None,
         group_rule: None,
         user_agent: clean_ua,
     };
 
-    let (had_nodes_before, auto_start_core) = {
+    let (sub, saved_nodes, had_nodes_before, auto_start_core) = {
         let mut store = state
             .store
             .lock()
             .map_err(|_| "store lock poisoned".to_string())?;
         let had_before = !store.list_nodes().map_err(|e| e.to_string())?.is_empty();
-        store
-            .replace_group_nodes(&clean_name, &summary.nodes)
-            .map_err(|e| e.to_string())?;
-        store
-            .upsert_subscription(&sub)
+        let (saved_sub, saved_nodes) = store
+            .apply_subscription_payload(&draft_sub, &body)
             .map_err(|e| e.to_string())?;
         let mut settings = store.load_settings().map_err(|e| e.to_string())?;
         let auto_start = settings.auto_start_core;
         if settings.main_node_id.is_none() {
-            if let Some(first) = summary.nodes.first() {
+            if let Some(first) = saved_nodes.first() {
                 settings.main_node_id = Some(first.id.clone());
                 store.save_settings(&settings).map_err(|e| e.to_string())?;
             }
         }
-        (had_before, auto_start)
+        (saved_sub, saved_nodes, had_before, auto_start)
     };
 
     state.push_log(
@@ -431,16 +427,16 @@ pub async fn import_subscription(
         format!(
             "subscription: synced [{}] ({} nodes via {})",
             clean_name,
-            summary.nodes.len(),
+            saved_nodes.len(),
             via
         ),
     );
-    if !summary.nodes.is_empty() {
+    if !saved_nodes.is_empty() {
         post_import_sync_core(
             &app,
             &state,
             had_nodes_before,
-            summary.nodes.len(),
+            saved_nodes.len(),
             auto_start_core,
         )
         .await;
@@ -475,25 +471,26 @@ pub async fn refresh_subscription(
             .await
             .map_err(|e| e.to_string())?;
 
-    let summary = parse_payload(&body, &existing.name).map_err(|e| e.to_string())?;
-    let updated = SubscriptionGroup {
-        last_updated: Some(chrono::Utc::now().to_rfc3339()),
-        node_count: summary.nodes.len(),
-        ..existing
-    };
-
-    {
+    let updated = {
         let mut store = state
             .store
             .lock()
             .map_err(|_| "store lock poisoned".to_string())?;
-        store
-            .replace_group_nodes(&updated.name, &summary.nodes)
-            .map_err(|e| e.to_string())?;
-        store
-            .upsert_subscription(&updated)
-            .map_err(|e| e.to_string())?;
-    }
+        match store.apply_subscription_payload(&existing, &body) {
+            Ok((next, _)) => next,
+            Err(err) => {
+                let msg = err.to_string();
+                state.push_log(
+                    "WARN",
+                    format!(
+                        "subscription: refresh rejected for [{}] ({})",
+                        existing.name, msg
+                    ),
+                );
+                return Err(msg);
+            }
+        }
+    };
 
     state.push_log(
         "INFO",
@@ -552,23 +549,14 @@ pub async fn update_subscription(
             .find(|s| s.id == sub.id)
             .cloned()
             .ok_or_else(|| "Subscription not found".to_string())?;
-        if all_subs
-            .iter()
-            .any(|s| s.id != sub.id && s.name.eq_ignore_ascii_case(&clean_name))
-        {
-            return Err("Another subscription already uses this name".to_string());
-        }
         if existing.name != clean_name {
             store
-                .rename_node_group(&existing.name, &clean_name)
+                .rename_subscription_group(&existing.id, &clean_name)
                 .map_err(|e| e.to_string())?;
         }
         let actual_count = store
-            .list_nodes()
-            .map_err(|e| e.to_string())?
-            .iter()
-            .filter(|n| n.group == clean_name)
-            .count();
+            .count_subscription_nodes(&existing.id)
+            .map_err(|e| e.to_string())?;
         let next = SubscriptionGroup {
             id: existing.id,
             name: clean_name.clone(),
@@ -593,21 +581,27 @@ pub async fn update_subscription(
             fetch_text_via_channels(&updated.url, proxy_port, Some(&effective_ua), None, 20)
                 .await
                 .map_err(|e| e.to_string())?;
-        let summary = parse_payload(&body, &updated.name).map_err(|e| e.to_string())?;
-        updated.last_updated = Some(chrono::Utc::now().to_rfc3339());
-        updated.node_count = summary.nodes.len();
-        {
+        updated = {
             let mut store = state
                 .store
                 .lock()
                 .map_err(|_| "store lock poisoned".to_string())?;
-            store
-                .replace_group_nodes(&updated.name, &summary.nodes)
-                .map_err(|e| e.to_string())?;
-            store
-                .upsert_subscription(&updated)
-                .map_err(|e| e.to_string())?;
-        }
+            match store.apply_subscription_payload(&updated, &body) {
+                Ok((next, _)) => next,
+                Err(err) => {
+                    let msg = err.to_string();
+                    state.push_log(
+                        "WARN",
+                        format!(
+                            "subscription: save-and-refresh rejected for [{}] ({})",
+                            updated.name, msg
+                        ),
+                    );
+                    notify_sync(&app);
+                    return Err(msg);
+                }
+            }
+        };
         state.push_log(
             "INFO",
             format!(
@@ -640,25 +634,17 @@ pub async fn delete_subscription(
             .store
             .lock()
             .map_err(|_| "store lock poisoned".to_string())?;
-        let sub_name = store
-            .list_subscriptions()
-            .map_err(|e| e.to_string())?
-            .into_iter()
-            .find(|s| s.id == id)
-            .map(|s| s.name);
         store.delete_subscription(&id).map_err(|e| e.to_string())?;
         if delete_nodes.unwrap_or(false) {
-            if let Some(name) = sub_name {
-                removed_nodes = store
-                    .delete_group_nodes(&name)
-                    .map_err(|e| e.to_string())?;
-                let remaining = store.list_nodes().map_err(|e| e.to_string())?;
-                let mut settings = store.load_settings().map_err(|e| e.to_string())?;
-                if let Some(ref mid) = settings.main_node_id {
-                    if !mid.starts_with("chain:") && !remaining.iter().any(|n| n.id == *mid) {
-                        settings.main_node_id = remaining.first().map(|n| n.id.clone());
-                        store.save_settings(&settings).map_err(|e| e.to_string())?;
-                    }
+            removed_nodes = store
+                .delete_subscription_nodes(&id)
+                .map_err(|e| e.to_string())?;
+            let remaining = store.list_nodes().map_err(|e| e.to_string())?;
+            let mut settings = store.load_settings().map_err(|e| e.to_string())?;
+            if let Some(ref mid) = settings.main_node_id {
+                if !mid.starts_with("chain:") && !remaining.iter().any(|n| n.id == *mid) {
+                    settings.main_node_id = remaining.first().map(|n| n.id.clone());
+                    store.save_settings(&settings).map_err(|e| e.to_string())?;
                 }
             }
         }

@@ -3,7 +3,7 @@ use crate::model::{
     NetworkSnapshot, NodeIR, PlatformTrafficStat, ProxyChain, RulePresetSpec, SimpleRoutingRule,
     SubscriptionGroup,
 };
-use anyhow::{Context, Result};
+use anyhow::{anyhow, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -502,6 +502,7 @@ impl Store {
             CREATE TABLE IF NOT EXISTS nodes (
                 id TEXT PRIMARY KEY,
                 group_name TEXT NOT NULL,
+                subscription_id TEXT,
                 sort_order INTEGER NOT NULL DEFAULT 0,
                 payload TEXT NOT NULL
             );
@@ -566,6 +567,65 @@ impl Store {
             CREATE INDEX IF NOT EXISTS idx_conn_history_platform ON connection_history(platform);
             ",
         )?;
+        self.migrate_nodes_subscription_id()?;
+        Ok(())
+    }
+
+    fn migrate_nodes_subscription_id(&self) -> Result<()> {
+        let mut has_sub_col = false;
+        {
+            let mut stmt = self.conn.prepare("PRAGMA table_info(nodes)")?;
+            let cols = stmt.query_map([], |r| r.get::<_, String>(1))?;
+            for col in cols {
+                if col? == "subscription_id" {
+                    has_sub_col = true;
+                    break;
+                }
+            }
+        }
+        if !has_sub_col {
+            self.conn
+                .execute("ALTER TABLE nodes ADD COLUMN subscription_id TEXT", [])?;
+        }
+        self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_nodes_subscription_id ON nodes(subscription_id)",
+            [],
+        )?;
+
+        // Backfill legacy rows keyed only by group_name when the subscription name is unique.
+        let subs = self.list_subscriptions()?;
+        let mut name_counts: HashMap<String, usize> = HashMap::new();
+        for s in &subs {
+            *name_counts.entry(s.name.clone()).or_insert(0) += 1;
+        }
+        for sub in subs {
+            if name_counts.get(&sub.name).copied() != Some(1) {
+                continue;
+            }
+            let legacy_rows: Vec<(String, String)> = {
+                let mut stmt = self.conn.prepare(
+                    "SELECT id, payload FROM nodes WHERE subscription_id IS NULL AND group_name = ?1",
+                )?;
+                let mapped = stmt.query_map(params![sub.name], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })?;
+                let mut list = Vec::new();
+                for row in mapped {
+                    list.push(row?);
+                }
+                list
+            };
+            for (id, raw) in legacy_rows {
+                if let Ok(mut node) = serde_json::from_str::<NodeIR>(&raw) {
+                    node.subscription_id = Some(sub.id.clone());
+                    let payload = serde_json::to_string(&node)?;
+                    self.conn.execute(
+                        "UPDATE nodes SET subscription_id = ?2, payload = ?3 WHERE id = ?1",
+                        params![id, sub.id, payload],
+                    )?;
+                }
+            }
+        }
         Ok(())
     }
 
@@ -657,13 +717,19 @@ impl Store {
     }
 
     pub fn list_nodes(&self) -> Result<Vec<NodeIR>> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT payload FROM nodes ORDER BY sort_order ASC, rowid ASC")?;
-        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        let mut stmt = self.conn.prepare(
+            "SELECT subscription_id, payload FROM nodes ORDER BY sort_order ASC, rowid ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((r.get::<_, Option<String>>(0)?, r.get::<_, String>(1)?))
+        })?;
         let mut out = Vec::new();
         for row in rows {
-            if let Ok(mut node) = serde_json::from_str::<NodeIR>(&row?) {
+            let (col_sub_id, raw) = row?;
+            if let Ok(mut node) = serde_json::from_str::<NodeIR>(&raw) {
+                if node.subscription_id.is_none() && col_sub_id.is_some() {
+                    node.subscription_id = col_sub_id;
+                }
                 if node.region == "OTHER" || node.region.is_empty() {
                     node.region = crate::model::infer_region(&node.remark, &node.server);
                 }
@@ -683,33 +749,26 @@ impl Store {
         for (i, node) in nodes.iter().enumerate() {
             let payload = serde_json::to_string(node)?;
             tx.execute(
-                "INSERT INTO nodes (id, group_name, sort_order, payload) VALUES (?1, ?2, ?3, ?4)
-                 ON CONFLICT(id) DO UPDATE SET group_name = excluded.group_name, payload = excluded.payload",
-                params![node.id, node.group, max_order + (i as i64) + 1, payload],
+                "INSERT INTO nodes (id, group_name, subscription_id, sort_order, payload)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(id) DO UPDATE SET
+                     group_name = excluded.group_name,
+                     subscription_id = excluded.subscription_id,
+                     payload = excluded.payload",
+                params![
+                    node.id,
+                    node.group,
+                    node.subscription_id,
+                    max_order + (i as i64) + 1,
+                    payload
+                ],
             )?;
         }
         tx.commit()?;
         Ok(())
     }
 
-    pub fn replace_group_nodes(&mut self, group_name: &str, nodes: &[NodeIR]) -> Result<()> {
-        let tx = self.conn.transaction()?;
-        let existing_nodes: Vec<NodeIR> = {
-            let mut stmt = tx.prepare(
-                "SELECT payload FROM nodes WHERE group_name = ?1 ORDER BY sort_order ASC, rowid ASC",
-            )?;
-            let rows = stmt.query_map(params![group_name], |r| r.get::<_, String>(0))?;
-            let mut list = Vec::new();
-            for row in rows {
-                if let Ok(n) = serde_json::from_str::<NodeIR>(&row?) {
-                    list.push(n);
-                }
-            }
-            list
-        };
-
-        // Preserve stable node IDs (and cached latency) across subscription refreshes so
-        // Proxy Chains, pinned routing rules, App Proxy rules, and Main Exit never break.
+    fn preserve_node_identities(existing_nodes: &[NodeIR], incoming_nodes: &[NodeIR]) -> Vec<NodeIR> {
         type NodeIdentityKey = (String, String, u16, String);
         type PreservedNodeMeta = (String, Option<i32>);
         let mut exact_map: HashMap<NodeIdentityKey, Vec<PreservedNodeMeta>> = HashMap::new();
@@ -731,8 +790,8 @@ impl Store {
         }
 
         let mut used_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
-        let mut preserved_nodes: Vec<NodeIR> = Vec::with_capacity(nodes.len());
-        for incoming in nodes {
+        let mut preserved_nodes: Vec<NodeIR> = Vec::with_capacity(incoming_nodes.len());
+        for incoming in incoming_nodes {
             let mut node = incoming.clone();
             let exact_key = (
                 node.protocol.as_singbox_type().to_string(),
@@ -767,6 +826,235 @@ impl Store {
             }
             preserved_nodes.push(node);
         }
+        preserved_nodes
+    }
+
+    /// Replaces all nodes belonging to `subscription_id` without ever touching nodes from
+    /// sibling subscriptions (even when two subscriptions share the exact same display name).
+    pub fn replace_subscription_nodes(
+        &mut self,
+        subscription_id: &str,
+        group_name: &str,
+        nodes: &[NodeIR],
+    ) -> Result<Vec<NodeIR>> {
+        let sub_id = subscription_id.trim();
+        if sub_id.is_empty() {
+            return Err(anyhow!("subscription_id cannot be empty"));
+        }
+        let clean_group = if group_name.trim().is_empty() {
+            "Subscription"
+        } else {
+            group_name.trim()
+        };
+
+        let tx = self.conn.transaction()?;
+        let existing_nodes: Vec<NodeIR> = {
+            let mut stmt = tx.prepare(
+                "SELECT payload FROM nodes WHERE subscription_id = ?1 ORDER BY sort_order ASC, rowid ASC",
+            )?;
+            let rows = stmt.query_map(params![sub_id], |r| r.get::<_, String>(0))?;
+            let mut list = Vec::new();
+            for row in rows {
+                if let Ok(n) = serde_json::from_str::<NodeIR>(&row?) {
+                    list.push(n);
+                }
+            }
+            list
+        };
+
+        let mut preserved_nodes = Self::preserve_node_identities(&existing_nodes, nodes);
+        for node in &mut preserved_nodes {
+            node.subscription_id = Some(sub_id.to_string());
+            node.group = clean_group.to_string();
+        }
+
+        tx.execute(
+            "DELETE FROM nodes WHERE subscription_id = ?1",
+            params![sub_id],
+        )?;
+        let max_order: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(sort_order), 0) FROM nodes",
+            [],
+            |r| r.get(0),
+        )?;
+        for (i, node) in preserved_nodes.iter().enumerate() {
+            let payload = serde_json::to_string(node)?;
+            tx.execute(
+                "INSERT INTO nodes (id, group_name, subscription_id, sort_order, payload)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    node.id,
+                    node.group,
+                    node.subscription_id,
+                    max_order + (i as i64) + 1,
+                    payload
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Ok(preserved_nodes)
+    }
+
+    /// Renames the display `group_name` ONLY for nodes belonging to `subscription_id`.
+    pub fn rename_subscription_group(
+        &mut self,
+        subscription_id: &str,
+        new_group: &str,
+    ) -> Result<usize> {
+        let sub_id = subscription_id.trim();
+        let new_clean = new_group.trim();
+        if sub_id.is_empty() || new_clean.is_empty() {
+            return Ok(0);
+        }
+        let tx = self.conn.transaction()?;
+        let rows: Vec<(String, String)> = {
+            let mut stmt = tx.prepare(
+                "SELECT id, payload FROM nodes WHERE subscription_id = ?1 ORDER BY sort_order ASC, rowid ASC",
+            )?;
+            let mapped = stmt.query_map(params![sub_id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?;
+            let mut list = Vec::new();
+            for row in mapped {
+                list.push(row?);
+            }
+            list
+        };
+        let mut updated = 0usize;
+        for (id, raw) in rows {
+            if let Ok(mut node) = serde_json::from_str::<NodeIR>(&raw) {
+                node.group = new_clean.to_string();
+                node.subscription_id = Some(sub_id.to_string());
+                let payload = serde_json::to_string(&node)?;
+                tx.execute(
+                    "UPDATE nodes SET group_name = ?2, payload = ?3 WHERE id = ?1",
+                    params![id, new_clean, payload],
+                )?;
+                updated += 1;
+            }
+        }
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    /// Deletes ONLY nodes belonging to `subscription_id`, preserving sibling subscriptions
+    /// that may share the same display group name.
+    pub fn delete_subscription_nodes(&self, subscription_id: &str) -> Result<usize> {
+        let sub_id = subscription_id.trim();
+        if sub_id.is_empty() {
+            return Ok(0);
+        }
+        let changed = self.conn.execute(
+            "DELETE FROM nodes WHERE subscription_id = ?1",
+            params![sub_id],
+        )?;
+        Ok(changed)
+    }
+
+    /// Validates a fetched subscription response with the shared non-empty/valid-node
+    /// rules and atomically replaces only the target subscription's nodes. On empty,
+    /// maintenance HTML, or expiry-notice responses, returns an explicit error while
+    /// preserving all previous nodes and subscription metadata untouched.
+    pub fn apply_subscription_payload(
+        &mut self,
+        sub: &SubscriptionGroup,
+        raw_body: &str,
+    ) -> Result<(SubscriptionGroup, Vec<NodeIR>)> {
+        let summary = crate::parser::parse_subscription_payload(raw_body, &sub.name)?;
+        let clean_group = if sub.name.trim().is_empty() {
+            "Subscription"
+        } else {
+            sub.name.trim()
+        };
+
+        let tx = self.conn.transaction()?;
+        let existing_nodes: Vec<NodeIR> = {
+            let mut stmt = tx.prepare(
+                "SELECT payload FROM nodes WHERE subscription_id = ?1 ORDER BY sort_order ASC, rowid ASC",
+            )?;
+            let rows = stmt.query_map(params![sub.id], |r| r.get::<_, String>(0))?;
+            let mut list = Vec::new();
+            for row in rows {
+                if let Ok(n) = serde_json::from_str::<NodeIR>(&row?) {
+                    list.push(n);
+                }
+            }
+            list
+        };
+
+        let mut preserved_nodes = Self::preserve_node_identities(&existing_nodes, &summary.nodes);
+        for node in &mut preserved_nodes {
+            node.subscription_id = Some(sub.id.clone());
+            node.group = clean_group.to_string();
+        }
+
+        tx.execute(
+            "DELETE FROM nodes WHERE subscription_id = ?1",
+            params![sub.id],
+        )?;
+        let max_order: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(sort_order), 0) FROM nodes",
+            [],
+            |r| r.get(0),
+        )?;
+        for (i, node) in preserved_nodes.iter().enumerate() {
+            let payload = serde_json::to_string(node)?;
+            tx.execute(
+                "INSERT INTO nodes (id, group_name, subscription_id, sort_order, payload)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    node.id,
+                    node.group,
+                    node.subscription_id,
+                    max_order + (i as i64) + 1,
+                    payload
+                ],
+            )?;
+        }
+
+        let mut updated = sub.clone();
+        updated.last_updated = Some(chrono::Utc::now().to_rfc3339());
+        updated.node_count = preserved_nodes.len();
+        let sub_json = serde_json::to_string(&updated)?;
+        tx.execute(
+            "INSERT INTO subscriptions (id, payload) VALUES (?1, ?2)
+             ON CONFLICT(id) DO UPDATE SET payload = excluded.payload",
+            params![updated.id, sub_json],
+        )?;
+        tx.commit()?;
+        Ok((updated, preserved_nodes))
+    }
+
+    pub fn count_subscription_nodes(&self, subscription_id: &str) -> Result<usize> {
+        let sub_id = subscription_id.trim();
+        if sub_id.is_empty() {
+            return Ok(0);
+        }
+        let count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM nodes WHERE subscription_id = ?1",
+            params![sub_id],
+            |r| r.get(0),
+        )?;
+        Ok(count.max(0) as usize)
+    }
+
+    pub fn replace_group_nodes(&mut self, group_name: &str, nodes: &[NodeIR]) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        let existing_nodes: Vec<NodeIR> = {
+            let mut stmt = tx.prepare(
+                "SELECT payload FROM nodes WHERE group_name = ?1 ORDER BY sort_order ASC, rowid ASC",
+            )?;
+            let rows = stmt.query_map(params![group_name], |r| r.get::<_, String>(0))?;
+            let mut list = Vec::new();
+            for row in rows {
+                if let Ok(n) = serde_json::from_str::<NodeIR>(&row?) {
+                    list.push(n);
+                }
+            }
+            list
+        };
+
+        let preserved_nodes = Self::preserve_node_identities(&existing_nodes, nodes);
 
         tx.execute("DELETE FROM nodes WHERE group_name = ?1", params![group_name])?;
         let max_order: i64 = tx.query_row(
@@ -777,8 +1065,15 @@ impl Store {
         for (i, node) in preserved_nodes.iter().enumerate() {
             let payload = serde_json::to_string(node)?;
             tx.execute(
-                "INSERT INTO nodes (id, group_name, sort_order, payload) VALUES (?1, ?2, ?3, ?4)",
-                params![node.id, node.group, max_order + (i as i64) + 1, payload],
+                "INSERT INTO nodes (id, group_name, subscription_id, sort_order, payload)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    node.id,
+                    node.group,
+                    node.subscription_id,
+                    max_order + (i as i64) + 1,
+                    payload
+                ],
             )?;
         }
         tx.commit()?;

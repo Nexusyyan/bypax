@@ -2684,3 +2684,342 @@ fn test_netguard_macos_partial_restore_retains_failed_service_then_clears_on_ret
         .iter()
         .all(|args| args.get(1).map(|s| s.as_str()) == Some("USB 10/100/1000 LAN")));
 }
+
+#[test]
+fn test_subscription_refresh_rejects_maintenance_html_and_expiry_notice_preserving_nodes() -> Result<()>
+{
+    use base64::engine::general_purpose::STANDARD;
+    use base64::Engine;
+    use bypax_core::model::SubscriptionGroup;
+    use bypax_core::parser::parse_subscription_payload;
+
+    let tmp = tempfile::tempdir()?;
+    let mut store = Store::open(&tmp.path().join("sub-validate.db"))?;
+
+    let initial_payload = [
+        "vless://11111111-1111-1111-1111-111111111111@jp1.example.com:443?security=tls#JP-Node-1",
+        "trojan://pass123@us1.example.com:443?sni=us1.example.com#US-Node-2",
+    ]
+    .join("\n");
+
+    let sub = SubscriptionGroup {
+        id: "sub-alpha".to_string(),
+        name: "AlphaSub".to_string(),
+        url: "https://sub.example.com/alpha".to_string(),
+        auto_update_hours: 24,
+        last_updated: None,
+        node_count: 0,
+        group_by: None,
+        group_rule: None,
+        user_agent: None,
+    };
+
+    let (synced_sub, initial_nodes) = store.apply_subscription_payload(&sub, &initial_payload)?;
+    assert_eq!(synced_sub.node_count, 2);
+    assert_eq!(initial_nodes.len(), 2);
+    let original_ids: Vec<String> = initial_nodes.iter().map(|n| n.id.clone()).collect();
+    let original_updated = synced_sub.last_updated.clone();
+
+    // 1. Maintenance HTML page (even containing an https:// status link) MUST be rejected.
+    let maintenance_html = r#"<!DOCTYPE html>
+<html>
+<head><title>503 Service Under Maintenance</title></head>
+<body>
+<h1>Scheduled Maintenance</h1>
+<p>Please check back later.</p>
+https://status.example.com/maintenance
+</body>
+</html>"#;
+    assert!(parse_subscription_payload(maintenance_html, &synced_sub.name).is_err());
+    assert!(store
+        .apply_subscription_payload(&synced_sub, maintenance_html)
+        .is_err());
+
+    // Base64-encoded maintenance HTML MUST also be rejected.
+    let b64_html = STANDARD.encode(maintenance_html.as_bytes());
+    assert!(store
+        .apply_subscription_payload(&synced_sub, &b64_html)
+        .is_err());
+
+    // 2. Expiry notices (plain text with bare root/path/query renewal URLs, JSON error,
+    // and empty body) MUST be rejected without wiping existing nodes.
+    for bad_payload in [
+        "Your subscription has expired on 2026-11-30.\nPlease renew at:\nhttps://billing.example.com/renew",
+        "Your subscription has expired.\nhttps://billing.example.com",
+        "https://billing.example.com",
+        "https://billing.example.com/",
+        "https://billing.example.com/?renew=1",
+        "http://status.example.com",
+        "https://billing.example.com/#",
+        r#"{"error":"subscription expired","code":403}"#,
+        "   \n\t  ",
+    ] {
+        assert!(
+            parse_subscription_payload(bad_payload, &synced_sub.name).is_err(),
+            "payload must be rejected as non-node response: {bad_payload}"
+        );
+        assert!(
+            store
+                .apply_subscription_payload(&synced_sub, bad_payload)
+                .is_err(),
+            "store refresh must reject payload: {bad_payload}"
+        );
+    }
+    let b64_bare_url = STANDARD.encode(b"https://billing.example.com/?renew=1");
+    assert!(store
+        .apply_subscription_payload(&synced_sub, &b64_bare_url)
+        .is_err());
+
+    // Valid HTTP(S) proxy URIs with explicit markers (credentials, port, or `#remark`)
+    // MUST still be accepted by `parse_subscription_payload`.
+    for valid_http_uri in [
+        "https://proxy.example.com#HTTPS-Default443",
+        "https://user:pass@proxy.example.com",
+        "https://proxy.example.com:8443",
+    ] {
+        let parsed = parse_subscription_payload(valid_http_uri, "HttpProxyTest")
+            .unwrap_or_else(|e| panic!("valid HTTP(S) proxy URI rejected ({valid_http_uri}): {e}"));
+        assert_eq!(parsed.nodes.len(), 1);
+    }
+
+    // Existing nodes and subscription metadata MUST remain completely intact.
+    let preserved_nodes = store.list_nodes()?;
+    assert_eq!(preserved_nodes.len(), 2);
+    assert_eq!(
+        preserved_nodes.iter().map(|n| n.id.clone()).collect::<Vec<_>>(),
+        original_ids
+    );
+    let preserved_sub = store
+        .list_subscriptions()?
+        .into_iter()
+        .find(|s| s.id == "sub-alpha")
+        .expect("sub exists");
+    assert_eq!(preserved_sub.node_count, 2);
+    assert_eq!(preserved_sub.last_updated, original_updated);
+
+    // 3. Valid Base64 subscription payload succeeds and preserves stable IDs for matching nodes.
+    let valid_raw = [
+        "vless://11111111-1111-1111-1111-111111111111@jp1.example.com:443?security=tls#JP-Node-1",
+        "trojan://pass123@us1.example.com:443?sni=us1.example.com#US-Node-2",
+        "hysteria2://hy2pass@sg1.example.com:8443?sni=sg1.example.com#SG-Node-3",
+    ]
+    .join("\n");
+    let valid_b64 = STANDARD.encode(valid_raw.as_bytes());
+    let (refreshed_sub, refreshed_nodes) =
+        store.apply_subscription_payload(&synced_sub, &valid_b64)?;
+    assert_eq!(refreshed_sub.node_count, 3);
+    assert_eq!(refreshed_nodes.len(), 3);
+    assert_eq!(refreshed_nodes[0].id, original_ids[0]);
+    assert_eq!(refreshed_nodes[1].id, original_ids[1]);
+    assert_eq!(store.list_nodes()?.len(), 3);
+
+    Ok(())
+}
+
+#[test]
+fn test_same_name_subscriptions_isolated_across_import_refresh_rename_and_delete() -> Result<()> {
+    use bypax_core::model::SubscriptionGroup;
+
+    let tmp = tempfile::tempdir()?;
+    let mut store = Store::open(&tmp.path().join("same-name-subs.db"))?;
+
+    let sub_a = SubscriptionGroup {
+        id: "sub-a".to_string(),
+        name: "SameName".to_string(),
+        url: "https://provider-a.example.com/sub".to_string(),
+        auto_update_hours: 24,
+        last_updated: None,
+        node_count: 0,
+        group_by: None,
+        group_rule: None,
+        user_agent: None,
+    };
+    let sub_b = SubscriptionGroup {
+        id: "sub-b".to_string(),
+        name: "SameName".to_string(),
+        url: "https://provider-b.example.com/sub".to_string(),
+        auto_update_hours: 24,
+        last_updated: None,
+        node_count: 0,
+        group_by: None,
+        group_rule: None,
+        user_agent: None,
+    };
+
+    // 1. Same-name import: both subscriptions coexist without clobbering each other's nodes.
+    let payload_a1 = "vless://11111111-1111-1111-1111-111111111111@a1.example.com:443?security=tls#ProviderA-JP";
+    let payload_b1 = "trojan://passb@b1.example.com:443?sni=b1.example.com#ProviderB-US";
+
+    let (sub_a, mut nodes_a) = store.apply_subscription_payload(&sub_a, payload_a1)?;
+    let (sub_b, nodes_b) = store.apply_subscription_payload(&sub_b, payload_b1)?;
+    assert_eq!(sub_a.node_count, 1);
+    assert_eq!(sub_b.node_count, 1);
+    assert_eq!(nodes_a[0].subscription_id.as_deref(), Some("sub-a"));
+    assert_eq!(nodes_b[0].subscription_id.as_deref(), Some("sub-b"));
+    assert_eq!(store.list_nodes()?.len(), 2);
+
+    // Record cached latency on sub-a's node to confirm refresh preserves ID + latency strictly within sub-a.
+    nodes_a[0].real_delay_ms = Some(55);
+    store.upsert_nodes(&nodes_a)?;
+
+    // 2. Refresh sub-a: updates ONLY sub-a; sub-b remains untouched.
+    let payload_a2 = [
+        "vless://11111111-1111-1111-1111-111111111111@a1.example.com:443?security=tls#ProviderA-JP",
+        "hysteria2://hy2a@a2.example.com:8443?sni=a2.example.com#ProviderA-SG",
+    ]
+    .join("\n");
+    let (sub_a, refreshed_a) = store.apply_subscription_payload(&sub_a, &payload_a2)?;
+    assert_eq!(sub_a.node_count, 2);
+    assert_eq!(refreshed_a[0].id, nodes_a[0].id);
+    assert_eq!(refreshed_a[0].real_delay_ms, Some(55));
+    assert_eq!(store.count_subscription_nodes("sub-a")?, 2);
+    assert_eq!(store.count_subscription_nodes("sub-b")?, 1);
+    let all_after_refresh = store.list_nodes()?;
+    assert_eq!(all_after_refresh.len(), 3);
+    assert!(all_after_refresh
+        .iter()
+        .any(|n| n.id == nodes_b[0].id && n.remark == "ProviderB-US"));
+
+    // 3. Rename sub-a: updates group name ONLY on sub-a's nodes; sub-b keeps "SameName".
+    let renamed_count = store.rename_subscription_group("sub-a", "ProviderA-Renamed")?;
+    assert_eq!(renamed_count, 2);
+    let after_rename = store.list_nodes()?;
+    assert_eq!(
+        after_rename
+            .iter()
+            .filter(|n| n.subscription_id.as_deref() == Some("sub-a"))
+            .filter(|n| n.group == "ProviderA-Renamed")
+            .count(),
+        2
+    );
+    assert_eq!(
+        after_rename
+            .iter()
+            .filter(|n| n.subscription_id.as_deref() == Some("sub-b"))
+            .filter(|n| n.group == "SameName")
+            .count(),
+        1
+    );
+
+    // 4. Delete-with-nodes on two same-name subscriptions: deleting sub-c never deletes sub-b's nodes.
+    let sub_c = SubscriptionGroup {
+        id: "sub-c".to_string(),
+        name: "SameName".to_string(),
+        url: "https://provider-c.example.com/sub".to_string(),
+        auto_update_hours: 24,
+        last_updated: None,
+        node_count: 0,
+        group_by: None,
+        group_rule: None,
+        user_agent: None,
+    };
+    let payload_c = "trojan://passc@c1.example.com:443?sni=c1.example.com#ProviderC-UK";
+    let (_sub_c, nodes_c) = store.apply_subscription_payload(&sub_c, payload_c)?;
+    assert_eq!(store.count_subscription_nodes("sub-c")?, 1);
+    assert_eq!(store.count_subscription_nodes("sub-b")?, 1);
+
+    store.delete_subscription("sub-c")?;
+    let deleted_c = store.delete_subscription_nodes("sub-c")?;
+    assert_eq!(deleted_c, 1);
+
+    let remaining = store.list_nodes()?;
+    assert!(!remaining.iter().any(|n| n.id == nodes_c[0].id));
+    assert!(remaining
+        .iter()
+        .any(|n| n.id == nodes_b[0].id && n.group == "SameName"));
+    assert_eq!(store.count_subscription_nodes("sub-b")?, 1);
+    assert_eq!(store.count_subscription_nodes("sub-a")?, 2);
+
+    Ok(())
+}
+
+#[test]
+fn test_legacy_sqlite_schema_migrates_subscription_id_smoothly() -> Result<()> {
+    use bypax_core::model::SubscriptionGroup;
+
+    let tmp = tempfile::tempdir()?;
+    let db_path = tmp.path().join("legacy-v1.db");
+
+    // Seed a legacy DB using the old 4-column `nodes` table (without `subscription_id`).
+    {
+        let conn = rusqlite::Connection::open(&db_path)?;
+        conn.execute_batch(
+            "
+            CREATE TABLE nodes (
+                id TEXT PRIMARY KEY,
+                group_name TEXT NOT NULL,
+                sort_order INTEGER NOT NULL DEFAULT 0,
+                payload TEXT NOT NULL
+            );
+            CREATE TABLE subscriptions (
+                id TEXT PRIMARY KEY,
+                payload TEXT NOT NULL
+            );
+            ",
+        )?;
+        let legacy_sub = SubscriptionGroup {
+            id: "sub-legacy-1".to_string(),
+            name: "LegacyAirport".to_string(),
+            url: "https://legacy.example.com/sub".to_string(),
+            auto_update_hours: 12,
+            last_updated: None,
+            node_count: 1,
+            group_by: None,
+            group_rule: None,
+            user_agent: None,
+        };
+        conn.execute(
+            "INSERT INTO subscriptions (id, payload) VALUES (?1, ?2)",
+            rusqlite::params![legacy_sub.id, serde_json::to_string(&legacy_sub)?],
+        )?;
+        let legacy_node = NodeIR::new(
+            "n-legacy-1",
+            Protocol::Trojan,
+            "Legacy-HK-01",
+            "hk.legacy.example",
+            443,
+            "LegacyAirport",
+        );
+        let manual_node = NodeIR::new(
+            "n-manual-1",
+            Protocol::Http,
+            "Manual-Office",
+            "198.51.100.5",
+            8080,
+            "Manual",
+        );
+        conn.execute(
+            "INSERT INTO nodes (id, group_name, sort_order, payload) VALUES (?1, ?2, 1, ?3)",
+            rusqlite::params![
+                legacy_node.id,
+                legacy_node.group,
+                serde_json::to_string(&legacy_node)?
+            ],
+        )?;
+        conn.execute(
+            "INSERT INTO nodes (id, group_name, sort_order, payload) VALUES (?1, ?2, 2, ?3)",
+            rusqlite::params![
+                manual_node.id,
+                manual_node.group,
+                serde_json::to_string(&manual_node)?
+            ],
+        )?;
+    }
+
+    // Opening with Store::open must migrate schema and backfill `subscription_id` seamlessly.
+    let store = Store::open(&db_path)?;
+    let nodes = store.list_nodes()?;
+    let migrated = nodes.iter().find(|n| n.id == "n-legacy-1").unwrap();
+    let manual = nodes.iter().find(|n| n.id == "n-manual-1").unwrap();
+    assert_eq!(migrated.subscription_id.as_deref(), Some("sub-legacy-1"));
+    assert_eq!(manual.subscription_id, None);
+
+    // Subsequent delete-with-nodes on the migrated subscription removes ONLY its node.
+    let deleted = store.delete_subscription_nodes("sub-legacy-1")?;
+    assert_eq!(deleted, 1);
+    let remaining = store.list_nodes()?;
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].id, "n-manual-1");
+
+    Ok(())
+}

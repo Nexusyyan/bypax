@@ -2,8 +2,8 @@ pub mod clash_yaml;
 pub mod singbox_json;
 pub mod uri;
 
-use crate::model::NodeIR;
-use anyhow::Result;
+use crate::model::{NodeIR, Protocol};
+use anyhow::{anyhow, Result};
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -69,6 +69,119 @@ pub fn parse_payload(raw: &str, default_group: &str) -> Result<ImportSummary> {
     }
 
     Ok(direct)
+}
+
+fn looks_like_html_document(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("<!doctype html")
+        || lower.starts_with("<html")
+        || lower.starts_with("<head")
+        || lower.starts_with("<body")
+    {
+        return true;
+    }
+    lower.starts_with('<')
+        && (lower.contains("</html>")
+            || lower.contains("</body>")
+            || lower.contains("</head>")
+            || lower.contains("</title>"))
+}
+
+fn is_bare_web_url_without_proxy_markers(node: &NodeIR) -> bool {
+    if node.protocol != Protocol::Http || node.username.is_some() || node.password.is_some() {
+        return false;
+    }
+    let Some(ref raw) = node.raw_uri else {
+        return false;
+    };
+    let lower = raw.trim().to_ascii_lowercase();
+    let rest = if let Some(r) = lower.strip_prefix("https://") {
+        r
+    } else if let Some(r) = lower.strip_prefix("http://") {
+        r
+    } else {
+        return false;
+    };
+    // Explicit non-empty `#remark` fragment indicates a deliberately crafted proxy share URI.
+    if rest
+        .split_once('#')
+        .is_some_and(|(_, frag)| !frag.trim().is_empty())
+    {
+        return false;
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let has_explicit_port = if let Some(after_bracket) = authority.strip_prefix('[') {
+        after_bracket.contains("]:")
+    } else {
+        authority.contains(':')
+    };
+    if has_explicit_port {
+        return false;
+    }
+    // Any unauthenticated http(s):// URI without credentials, an explicit port, or a
+    // `#remark` fragment is indistinguishable from an ordinary web URL (such as a billing
+    // or maintenance link) and must not be accepted as a proxy node.
+    true
+}
+
+fn is_valid_subscription_node(node: &NodeIR) -> bool {
+    let server = node.server.trim();
+    if server.is_empty()
+        || server.chars().any(|c| c.is_whitespace())
+        || server.contains('<')
+        || server.contains('>')
+    {
+        return false;
+    }
+    if node.port == 0 && node.server_ports.is_empty() {
+        return false;
+    }
+    if is_bare_web_url_without_proxy_markers(node) {
+        return false;
+    }
+    true
+}
+
+/// Shared subscription validation used across manual import/refresh, save-and-refresh,
+/// CLI/MCP refresh, and background auto-refresh. Rejects empty bodies, HTML maintenance
+/// pages, expiry notices, and payloads yielding zero valid nodes so previous nodes are
+/// never wiped accidentally.
+pub fn parse_subscription_payload(raw: &str, default_group: &str) -> Result<ImportSummary> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(anyhow!(
+            "Subscription response is empty (0 valid nodes); existing nodes were preserved"
+        ));
+    }
+    if looks_like_html_document(trimmed) {
+        return Err(anyhow!(
+            "Subscription returned an HTML page instead of proxy nodes (0 valid nodes); existing nodes were preserved"
+        ));
+    }
+    if let Some(decoded) = uri::try_decode_base64_text(trimmed) {
+        if looks_like_html_document(&decoded) {
+            return Err(anyhow!(
+                "Subscription returned a Base64-encoded HTML page instead of proxy nodes (0 valid nodes); existing nodes were preserved"
+            ));
+        }
+    }
+
+    let mut summary = parse_payload(trimmed, default_group)?;
+    let before = summary.nodes.len();
+    summary.nodes.retain(is_valid_subscription_node);
+    summary.skipped += before - summary.nodes.len();
+
+    if summary.nodes.is_empty() {
+        return Err(anyhow!(
+            "Subscription response contained 0 valid nodes (possible maintenance page or expired subscription); existing nodes were preserved"
+        ));
+    }
+
+    Ok(summary)
 }
 
 /// Normalizes Hysteria2 port-hopping specifications (`"20000-30000,40000"`, `"20000:30000"`)
