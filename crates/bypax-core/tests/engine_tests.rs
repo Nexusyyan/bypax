@@ -56,6 +56,7 @@ fn build_all_8_protocol_nodes() -> Vec<NodeIR> {
         fingerprint: Some("chrome".to_string()),
         reality_public_key: Some("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".to_string()),
         reality_short_id: Some("abcd".to_string()),
+        ..Default::default()
     });
 
     let mut vmess = NodeIR::new(
@@ -75,6 +76,7 @@ fn build_all_8_protocol_nodes() -> Vec<NodeIR> {
         host: Some("tw1.example.com".to_string()),
         service_name: None,
         headers: BTreeMap::from([("Host".to_string(), "tw1.example.com".to_string())]),
+        ..Default::default()
     });
 
     let mut trojan = NodeIR::new(
@@ -1945,6 +1947,7 @@ fn test_proxy_chains_compilation_wireguard_tree_shaking_and_fallback() {
             ],
             enabled: true,
             real_delay_ms: Some(142),
+            exit_ip: None,
             description: None,
             created_at: "2026-11-27T00:00:00Z".to_string(),
         },
@@ -1955,6 +1958,7 @@ fn test_proxy_chains_compilation_wireguard_tree_shaking_and_fallback() {
             hops: vec!["n-vmess".to_string(), "n-trojan".to_string()],
             enabled: true,
             real_delay_ms: None,
+            exit_ip: None,
             description: None,
             created_at: "2026-11-27T00:00:00Z".to_string(),
         },
@@ -1965,6 +1969,7 @@ fn test_proxy_chains_compilation_wireguard_tree_shaking_and_fallback() {
             hops: vec!["n-ss".to_string(), "n-deleted-hop".to_string()],
             enabled: true,
             real_delay_ms: Some(-1),
+            exit_ip: None,
             description: None,
             created_at: "2026-11-27T00:00:00Z".to_string(),
         },
@@ -2134,6 +2139,7 @@ fn test_subscription_refresh_preserves_node_ids_and_signed_latency_persistence()
         hops: vec!["stable-hk-id".to_string(), "stable-us-id".to_string()],
         enabled: true,
         real_delay_ms: None,
+        exit_ip: None,
         description: None,
         created_at: "2026-11-27T00:00:00Z".to_string(),
     };
@@ -2145,6 +2151,7 @@ fn test_subscription_refresh_preserves_node_ids_and_signed_latency_persistence()
         kind: "real".to_string(),
         delay_ms: None,
         error: Some("timeout".to_string()),
+        exit_ip: None,
     })?;
     let loaded_chains = store.list_proxy_chains()?;
     assert_eq!(loaded_chains.len(), 1);
@@ -3137,6 +3144,7 @@ fn test_subscription_preview_cancel_commit_undo_and_sibling_isolation() -> Resul
         hops: vec![id_removed.clone(), id_beta.clone()],
         enabled: true,
         real_delay_ms: None,
+        exit_ip: None,
         description: None,
         created_at: "2026-12-01T00:00:00Z".to_string(),
     })?;

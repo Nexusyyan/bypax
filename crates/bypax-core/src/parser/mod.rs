@@ -266,3 +266,25 @@ pub(crate) fn normalize_hop_interval(raw: &str) -> Option<String> {
     }
     Some(trimmed.to_string())
 }
+
+/// Validates and normalizes an XHTTP `extra` JSON object into a canonical compact JSON string.
+pub(crate) fn normalize_extra_json(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let val: serde_json::Value = serde_json::from_str(trimmed).ok()?;
+    if !val.is_object() {
+        return None;
+    }
+    serde_json::to_string(&val).ok()
+}
+
+/// Normalizes VLESS `encryption` parameter; returns `None` for empty or `"none"`.
+pub(crate) fn normalize_vless_encryption(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+        return None;
+    }
+    Some(trimmed.to_string())
+}

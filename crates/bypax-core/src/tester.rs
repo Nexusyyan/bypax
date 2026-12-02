@@ -1,28 +1,105 @@
 use crate::compiler::{
-    chain_outbound_tag, compile_dns_server, compile_proxy_outbound,
-    compile_proxy_outbound_with_overrides, compile_wireguard_endpoint,
-    compile_wireguard_endpoint_with_overrides, validate_chain_hops,
+    chain_outbound_tag, compile_chain_hops_inductive, compile_dns_server, compile_proxy_outbound,
+    compile_proxy_outbound_with_overrides, compile_standalone_nodes_with_xray,
+    compile_wireguard_endpoint, compile_wireguard_endpoint_with_overrides, validate_chain_hops,
+    XrayCompileAccumulator,
 };
 use crate::control::ControlClient;
+use crate::exit_ip::{probe_exit_ip_with_client, ExitIpProbeConfig};
 use crate::model::{
-    ExitIpReport, InboundPort, LatencyProgressEvent, LatencyResult, NodeIR, OutboundGroup,
-    Protocol, ProxyChain,
+    ExitIpInfo, ExitIpReport, InboundPort, LatencyProgressEvent, LatencyResult, NodeIR,
+    OutboundGroup, Protocol, ProxyChain,
 };
-use crate::supervisor::spawn_managed_process;
+use crate::supervisor::{spawn_managed_process, spawn_managed_xray_process};
+use crate::xray_compiler::{
+    build_xray_sidecar_config, compile_xray_outbound, XrayBridgeAllocator, XrayBridgeInbound,
+};
 use anyhow::{anyhow, Result};
 use futures::stream::{self, StreamExt};
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::net::TcpListener;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::net::TcpStream;
+use tokio::sync::Semaphore;
+
+const XRAY_PROBE_CHUNK_SIZE: usize = 48;
+const EXIT_IP_MAX_CONCURRENCY: usize = 6;
+
+#[derive(Debug, Clone)]
+pub struct BatchTestOptions<'a> {
+    pub xray_path: Option<&'a Path>,
+    pub exit_ip_cfg: Option<&'a ExitIpProbeConfig>,
+    pub local_dns_server: Option<&'a str>,
+    pub dns_strategy: Option<&'a str>,
+    pub strip_handshake: bool,
+    pub timeout_ms: u32,
+    pub concurrency: usize,
+}
+
+impl Default for BatchTestOptions<'_> {
+    fn default() -> Self {
+        Self {
+            xray_path: None,
+            exit_ip_cfg: None,
+            local_dns_server: None,
+            dns_strategy: None,
+            strip_handshake: true,
+            timeout_ms: 5000,
+            concurrency: 8,
+        }
+    }
+}
 
 fn allocate_free_loopback_port() -> Result<u16> {
     let listener = TcpListener::bind("127.0.0.1:0")?;
     Ok(listener.local_addr()?.port())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NodeRuntimeKind {
+    Native,
+    PureXray,
+    MixedXray,
+}
+
+fn classify_node_runtime(node: &NodeIR, all_map: &HashMap<&str, &NodeIR>) -> NodeRuntimeKind {
+    let mut visited: HashSet<&str> = HashSet::new();
+    let mut has_native = false;
+    let mut has_xray = false;
+    let mut cur: Option<&NodeIR> = Some(node);
+
+    while let Some(n) = cur {
+        if !visited.insert(n.id.as_str()) {
+            break;
+        }
+        if n.requires_xray_sidecar() {
+            has_xray = true;
+        } else {
+            has_native = true;
+        }
+        cur = n
+            .detour
+            .as_deref()
+            .and_then(|dep_id| all_map.get(dep_id).copied());
+    }
+
+    match (has_native, has_xray) {
+        (_, false) => NodeRuntimeKind::Native,
+        (false, true) => NodeRuntimeKind::PureXray,
+        (true, true) => NodeRuntimeKind::MixedXray,
+    }
+}
+
+fn chain_requires_xray(chain: &ProxyChain, node_map: &HashMap<&str, &NodeIR>) -> bool {
+    chain
+        .hops
+        .iter()
+        .filter_map(|id| node_map.get(id.as_str()))
+        .any(|n| n.requires_xray_sidecar())
 }
 
 /// Isolated zero-disruption batch real-delay tester (defaults to unified strip-handshake RTT):
@@ -50,37 +127,74 @@ pub async fn batch_real_delay(
     .await
 }
 
-/// Measures single-node or chain real HTTP RTT over an ephemeral `socks` (SOCKS5) inbound
-/// (`auth_user` routed strictly to the target outbound tag):
-/// - `strip_handshake == true` (Unified RTT):
-///   - Pass 1 (Warmup, NOT timed): opens the persistent SOCKS5 tunnel, absorbing DNS +
-///     proxy TCP/QUIC + outer TLS/Reality + inner HTTPS TLS handshakes, and returns the warm
-///     tunnel to hyper's keep-alive pool.
-///   - Pass 2 (Timed): measures a clean single HTTP HEAD round-trip over the warm tunnel,
-///     stripping first-connection handshake overhead for both `http://` and `https://` URLs.
-/// - `strip_handshake == false` (Cold RTT):
-///   - Measures a single cold HTTP HEAD request including full connection & TLS setup.
-async fn probe_node_rtt(
-    proxy_port: u16,
-    auth_user: &str,
+/// Backward-compatible batch real-delay tester with incremental progress reporting.
+#[allow(clippy::too_many_arguments)]
+pub async fn batch_real_delay_with_progress<F>(
+    sing_box_path: &Path,
+    nodes: &[NodeIR],
+    all_nodes: &[NodeIR],
     test_url: &str,
     timeout_ms: u32,
+    concurrency: usize,
+    local_dns_server: Option<&str>,
     strip_handshake: bool,
-) -> Result<i32> {
-    let proxy_url = format!("socks5h://{}:p@127.0.0.1:{}", auth_user, proxy_port);
+    on_progress: F,
+) -> Result<Vec<LatencyResult>>
+where
+    F: Fn(LatencyProgressEvent) + Send + Sync + 'static,
+{
+    let opts = BatchTestOptions {
+        xray_path: None,
+        exit_ip_cfg: None,
+        local_dns_server,
+        dns_strategy: None,
+        strip_handshake,
+        timeout_ms,
+        concurrency,
+    };
+    batch_real_delay_ext(sing_box_path, nodes, all_nodes, test_url, &opts, on_progress).await
+}
+
+fn build_socks_probe_client(
+    proxy_port: u16,
+    auth_user: &str,
+    auth_pass: &str,
+    timeout_ms: u32,
+) -> Result<reqwest::Client> {
+    let proxy_url = format!(
+        "socks5h://{}:{}@127.0.0.1:{}",
+        auth_user, auth_pass, proxy_port
+    );
     let per_req_timeout = Duration::from_millis((timeout_ms as u64).max(800));
-    let http = reqwest::Client::builder()
+    Ok(reqwest::Client::builder()
         .no_proxy()
         .proxy(reqwest::Proxy::all(&proxy_url)?)
-        .pool_max_idle_per_host(1)
+        .pool_max_idle_per_host(2)
         .pool_idle_timeout(Duration::from_secs(15))
         .redirect(reqwest::redirect::Policy::none())
         .timeout(per_req_timeout)
-        .build()?;
+        .build()?)
+}
 
+/// Measures single-node or chain real HTTP RTT over an ephemeral `socks` (SOCKS5) inbound,
+/// and if RTT succeeded AND `exit_ip_cfg` is provided, reuses the exact same warm SOCKS5
+/// `reqwest::Client` under a bounded concurrency semaphore to fetch `ExitIpInfo`.
+/// Exit IP lookup failures are strictly non-fatal and NEVER discard a valid `delay_ms`.
+#[allow(clippy::too_many_arguments)]
+async fn probe_node_rtt_and_exit_ip(
+    proxy_port: u16,
+    auth_user: &str,
+    auth_pass: &str,
+    test_url: &str,
+    timeout_ms: u32,
+    strip_handshake: bool,
+    exit_ip_cfg: Option<&ExitIpProbeConfig>,
+    exit_ip_sem: Option<&Arc<Semaphore>>,
+) -> Result<(i32, Option<ExitIpInfo>)> {
+    let http = build_socks_probe_client(proxy_port, auth_user, auth_pass, timeout_ms)?;
     let is_https = test_url.trim().to_ascii_lowercase().starts_with("https://");
 
-    if strip_handshake {
+    let delay_ms = if strip_handshake {
         // Pass 1: Warm up DNS + proxy tunnel + inner TLS handshake.
         let mut req1 = http.head(test_url);
         if !is_https {
@@ -98,14 +212,26 @@ async fn probe_node_rtt(
         let resp2 = req2.send().await?;
         let elapsed_ms = started.elapsed().as_millis().clamp(1, i32::MAX as u128) as i32;
         let _ = resp2.bytes().await;
-        Ok(elapsed_ms)
+        elapsed_ms
     } else {
         let started = Instant::now();
         let resp = http.head(test_url).send().await?;
         let elapsed_ms = started.elapsed().as_millis().clamp(1, i32::MAX as u128) as i32;
         let _ = resp.bytes().await;
-        Ok(elapsed_ms)
-    }
+        elapsed_ms
+    };
+
+    let exit_ip = if let Some(cfg) = exit_ip_cfg {
+        let _permit = match exit_ip_sem {
+            Some(sem) => sem.acquire().await.ok(),
+            None => None,
+        };
+        probe_exit_ip_with_client(&http, cfg).await.ok()
+    } else {
+        None
+    };
+
+    Ok((delay_ms.max(1), exit_ip))
 }
 
 fn build_ephemeral_dns_servers(local_dns_server: Option<&str>) -> Vec<Value> {
@@ -123,57 +249,238 @@ fn build_ephemeral_dns_servers(local_dns_server: Option<&str>) -> Vec<Value> {
     dns_servers
 }
 
-/// Isolated batch real-delay tester with incremental progress reporting, transitive detour
-/// dependency inclusion, and optional first-handshake stripping (Unified RTT).
-/// Unreachable or timed-out nodes report `delay_ms: Some(-1)`.
-#[allow(clippy::too_many_arguments)]
-pub async fn batch_real_delay_with_progress<F>(
+async fn wait_for_tcp_ports(ports: &[u16], max_attempts: usize) -> bool {
+    if ports.is_empty() {
+        return true;
+    }
+    for _ in 0..max_attempts {
+        let mut all_ok = true;
+        for &port in ports {
+            if TcpStream::connect(("127.0.0.1", port)).await.is_err() {
+                all_ok = false;
+                break;
+            }
+        }
+        if all_ok {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+    false
+}
+
+struct ProgressTracker<F> {
+    cb: Arc<F>,
+    total: usize,
+    strip_handshake: bool,
+    completed: Arc<AtomicUsize>,
+    passed: Arc<AtomicUsize>,
+    failed: Arc<AtomicUsize>,
+}
+
+impl<F> Clone for ProgressTracker<F> {
+    fn clone(&self) -> Self {
+        Self {
+            cb: Arc::clone(&self.cb),
+            total: self.total,
+            strip_handshake: self.strip_handshake,
+            completed: Arc::clone(&self.completed),
+            passed: Arc::clone(&self.passed),
+            failed: Arc::clone(&self.failed),
+        }
+    }
+}
+
+impl<F: Fn(LatencyProgressEvent) + Send + Sync + 'static> ProgressTracker<F> {
+    fn emit_phase(&self, phase: &str) {
+        (self.cb)(LatencyProgressEvent {
+            kind: "real".to_string(),
+            phase: phase.to_string(),
+            completed: self.completed.load(Ordering::SeqCst),
+            total: self.total,
+            passed: self.passed.load(Ordering::SeqCst),
+            failed: self.failed.load(Ordering::SeqCst),
+            strip_handshake: self.strip_handshake,
+            latest: None,
+        });
+    }
+
+    fn record(&self, res: LatencyResult) -> LatencyResult {
+        let done = self.completed.fetch_add(1, Ordering::SeqCst) + 1;
+        let is_ok = res.delay_ms.is_some_and(|ms| ms > 0);
+        let p = if is_ok {
+            self.passed.fetch_add(1, Ordering::SeqCst) + 1
+        } else {
+            self.passed.load(Ordering::SeqCst)
+        };
+        let f = if !is_ok {
+            self.failed.fetch_add(1, Ordering::SeqCst) + 1
+        } else {
+            self.failed.load(Ordering::SeqCst)
+        };
+        (self.cb)(LatencyProgressEvent {
+            kind: "real".to_string(),
+            phase: if done >= self.total { "done" } else { "testing" }.to_string(),
+            completed: done,
+            total: self.total,
+            passed: p,
+            failed: f,
+            strip_handshake: self.strip_handshake,
+            latest: Some(res.clone()),
+        });
+        res
+    }
+}
+
+/// Extended isolated batch real-delay tester supporting native `sing-box` nodes, optional
+/// `xray-probe` sidecar nodes (batched in chunks of 48), mixed-core `detour` nodes, and
+/// integrated post-RTT Exit IP detection over the same warm SOCKS5 tunnel.
+pub async fn batch_real_delay_ext<F>(
     sing_box_path: &Path,
     nodes: &[NodeIR],
     all_nodes: &[NodeIR],
     test_url: &str,
-    timeout_ms: u32,
-    concurrency: usize,
-    local_dns_server: Option<&str>,
-    strip_handshake: bool,
+    opts: &BatchTestOptions<'_>,
     on_progress: F,
 ) -> Result<Vec<LatencyResult>>
 where
     F: Fn(LatencyProgressEvent) + Send + Sync + 'static,
 {
     let total = nodes.len();
-    let cb = Arc::new(on_progress);
+    let tracker = ProgressTracker {
+        cb: Arc::new(on_progress),
+        total,
+        strip_handshake: opts.strip_handshake,
+        completed: Arc::new(AtomicUsize::new(0)),
+        passed: Arc::new(AtomicUsize::new(0)),
+        failed: Arc::new(AtomicUsize::new(0)),
+    };
+
     if total == 0 {
-        cb(LatencyProgressEvent {
-            kind: "real".to_string(),
-            phase: "done".to_string(),
-            completed: 0,
-            total: 0,
-            passed: 0,
-            failed: 0,
-            strip_handshake,
-            latest: None,
-        });
+        tracker.emit_phase("done");
         return Ok(Vec::new());
     }
-    if !sing_box_path.exists() {
+
+    let all_map: HashMap<&str, &NodeIR> = all_nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+    let mut native_nodes: Vec<NodeIR> = Vec::new();
+    let mut pure_xray_nodes: Vec<NodeIR> = Vec::new();
+    let mut mixed_xray_nodes: Vec<NodeIR> = Vec::new();
+
+    for node in nodes {
+        match classify_node_runtime(node, &all_map) {
+            NodeRuntimeKind::Native => native_nodes.push(node.clone()),
+            NodeRuntimeKind::PureXray => pure_xray_nodes.push(node.clone()),
+            NodeRuntimeKind::MixedXray => mixed_xray_nodes.push(node.clone()),
+        }
+    }
+
+    let needs_singbox = !native_nodes.is_empty()
+        || (!mixed_xray_nodes.is_empty() && opts.xray_path.is_some());
+    if needs_singbox && !sing_box_path.exists() {
         return Err(anyhow!(
             "sing-box binary not found at {}",
             sing_box_path.display()
         ));
     }
 
-    cb(LatencyProgressEvent {
-        kind: "real".to_string(),
-        phase: "starting".to_string(),
-        completed: 0,
-        total,
-        passed: 0,
-        failed: 0,
-        strip_handshake,
-        latest: None,
-    });
+    tracker.emit_phase("starting");
 
+    let exit_ip_sem = Arc::new(Semaphore::new(EXIT_IP_MAX_CONCURRENCY));
+    let exit_ip_cfg_arc: Option<Arc<ExitIpProbeConfig>> =
+        opts.exit_ip_cfg.cloned().map(Arc::new);
+    let mut all_results: Vec<LatencyResult> = Vec::with_capacity(total);
+
+    // 1. If Xray is not installed, fail Xray targets explicitly with `XRAY_NOT_INSTALLED`
+    //    while allowing all native targets to test normally.
+    if opts.xray_path.is_none() && (!pure_xray_nodes.is_empty() || !mixed_xray_nodes.is_empty()) {
+        for node in pure_xray_nodes.iter().chain(mixed_xray_nodes.iter()) {
+            let res = LatencyResult {
+                node_id: node.id.clone(),
+                kind: "real".to_string(),
+                delay_ms: Some(-1),
+                error: Some("XRAY_NOT_INSTALLED".to_string()),
+                exit_ip: None,
+            };
+            all_results.push(tracker.record(res));
+        }
+    }
+
+    // 2. Test native `sing-box` nodes.
+    if !native_nodes.is_empty() {
+        let native_res = run_native_batch_probe(
+            sing_box_path,
+            &native_nodes,
+            &all_map,
+            test_url,
+            opts,
+            exit_ip_cfg_arc.clone(),
+            Arc::clone(&exit_ip_sem),
+            tracker.clone(),
+        )
+        .await?;
+        all_results.extend(native_res);
+    }
+
+    // 3. Test pure Xray nodes in chunks of 48 via ephemeral `xray-probe`.
+    if let Some(xray_path) = opts.xray_path {
+        if !pure_xray_nodes.is_empty() {
+            for chunk in pure_xray_nodes.chunks(XRAY_PROBE_CHUNK_SIZE) {
+                let chunk_res = run_pure_xray_chunk_probe(
+                    xray_path,
+                    chunk,
+                    &all_map,
+                    test_url,
+                    opts,
+                    exit_ip_cfg_arc.clone(),
+                    Arc::clone(&exit_ip_sem),
+                    tracker.clone(),
+                )
+                .await?;
+                all_results.extend(chunk_res);
+            }
+        }
+
+        // 4. Test mixed-core detour nodes (Native <-> Xray) in chunks of 48.
+        if !mixed_xray_nodes.is_empty() {
+            for chunk in mixed_xray_nodes.chunks(XRAY_PROBE_CHUNK_SIZE) {
+                let chunk_res = run_mixed_detour_chunk_probe(
+                    sing_box_path,
+                    xray_path,
+                    chunk,
+                    &all_map,
+                    test_url,
+                    opts,
+                    exit_ip_cfg_arc.clone(),
+                    Arc::clone(&exit_ip_sem),
+                    tracker.clone(),
+                )
+                .await?;
+                all_results.extend(chunk_res);
+            }
+        }
+    }
+
+    if tracker.completed.load(Ordering::SeqCst) < total {
+        tracker.emit_phase("done");
+    }
+
+    Ok(all_results)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_native_batch_probe<F>(
+    sing_box_path: &Path,
+    nodes: &[NodeIR],
+    all_map: &HashMap<&str, &NodeIR>,
+    test_url: &str,
+    opts: &BatchTestOptions<'_>,
+    exit_ip_cfg: Option<Arc<ExitIpProbeConfig>>,
+    exit_ip_sem: Arc<Semaphore>,
+    tracker: ProgressTracker<F>,
+) -> Result<Vec<LatencyResult>>
+where
+    F: Fn(LatencyProgressEvent) + Send + Sync + 'static,
+{
     let control_port = allocate_free_loopback_port()?;
     let proxy_port = allocate_free_loopback_port()?;
     let secret = uuid::Uuid::new_v4().simple().to_string();
@@ -181,7 +488,6 @@ where
     std::fs::create_dir_all(&tmp_dir)?;
     let cfg_path = tmp_dir.join("tester.json");
 
-    let all_map: HashMap<&str, &NodeIR> = all_nodes.iter().map(|n| (n.id.as_str(), n)).collect();
     let mut emitted_ids: HashSet<String> = HashSet::new();
     let mut outbounds: Vec<Value> = vec![json!({ "type": "direct", "tag": "direct" })];
     let mut endpoints: Vec<Value> = Vec::new();
@@ -200,8 +506,6 @@ where
         probe_items.push((node.clone(), auth_user));
     }
 
-    // Transitively include any upstream `detour` dependencies so nodes referencing another
-    // node as a detour compile cleanly in the isolated sing-box tester.
     while let Some(node) = queue.pop() {
         if let Some(ref detour_id) = node.detour {
             if let Some(dep) = all_map.get(detour_id.as_str()) {
@@ -217,16 +521,7 @@ where
         }
     }
 
-    let dns_servers = build_ephemeral_dns_servers(local_dns_server);
-
-    let inbounds = json!([{
-        "type": "socks",
-        "tag": "probe-socks",
-        "listen": "127.0.0.1",
-        "listen_port": proxy_port,
-        "users": users
-    }]);
-
+    let dns_servers = build_ephemeral_dns_servers(opts.local_dns_server);
     let mut route_obj = serde_json::Map::new();
     route_obj.insert("auto_detect_interface".to_string(), json!(true));
     route_obj.insert("default_domain_resolver".to_string(), json!("dns-local"));
@@ -247,7 +542,16 @@ where
     if !endpoints.is_empty() {
         cfg.insert("endpoints".to_string(), Value::Array(endpoints));
     }
-    cfg.insert("inbounds".to_string(), inbounds);
+    cfg.insert(
+        "inbounds".to_string(),
+        json!([{
+            "type": "socks",
+            "tag": "probe-socks",
+            "listen": "127.0.0.1",
+            "listen_port": proxy_port,
+            "users": users
+        }]),
+    );
     cfg.insert("outbounds".to_string(), Value::Array(outbounds));
     cfg.insert("route".to_string(), Value::Object(route_obj));
     cfg.insert(
@@ -261,11 +565,9 @@ where
     );
     std::fs::write(&cfg_path, serde_json::to_string_pretty(&Value::Object(cfg))?)?;
 
-    // Spawn temporary isolated sing-box with RAII kill-on-drop guard.
     let mut guard = spawn_managed_process(sing_box_path, &cfg_path)?;
     let client = Arc::new(ControlClient::new(control_port, &secret)?);
 
-    // Wait up to 4 seconds for ephemeral Clash API and SOCKS5 probe inbound to come up.
     let mut ready = false;
     for _ in 0..40 {
         let api_ok = client.get_version().await.is_ok();
@@ -278,97 +580,65 @@ where
     }
 
     let results = if ready {
-        cb(LatencyProgressEvent {
-            kind: "real".to_string(),
-            phase: "testing".to_string(),
-            completed: 0,
-            total,
-            passed: 0,
-            failed: 0,
-            strip_handshake,
-            latest: None,
-        });
-
-        let completed = Arc::new(AtomicUsize::new(0));
-        let passed = Arc::new(AtomicUsize::new(0));
-        let failed = Arc::new(AtomicUsize::new(0));
+        tracker.emit_phase("testing");
         let url_arc = Arc::new(test_url.to_string());
-        let limit = concurrency.clamp(1, 32);
+        let limit = opts.concurrency.clamp(1, 32);
+        let timeout_ms = opts.timeout_ms;
+        let strip_handshake = opts.strip_handshake;
 
         stream::iter(probe_items)
             .map(|(node, auth_user)| {
                 let u = Arc::clone(&url_arc);
-                let cb = Arc::clone(&cb);
-                let completed = Arc::clone(&completed);
-                let passed = Arc::clone(&passed);
-                let failed = Arc::clone(&failed);
+                let cfg_opt = exit_ip_cfg.clone();
+                let sem = Arc::clone(&exit_ip_sem);
+                let tr = tracker.clone();
                 async move {
-                    let probe =
-                        probe_node_rtt(proxy_port, &auth_user, &u, timeout_ms, strip_handshake)
-                            .await;
+                    let probe = probe_node_rtt_and_exit_ip(
+                        proxy_port,
+                        &auth_user,
+                        "p",
+                        &u,
+                        timeout_ms,
+                        strip_handshake,
+                        cfg_opt.as_deref(),
+                        Some(&sem),
+                    )
+                    .await;
                     let res = match probe {
-                        Ok(ms) => LatencyResult {
+                        Ok((ms, exit_ip)) => LatencyResult {
                             node_id: node.id,
                             kind: "real".to_string(),
                             delay_ms: Some(ms.max(1)),
                             error: None,
+                            exit_ip,
                         },
                         Err(err) => LatencyResult {
                             node_id: node.id,
                             kind: "real".to_string(),
                             delay_ms: Some(-1),
                             error: Some(err.to_string()),
+                            exit_ip: None,
                         },
                     };
-                    let done = completed.fetch_add(1, Ordering::SeqCst) + 1;
-                    let is_ok = res.delay_ms.is_some_and(|ms| ms > 0);
-                    let p = if is_ok {
-                        passed.fetch_add(1, Ordering::SeqCst) + 1
-                    } else {
-                        passed.load(Ordering::SeqCst)
-                    };
-                    let f = if !is_ok {
-                        failed.fetch_add(1, Ordering::SeqCst) + 1
-                    } else {
-                        failed.load(Ordering::SeqCst)
-                    };
-                    cb(LatencyProgressEvent {
-                        kind: "real".to_string(),
-                        phase: if done >= total { "done" } else { "testing" }.to_string(),
-                        completed: done,
-                        total,
-                        passed: p,
-                        failed: f,
-                        strip_handshake,
-                        latest: Some(res.clone()),
-                    });
-                    res
+                    tr.record(res)
                 }
             })
             .buffer_unordered(limit)
             .collect()
             .await
     } else {
-        let errs: Vec<LatencyResult> = nodes
+        nodes
             .iter()
-            .map(|n| LatencyResult {
-                node_id: n.id.clone(),
-                kind: "real".to_string(),
-                delay_ms: Some(-1),
-                error: Some("Isolated tester failed to start".to_string()),
+            .map(|n| {
+                tracker.record(LatencyResult {
+                    node_id: n.id.clone(),
+                    kind: "real".to_string(),
+                    delay_ms: Some(-1),
+                    error: Some("Isolated tester failed to start".to_string()),
+                    exit_ip: None,
+                })
             })
-            .collect();
-        cb(LatencyProgressEvent {
-            kind: "real".to_string(),
-            phase: "done".to_string(),
-            completed: total,
-            total,
-            passed: 0,
-            failed: total,
-            strip_handshake,
-            latest: None,
-        });
-        errs
+            .collect()
     };
 
     guard.terminate();
@@ -376,9 +646,420 @@ where
     Ok(results)
 }
 
-/// Measures the true end-to-end HTTP RTT of a multi-hop `ProxyChain` by spawning an isolated
-/// ephemeral `sing-box` instance containing only the chain's detour hops. Returns `Some(-1)` on
-/// probe failure or timeout.
+#[allow(clippy::too_many_arguments)]
+async fn run_pure_xray_chunk_probe<F>(
+    xray_path: &Path,
+    chunk: &[NodeIR],
+    all_map: &HashMap<&str, &NodeIR>,
+    test_url: &str,
+    opts: &BatchTestOptions<'_>,
+    exit_ip_cfg: Option<Arc<ExitIpProbeConfig>>,
+    exit_ip_sem: Arc<Semaphore>,
+    tracker: ProgressTracker<F>,
+) -> Result<Vec<LatencyResult>>
+where
+    F: Fn(LatencyProgressEvent) + Send + Sync + 'static,
+{
+    if !xray_path.is_file() {
+        return Ok(chunk
+            .iter()
+            .map(|n| {
+                tracker.record(LatencyResult {
+                    node_id: n.id.clone(),
+                    kind: "real".to_string(),
+                    delay_ms: Some(-1),
+                    error: Some("XRAY_NOT_INSTALLED".to_string()),
+                    exit_ip: None,
+                })
+            })
+            .collect());
+    }
+
+    let tmp_dir = std::env::temp_dir().join(format!("bypax-xray-probe-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp_dir)?;
+    let cfg_path = tmp_dir.join("xray-probe.json");
+
+    // Collect chunk targets + transitive Xray detour dependencies.
+    let mut closure: BTreeSet<String> = BTreeSet::new();
+    let mut queue: Vec<&NodeIR> = chunk.iter().collect();
+    while let Some(node) = queue.pop() {
+        if closure.insert(node.id.clone()) {
+            if let Some(ref dep_id) = node.detour {
+                if let Some(dep) = all_map.get(dep_id.as_str()) {
+                    queue.push(*dep);
+                }
+            }
+        }
+    }
+
+    let mut alloc = XrayBridgeAllocator::new();
+    let secret = alloc.secret().to_string();
+    let mut node_to_xr_tag: HashMap<String, String> = HashMap::new();
+    for id in &closure {
+        let tag = format!("xp-out-{}", alloc.next_bridge_id());
+        node_to_xr_tag.insert(id.clone(), tag);
+    }
+
+    let mut xr_outbounds: Vec<Value> = Vec::new();
+    let mut failed_compile: HashMap<String, String> = HashMap::new();
+    for id in &closure {
+        let Some(node) = all_map.get(id.as_str()).copied().or_else(|| chunk.iter().find(|n| &n.id == id)) else {
+            continue;
+        };
+        let xr_tag = &node_to_xr_tag[id];
+        let dialer_proxy = node
+            .detour
+            .as_ref()
+            .filter(|dep| *dep != id)
+            .and_then(|dep| node_to_xr_tag.get(dep))
+            .map(|s| s.as_str());
+        match compile_xray_outbound(node, xr_tag, dialer_proxy) {
+            Ok(val) => xr_outbounds.push(val),
+            Err(e) => {
+                failed_compile.insert(id.clone(), e.to_string());
+            }
+        }
+    }
+
+    let mut xr_inbounds: Vec<XrayBridgeInbound> = Vec::new();
+    let mut probe_items: Vec<(NodeIR, u16, String)> = Vec::new();
+    let mut immediate_failures: Vec<LatencyResult> = Vec::new();
+    let mut listen_ports: Vec<u16> = Vec::new();
+
+    for (idx, node) in chunk.iter().enumerate() {
+        if let Some(err_msg) = failed_compile.get(&node.id) {
+            immediate_failures.push(tracker.record(LatencyResult {
+                node_id: node.id.clone(),
+                kind: "real".to_string(),
+                delay_ms: Some(-1),
+                error: Some(err_msg.clone()),
+                exit_ip: None,
+            }));
+            continue;
+        }
+        let port = alloc.allocate_port()?;
+        let auth_user = format!("xp_{}", idx);
+        let inbound_tag = format!("xp-in-{}", idx);
+        let target_tag = node_to_xr_tag[&node.id].clone();
+        xr_inbounds.push(XrayBridgeInbound {
+            inbound_tag,
+            listen_port: port,
+            auth_user: auth_user.clone(),
+            auth_pass: secret.clone(),
+            target_outbound_tag: target_tag,
+        });
+        listen_ports.push(port);
+        probe_items.push((node.clone(), port, auth_user));
+    }
+
+    // Release temporary TcpListeners before spawning xray-probe.
+    drop(alloc);
+
+    if probe_items.is_empty() {
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        return Ok(immediate_failures);
+    }
+
+    let xray_cfg = build_xray_sidecar_config(
+        &xr_inbounds,
+        xr_outbounds,
+        opts.local_dns_server.unwrap_or("223.5.5.5"),
+        opts.dns_strategy.unwrap_or("prefer_ipv4"),
+        "error",
+    );
+    std::fs::write(&cfg_path, serde_json::to_string_pretty(&xray_cfg)?)?;
+
+    let mut guard = spawn_managed_xray_process(xray_path, &cfg_path)?;
+    let ready = wait_for_tcp_ports(&listen_ports, 50).await;
+
+    let mut results = immediate_failures;
+    if ready {
+        tracker.emit_phase("testing");
+        let url_arc = Arc::new(test_url.to_string());
+        let secret_arc = Arc::new(secret);
+        let limit = opts.concurrency.clamp(1, 32);
+        let timeout_ms = opts.timeout_ms;
+        let strip_handshake = opts.strip_handshake;
+
+        let probed: Vec<LatencyResult> = stream::iter(probe_items)
+            .map(|(node, port, auth_user)| {
+                let u = Arc::clone(&url_arc);
+                let pw = Arc::clone(&secret_arc);
+                let cfg_opt = exit_ip_cfg.clone();
+                let sem = Arc::clone(&exit_ip_sem);
+                let tr = tracker.clone();
+                async move {
+                    let probe = probe_node_rtt_and_exit_ip(
+                        port,
+                        &auth_user,
+                        &pw,
+                        &u,
+                        timeout_ms,
+                        strip_handshake,
+                        cfg_opt.as_deref(),
+                        Some(&sem),
+                    )
+                    .await;
+                    let res = match probe {
+                        Ok((ms, exit_ip)) => LatencyResult {
+                            node_id: node.id,
+                            kind: "real".to_string(),
+                            delay_ms: Some(ms.max(1)),
+                            error: None,
+                            exit_ip,
+                        },
+                        Err(err) => LatencyResult {
+                            node_id: node.id,
+                            kind: "real".to_string(),
+                            delay_ms: Some(-1),
+                            error: Some(err.to_string()),
+                            exit_ip: None,
+                        },
+                    };
+                    tr.record(res)
+                }
+            })
+            .buffer_unordered(limit)
+            .collect()
+            .await;
+        results.extend(probed);
+    } else {
+        for (node, _, _) in probe_items {
+            results.push(tracker.record(LatencyResult {
+                node_id: node.id,
+                kind: "real".to_string(),
+                delay_ms: Some(-1),
+                error: Some("Isolated xray-probe failed to start".to_string()),
+                exit_ip: None,
+            }));
+        }
+    }
+
+    guard.terminate();
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    Ok(results)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_mixed_detour_chunk_probe<F>(
+    sing_box_path: &Path,
+    xray_path: &Path,
+    chunk: &[NodeIR],
+    all_map: &HashMap<&str, &NodeIR>,
+    test_url: &str,
+    opts: &BatchTestOptions<'_>,
+    exit_ip_cfg: Option<Arc<ExitIpProbeConfig>>,
+    exit_ip_sem: Arc<Semaphore>,
+    tracker: ProgressTracker<F>,
+) -> Result<Vec<LatencyResult>>
+where
+    F: Fn(LatencyProgressEvent) + Send + Sync + 'static,
+{
+    let control_port = allocate_free_loopback_port()?;
+    let proxy_port = allocate_free_loopback_port()?;
+    let secret = uuid::Uuid::new_v4().simple().to_string();
+    let tmp_dir =
+        std::env::temp_dir().join(format!("bypax-mixed-probe-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp_dir)?;
+    let sb_cfg_path = tmp_dir.join("tester.json");
+    let xr_cfg_path = tmp_dir.join("xray-probe.json");
+
+    let mut local_map: HashMap<&str, &NodeIR> = all_map.clone();
+    for n in chunk {
+        local_map.insert(n.id.as_str(), n);
+    }
+
+    let mut reachable: BTreeSet<String> = BTreeSet::new();
+    let mut queue: Vec<&NodeIR> = chunk.iter().collect();
+    while let Some(node) = queue.pop() {
+        if reachable.insert(node.id.clone()) {
+            if let Some(ref dep_id) = node.detour {
+                if let Some(dep) = local_map.get(dep_id.as_str()) {
+                    queue.push(*dep);
+                }
+            }
+        }
+    }
+
+    let mut sb_outbounds: Vec<Value> = vec![json!({ "type": "direct", "tag": "direct" })];
+    let mut sb_endpoints: Vec<Value> = Vec::new();
+    let mut xray_acc = XrayCompileAccumulator::new(XrayBridgeAllocator::new());
+
+    compile_standalone_nodes_with_xray(
+        &reachable,
+        &local_map,
+        &mut sb_outbounds,
+        &mut sb_endpoints,
+        &mut xray_acc,
+    )?;
+
+    let mut sb_inbounds: Vec<Value> = Vec::new();
+    let mut users: Vec<Value> = Vec::new();
+    let mut probe_items: Vec<(NodeIR, String)> = Vec::with_capacity(chunk.len());
+    let mut route_rules: Vec<Value> = xray_acc.build_singbox_front_relay_rules();
+
+    if let Some(relay_in) = xray_acc.build_singbox_front_relay_inbound() {
+        sb_inbounds.push(relay_in);
+    }
+
+    for (idx, node) in chunk.iter().enumerate() {
+        let auth_user = format!("m{}", idx);
+        users.push(json!({ "username": auth_user, "password": "p" }));
+        route_rules.push(json!({
+            "inbound": ["probe-socks"],
+            "auth_user": [auth_user],
+            "outbound": node.id
+        }));
+        probe_items.push((node.clone(), auth_user));
+    }
+
+    sb_inbounds.push(json!({
+        "type": "socks",
+        "tag": "probe-socks",
+        "listen": "127.0.0.1",
+        "listen_port": proxy_port,
+        "users": users
+    }));
+
+    let xray_probe_ports = xray_acc.probe_ports.clone();
+    let xray_cfg = build_xray_sidecar_config(
+        &xray_acc.inbounds,
+        xray_acc.outbounds.clone(),
+        opts.local_dns_server.unwrap_or("223.5.5.5"),
+        opts.dns_strategy.unwrap_or("prefer_ipv4"),
+        "error",
+    );
+    // Drop allocator listeners before spawning processes!
+    drop(xray_acc);
+
+    let dns_servers = build_ephemeral_dns_servers(opts.local_dns_server);
+    let mut sb_cfg = serde_json::Map::new();
+    sb_cfg.insert("log".to_string(), json!({ "level": "error" }));
+    sb_cfg.insert(
+        "dns".to_string(),
+        json!({ "servers": dns_servers, "final": "dns-local" }),
+    );
+    if !sb_endpoints.is_empty() {
+        sb_cfg.insert("endpoints".to_string(), Value::Array(sb_endpoints));
+    }
+    sb_cfg.insert("inbounds".to_string(), Value::Array(sb_inbounds));
+    sb_cfg.insert("outbounds".to_string(), Value::Array(sb_outbounds));
+    sb_cfg.insert(
+        "route".to_string(),
+        json!({
+            "auto_detect_interface": true,
+            "default_domain_resolver": "dns-local",
+            "rules": route_rules,
+            "final": "direct"
+        }),
+    );
+    sb_cfg.insert(
+        "experimental".to_string(),
+        json!({
+            "clash_api": {
+                "external_controller": format!("127.0.0.1:{}", control_port),
+                "secret": secret
+            }
+        }),
+    );
+
+    std::fs::write(&xr_cfg_path, serde_json::to_string_pretty(&xray_cfg)?)?;
+    std::fs::write(&sb_cfg_path, serde_json::to_string_pretty(&Value::Object(sb_cfg))?)?;
+
+    let mut xr_guard = spawn_managed_xray_process(xray_path, &xr_cfg_path)?;
+    let xr_ready = wait_for_tcp_ports(&xray_probe_ports, 50).await;
+
+    let mut sb_guard = if xr_ready {
+        Some(spawn_managed_process(sing_box_path, &sb_cfg_path)?)
+    } else {
+        None
+    };
+
+    let mut sb_ready = false;
+    if sb_guard.is_some() {
+        let client = ControlClient::new(control_port, &secret)?;
+        for _ in 0..40 {
+            let api_ok = client.get_version().await.is_ok();
+            let proxy_ok = TcpStream::connect(("127.0.0.1", proxy_port)).await.is_ok();
+            if api_ok && proxy_ok {
+                sb_ready = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    let results = if xr_ready && sb_ready {
+        tracker.emit_phase("testing");
+        let url_arc = Arc::new(test_url.to_string());
+        let limit = opts.concurrency.clamp(1, 32);
+        let timeout_ms = opts.timeout_ms;
+        let strip_handshake = opts.strip_handshake;
+
+        stream::iter(probe_items)
+            .map(|(node, auth_user)| {
+                let u = Arc::clone(&url_arc);
+                let cfg_opt = exit_ip_cfg.clone();
+                let sem = Arc::clone(&exit_ip_sem);
+                let tr = tracker.clone();
+                async move {
+                    let probe = probe_node_rtt_and_exit_ip(
+                        proxy_port,
+                        &auth_user,
+                        "p",
+                        &u,
+                        timeout_ms,
+                        strip_handshake,
+                        cfg_opt.as_deref(),
+                        Some(&sem),
+                    )
+                    .await;
+                    let res = match probe {
+                        Ok((ms, exit_ip)) => LatencyResult {
+                            node_id: node.id,
+                            kind: "real".to_string(),
+                            delay_ms: Some(ms.max(1)),
+                            error: None,
+                            exit_ip,
+                        },
+                        Err(err) => LatencyResult {
+                            node_id: node.id,
+                            kind: "real".to_string(),
+                            delay_ms: Some(-1),
+                            error: Some(err.to_string()),
+                            exit_ip: None,
+                        },
+                    };
+                    tr.record(res)
+                }
+            })
+            .buffer_unordered(limit)
+            .collect()
+            .await
+    } else {
+        chunk
+            .iter()
+            .map(|n| {
+                tracker.record(LatencyResult {
+                    node_id: n.id.clone(),
+                    kind: "real".to_string(),
+                    delay_ms: Some(-1),
+                    error: Some("Isolated mixed-core tester failed to start".to_string()),
+                    exit_ip: None,
+                })
+            })
+            .collect()
+    };
+
+    if let Some(mut sb) = sb_guard.take() {
+        sb.terminate();
+    }
+    xr_guard.terminate();
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    Ok(results)
+}
+
+/// Backward-compatible single-chain real-delay tester.
 pub async fn test_proxy_chain_real_delay(
     sing_box_path: &Path,
     chain: &ProxyChain,
@@ -387,6 +1068,26 @@ pub async fn test_proxy_chain_real_delay(
     timeout_ms: u32,
     local_dns_server: Option<&str>,
     strip_handshake: bool,
+) -> Result<LatencyResult> {
+    let opts = BatchTestOptions {
+        xray_path: None,
+        exit_ip_cfg: None,
+        local_dns_server,
+        dns_strategy: None,
+        strip_handshake,
+        timeout_ms,
+        concurrency: 1,
+    };
+    test_proxy_chain_real_delay_ext(sing_box_path, chain, all_nodes, test_url, &opts).await
+}
+
+/// Extended end-to-end HTTP RTT + optional Exit IP tester for native AND mixed-core `ProxyChain`s.
+pub async fn test_proxy_chain_real_delay_ext(
+    sing_box_path: &Path,
+    chain: &ProxyChain,
+    all_nodes: &[NodeIR],
+    test_url: &str,
+    opts: &BatchTestOptions<'_>,
 ) -> Result<LatencyResult> {
     if !sing_box_path.exists() {
         return Err(anyhow!(
@@ -405,6 +1106,18 @@ pub async fn test_proxy_chain_real_delay(
             } else {
                 format!("Missing hop nodes: {}", missing.join(", "))
             }),
+            exit_ip: None,
+        });
+    }
+
+    let needs_xray = chain_requires_xray(chain, &node_map);
+    if needs_xray && opts.xray_path.is_none() {
+        return Ok(LatencyResult {
+            node_id: format!("chain:{}", chain.id),
+            kind: "real".to_string(),
+            delay_ms: Some(-1),
+            error: Some("XRAY_NOT_INSTALLED".to_string()),
+            exit_ip: None,
         });
     }
 
@@ -414,41 +1127,54 @@ pub async fn test_proxy_chain_real_delay(
     let tmp_dir = std::env::temp_dir().join(format!("bypax-chain-test-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&tmp_dir)?;
     let cfg_path = tmp_dir.join("chain-tester.json");
+    let xray_cfg_path = tmp_dir.join("chain-xray.json");
 
     let mut outbounds: Vec<Value> = vec![json!({ "type": "direct", "tag": "direct" })];
     let mut endpoints: Vec<Value> = Vec::new();
     let base_tag = chain_outbound_tag(&chain.id);
-    let hop_count = chain.hops.len();
-    for (idx, hop_id) in chain.hops.iter().enumerate() {
-        if let Some(node) = node_map.get(hop_id.as_str()) {
-            let is_last = idx + 1 == hop_count;
-            let hop_tag = if is_last {
-                base_tag.clone()
-            } else {
-                format!("{}-hop-{}", base_tag, idx)
-            };
-            let prev_detour = if idx == 0 {
-                None
-            } else {
-                Some(format!("{}-hop-{}", base_tag, idx - 1))
-            };
-            if node.protocol == Protocol::Wireguard {
-                endpoints.push(compile_wireguard_endpoint_with_overrides(
-                    node,
-                    Some(&hop_tag),
-                    prev_detour.as_deref(),
-                ));
-            } else {
-                outbounds.push(compile_proxy_outbound_with_overrides(
-                    node,
-                    Some(&hop_tag),
-                    prev_detour.as_deref(),
-                ));
-            }
-        }
-    }
+    let mut xray_acc = XrayCompileAccumulator::new(XrayBridgeAllocator::new());
 
-    let dns_servers = build_ephemeral_dns_servers(local_dns_server);
+    compile_chain_hops_inductive(
+        chain,
+        &node_map,
+        &mut outbounds,
+        &mut endpoints,
+        &mut xray_acc,
+    )?;
+
+    let mut inbounds: Vec<Value> = Vec::new();
+    let mut route_rules: Vec<Value> = xray_acc.build_singbox_front_relay_rules();
+    if let Some(relay_in) = xray_acc.build_singbox_front_relay_inbound() {
+        inbounds.push(relay_in);
+    }
+    inbounds.push(json!({
+        "type": "socks",
+        "tag": "probe-socks",
+        "listen": "127.0.0.1",
+        "listen_port": proxy_port,
+        "users": [{ "username": "chain", "password": "p" }]
+    }));
+    route_rules.push(json!({
+        "inbound": ["probe-socks"],
+        "auth_user": ["chain"],
+        "outbound": base_tag
+    }));
+
+    let xray_probe_ports = xray_acc.probe_ports.clone();
+    let xray_cfg = if xray_acc.has_xray_bridges() {
+        Some(build_xray_sidecar_config(
+            &xray_acc.inbounds,
+            xray_acc.outbounds.clone(),
+            opts.local_dns_server.unwrap_or("223.5.5.5"),
+            opts.dns_strategy.unwrap_or("prefer_ipv4"),
+            "error",
+        ))
+    } else {
+        None
+    };
+    drop(xray_acc);
+
+    let dns_servers = build_ephemeral_dns_servers(opts.local_dns_server);
     let mut cfg = serde_json::Map::new();
     cfg.insert("log".to_string(), json!({ "level": "error" }));
     cfg.insert(
@@ -461,23 +1187,14 @@ pub async fn test_proxy_chain_real_delay(
     if !endpoints.is_empty() {
         cfg.insert("endpoints".to_string(), Value::Array(endpoints));
     }
-    cfg.insert(
-        "inbounds".to_string(),
-        json!([{
-            "type": "socks",
-            "tag": "probe-socks",
-            "listen": "127.0.0.1",
-            "listen_port": proxy_port,
-            "users": [{ "username": "chain", "password": "p" }]
-        }]),
-    );
+    cfg.insert("inbounds".to_string(), Value::Array(inbounds));
     cfg.insert("outbounds".to_string(), Value::Array(outbounds));
     cfg.insert(
         "route".to_string(),
         json!({
             "auto_detect_interface": true,
             "default_domain_resolver": "dns-local",
-            "rules": [{ "auth_user": ["chain"], "outbound": base_tag }],
+            "rules": route_rules,
             "final": "direct"
         }),
     );
@@ -491,6 +1208,25 @@ pub async fn test_proxy_chain_real_delay(
         }),
     );
     std::fs::write(&cfg_path, serde_json::to_string_pretty(&Value::Object(cfg))?)?;
+
+    let mut xray_guard = if let (Some(x_cfg), Some(x_path)) = (&xray_cfg, opts.xray_path) {
+        std::fs::write(&xray_cfg_path, serde_json::to_string_pretty(x_cfg)?)?;
+        let proc = spawn_managed_xray_process(x_path, &xray_cfg_path)?;
+        if !wait_for_tcp_ports(&xray_probe_ports, 50).await {
+            drop(proc);
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            return Ok(LatencyResult {
+                node_id: format!("chain:{}", chain.id),
+                kind: "real".to_string(),
+                delay_ms: Some(-1),
+                error: Some("Isolated chain Xray sidecar failed to start".to_string()),
+                exit_ip: None,
+            });
+        }
+        Some(proc)
+    } else {
+        None
+    };
 
     let mut guard = spawn_managed_process(sing_box_path, &cfg_path)?;
     let client = ControlClient::new(control_port, &secret)?;
@@ -507,18 +1243,31 @@ pub async fn test_proxy_chain_real_delay(
     }
 
     let result = if ready {
-        match probe_node_rtt(proxy_port, "chain", test_url, timeout_ms, strip_handshake).await {
-            Ok(ms) => LatencyResult {
+        match probe_node_rtt_and_exit_ip(
+            proxy_port,
+            "chain",
+            "p",
+            test_url,
+            opts.timeout_ms,
+            opts.strip_handshake,
+            opts.exit_ip_cfg,
+            None,
+        )
+        .await
+        {
+            Ok((ms, exit_ip)) => LatencyResult {
                 node_id: format!("chain:{}", chain.id),
                 kind: "real".to_string(),
                 delay_ms: Some(ms.max(1)),
                 error: None,
+                exit_ip,
             },
             Err(err) => LatencyResult {
                 node_id: format!("chain:{}", chain.id),
                 kind: "real".to_string(),
                 delay_ms: Some(-1),
                 error: Some(err.to_string()),
+                exit_ip: None,
             },
         }
     } else {
@@ -527,10 +1276,14 @@ pub async fn test_proxy_chain_real_delay(
             kind: "real".to_string(),
             delay_ms: Some(-1),
             error: Some("Isolated chain tester failed to start".to_string()),
+            exit_ip: None,
         }
     };
 
     guard.terminate();
+    if let Some(mut xr) = xray_guard.take() {
+        xr.terminate();
+    }
     let _ = std::fs::remove_dir_all(&tmp_dir);
     Ok(result)
 }
@@ -1364,6 +2117,391 @@ pub async fn probe_exit_ip_for_target(
         timeout_ms,
     )
     .await
+}
+
+/// On-demand single-target Exit IP probe supporting concrete node IDs (native, pure Xray,
+/// or mixed detour) as well as `"chain:<id>"` (native or mixed-core ProxyChains).
+#[allow(clippy::too_many_arguments)]
+pub async fn probe_single_target_exit_ip(
+    sing_box_path: &Path,
+    xray_path: Option<&Path>,
+    target_id: &str,
+    all_nodes: &[NodeIR],
+    all_chains: &[ProxyChain],
+    exit_ip_cfg: &ExitIpProbeConfig,
+    local_dns_server: Option<&str>,
+    dns_strategy: Option<&str>,
+) -> Result<ExitIpInfo> {
+    let node_map: HashMap<&str, &NodeIR> = all_nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+
+    if let Some(chain_id) = target_id.strip_prefix("chain:") {
+        let chain = all_chains
+            .iter()
+            .find(|c| c.id == chain_id)
+            .ok_or_else(|| anyhow!("Proxy chain '{}' not found", chain_id))?;
+        if let Err(missing) = validate_chain_hops(chain, &node_map) {
+            return Err(anyhow!("Proxy chain has invalid or missing hops: {:?}", missing));
+        }
+        let needs_xray = chain_requires_xray(chain, &node_map);
+        if needs_xray && xray_path.is_none() {
+            return Err(anyhow!("XRAY_NOT_INSTALLED"));
+        }
+        if !sing_box_path.exists() {
+            return Err(anyhow!(
+                "sing-box binary not found at {}",
+                sing_box_path.display()
+            ));
+        }
+
+        let control_port = allocate_free_loopback_port()?;
+        let proxy_port = allocate_free_loopback_port()?;
+        let secret = uuid::Uuid::new_v4().simple().to_string();
+        let tmp_dir =
+            std::env::temp_dir().join(format!("bypax-exitip-chain-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp_dir)?;
+        let sb_cfg_path = tmp_dir.join("exitip-chain.json");
+        let xr_cfg_path = tmp_dir.join("exitip-xray.json");
+
+        let mut outbounds: Vec<Value> = vec![json!({ "type": "direct", "tag": "direct" })];
+        let mut endpoints: Vec<Value> = Vec::new();
+        let base_tag = chain_outbound_tag(&chain.id);
+        let mut xray_acc = XrayCompileAccumulator::new(XrayBridgeAllocator::new());
+        compile_chain_hops_inductive(
+            chain,
+            &node_map,
+            &mut outbounds,
+            &mut endpoints,
+            &mut xray_acc,
+        )?;
+
+        let mut inbounds: Vec<Value> = Vec::new();
+        let mut route_rules: Vec<Value> = xray_acc.build_singbox_front_relay_rules();
+        if let Some(relay_in) = xray_acc.build_singbox_front_relay_inbound() {
+            inbounds.push(relay_in);
+        }
+        inbounds.push(json!({
+            "type": "socks",
+            "tag": "probe-socks",
+            "listen": "127.0.0.1",
+            "listen_port": proxy_port,
+            "users": [{ "username": "exitip", "password": "p" }]
+        }));
+        route_rules.push(json!({
+            "inbound": ["probe-socks"],
+            "auth_user": ["exitip"],
+            "outbound": base_tag
+        }));
+
+        let xray_probe_ports = xray_acc.probe_ports.clone();
+        let xray_cfg = if xray_acc.has_xray_bridges() {
+            Some(build_xray_sidecar_config(
+                &xray_acc.inbounds,
+                xray_acc.outbounds.clone(),
+                local_dns_server.unwrap_or("223.5.5.5"),
+                dns_strategy.unwrap_or("prefer_ipv4"),
+                "error",
+            ))
+        } else {
+            None
+        };
+        drop(xray_acc);
+
+        let dns_servers = build_ephemeral_dns_servers(local_dns_server);
+        let mut cfg = serde_json::Map::new();
+        cfg.insert("log".to_string(), json!({ "level": "error" }));
+        cfg.insert(
+            "dns".to_string(),
+            json!({ "servers": dns_servers, "final": "dns-local" }),
+        );
+        if !endpoints.is_empty() {
+            cfg.insert("endpoints".to_string(), Value::Array(endpoints));
+        }
+        cfg.insert("inbounds".to_string(), Value::Array(inbounds));
+        cfg.insert("outbounds".to_string(), Value::Array(outbounds));
+        cfg.insert(
+            "route".to_string(),
+            json!({
+                "auto_detect_interface": true,
+                "default_domain_resolver": "dns-local",
+                "rules": route_rules,
+                "final": "direct"
+            }),
+        );
+        cfg.insert(
+            "experimental".to_string(),
+            json!({
+                "clash_api": {
+                    "external_controller": format!("127.0.0.1:{}", control_port),
+                    "secret": secret
+                }
+            }),
+        );
+        std::fs::write(&sb_cfg_path, serde_json::to_string_pretty(&Value::Object(cfg))?)?;
+
+        let mut xr_guard = if let (Some(x_cfg), Some(x_path)) = (&xray_cfg, xray_path) {
+            std::fs::write(&xr_cfg_path, serde_json::to_string_pretty(x_cfg)?)?;
+            let proc = spawn_managed_xray_process(x_path, &xr_cfg_path)?;
+            if !wait_for_tcp_ports(&xray_probe_ports, 50).await {
+                drop(proc);
+                let _ = std::fs::remove_dir_all(&tmp_dir);
+                return Err(anyhow!("Isolated Xray sidecar failed to start"));
+            }
+            Some(proc)
+        } else {
+            None
+        };
+
+        let mut sb_guard = spawn_managed_process(sing_box_path, &sb_cfg_path)?;
+        let ctrl = ControlClient::new(control_port, &secret)?;
+        let mut ready = false;
+        for _ in 0..40 {
+            if ctrl.get_version().await.is_ok()
+                && TcpStream::connect(("127.0.0.1", proxy_port)).await.is_ok()
+            {
+                ready = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+
+        let res = if ready {
+            let http = build_socks_probe_client(proxy_port, "exitip", "p", 5000)?;
+            probe_exit_ip_with_client(&http, exit_ip_cfg).await
+        } else {
+            Err(anyhow!("Isolated exit IP tester failed to start"))
+        };
+
+        sb_guard.terminate();
+        if let Some(mut xr) = xr_guard.take() {
+            xr.terminate();
+        }
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        return res;
+    }
+
+    let clean_id = target_id.strip_prefix("node:").unwrap_or(target_id);
+    let node = *node_map
+        .get(clean_id)
+        .ok_or_else(|| anyhow!("Node '{}' not found", clean_id))?;
+
+    match classify_node_runtime(node, &node_map) {
+        NodeRuntimeKind::PureXray => {
+            let Some(x_path) = xray_path else {
+                return Err(anyhow!("XRAY_NOT_INSTALLED"));
+            };
+            let tmp_dir =
+                std::env::temp_dir().join(format!("bypax-exitip-xray-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&tmp_dir)?;
+            let xr_cfg_path = tmp_dir.join("exitip-xray.json");
+
+            let mut closure: BTreeSet<String> = BTreeSet::new();
+            let mut queue: Vec<&NodeIR> = vec![node];
+            while let Some(n) = queue.pop() {
+                if closure.insert(n.id.clone()) {
+                    if let Some(ref dep_id) = n.detour {
+                        if let Some(dep) = node_map.get(dep_id.as_str()) {
+                            queue.push(*dep);
+                        }
+                    }
+                }
+            }
+
+            let mut alloc = XrayBridgeAllocator::new();
+            let secret = alloc.secret().to_string();
+            let mut tags: HashMap<String, String> = HashMap::new();
+            for id in &closure {
+                tags.insert(id.clone(), format!("xe-out-{}", alloc.next_bridge_id()));
+            }
+            let mut xr_outbounds = Vec::new();
+            for id in &closure {
+                let n = node_map[id.as_str()];
+                let dp = n
+                    .detour
+                    .as_ref()
+                    .filter(|d| *d != id)
+                    .and_then(|d| tags.get(d))
+                    .map(|s| s.as_str());
+                xr_outbounds.push(compile_xray_outbound(n, &tags[id], dp)?);
+            }
+            let port = alloc.allocate_port()?;
+            let ib = XrayBridgeInbound {
+                inbound_tag: "xe-in-0".to_string(),
+                listen_port: port,
+                auth_user: "exitip".to_string(),
+                auth_pass: secret.clone(),
+                target_outbound_tag: tags[&node.id].clone(),
+            };
+            drop(alloc);
+
+            let xray_cfg = build_xray_sidecar_config(
+                &[ib],
+                xr_outbounds,
+                local_dns_server.unwrap_or("223.5.5.5"),
+                dns_strategy.unwrap_or("prefer_ipv4"),
+                "error",
+            );
+            std::fs::write(&xr_cfg_path, serde_json::to_string_pretty(&xray_cfg)?)?;
+
+            let mut guard = spawn_managed_xray_process(x_path, &xr_cfg_path)?;
+            let res = if wait_for_tcp_ports(&[port], 50).await {
+                let http = build_socks_probe_client(port, "exitip", &secret, 5000)?;
+                probe_exit_ip_with_client(&http, exit_ip_cfg).await
+            } else {
+                Err(anyhow!("Isolated Xray exit IP tester failed to start"))
+            };
+            guard.terminate();
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            res
+        }
+        NodeRuntimeKind::Native | NodeRuntimeKind::MixedXray => {
+            let needs_xray = classify_node_runtime(node, &node_map) == NodeRuntimeKind::MixedXray;
+            if needs_xray && xray_path.is_none() {
+                return Err(anyhow!("XRAY_NOT_INSTALLED"));
+            }
+            if !sing_box_path.exists() {
+                return Err(anyhow!(
+                    "sing-box binary not found at {}",
+                    sing_box_path.display()
+                ));
+            }
+
+            let control_port = allocate_free_loopback_port()?;
+            let proxy_port = allocate_free_loopback_port()?;
+            let secret = uuid::Uuid::new_v4().simple().to_string();
+            let tmp_dir =
+                std::env::temp_dir().join(format!("bypax-exitip-node-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&tmp_dir)?;
+            let sb_cfg_path = tmp_dir.join("exitip-node.json");
+            let xr_cfg_path = tmp_dir.join("exitip-xray.json");
+
+            let mut reachable: BTreeSet<String> = BTreeSet::new();
+            let mut queue: Vec<&NodeIR> = vec![node];
+            while let Some(n) = queue.pop() {
+                if reachable.insert(n.id.clone()) {
+                    if let Some(ref dep_id) = n.detour {
+                        if let Some(dep) = node_map.get(dep_id.as_str()) {
+                            queue.push(*dep);
+                        }
+                    }
+                }
+            }
+
+            let mut sb_outbounds: Vec<Value> = vec![json!({ "type": "direct", "tag": "direct" })];
+            let mut sb_endpoints: Vec<Value> = Vec::new();
+            let mut xray_acc = XrayCompileAccumulator::new(XrayBridgeAllocator::new());
+            compile_standalone_nodes_with_xray(
+                &reachable,
+                &node_map,
+                &mut sb_outbounds,
+                &mut sb_endpoints,
+                &mut xray_acc,
+            )?;
+
+            let mut sb_inbounds: Vec<Value> = Vec::new();
+            let mut route_rules: Vec<Value> = xray_acc.build_singbox_front_relay_rules();
+            if let Some(relay_in) = xray_acc.build_singbox_front_relay_inbound() {
+                sb_inbounds.push(relay_in);
+            }
+            sb_inbounds.push(json!({
+                "type": "socks",
+                "tag": "probe-socks",
+                "listen": "127.0.0.1",
+                "listen_port": proxy_port,
+                "users": [{ "username": "exitip", "password": "p" }]
+            }));
+            route_rules.push(json!({
+                "inbound": ["probe-socks"],
+                "auth_user": ["exitip"],
+                "outbound": node.id
+            }));
+
+            let xray_probe_ports = xray_acc.probe_ports.clone();
+            let xray_cfg = if xray_acc.has_xray_bridges() {
+                Some(build_xray_sidecar_config(
+                    &xray_acc.inbounds,
+                    xray_acc.outbounds.clone(),
+                    local_dns_server.unwrap_or("223.5.5.5"),
+                    dns_strategy.unwrap_or("prefer_ipv4"),
+                    "error",
+                ))
+            } else {
+                None
+            };
+            drop(xray_acc);
+
+            let dns_servers = build_ephemeral_dns_servers(local_dns_server);
+            let mut cfg = serde_json::Map::new();
+            cfg.insert("log".to_string(), json!({ "level": "error" }));
+            cfg.insert(
+                "dns".to_string(),
+                json!({ "servers": dns_servers, "final": "dns-local" }),
+            );
+            if !sb_endpoints.is_empty() {
+                cfg.insert("endpoints".to_string(), Value::Array(sb_endpoints));
+            }
+            cfg.insert("inbounds".to_string(), Value::Array(sb_inbounds));
+            cfg.insert("outbounds".to_string(), Value::Array(sb_outbounds));
+            cfg.insert(
+                "route".to_string(),
+                json!({
+                    "auto_detect_interface": true,
+                    "default_domain_resolver": "dns-local",
+                    "rules": route_rules,
+                    "final": "direct"
+                }),
+            );
+            cfg.insert(
+                "experimental".to_string(),
+                json!({
+                    "clash_api": {
+                        "external_controller": format!("127.0.0.1:{}", control_port),
+                        "secret": secret
+                    }
+                }),
+            );
+            std::fs::write(&sb_cfg_path, serde_json::to_string_pretty(&Value::Object(cfg))?)?;
+
+            let mut xr_guard = if let (Some(x_cfg), Some(x_path)) = (&xray_cfg, xray_path) {
+                std::fs::write(&xr_cfg_path, serde_json::to_string_pretty(x_cfg)?)?;
+                let proc = spawn_managed_xray_process(x_path, &xr_cfg_path)?;
+                if !wait_for_tcp_ports(&xray_probe_ports, 50).await {
+                    drop(proc);
+                    let _ = std::fs::remove_dir_all(&tmp_dir);
+                    return Err(anyhow!("Isolated Xray sidecar failed to start"));
+                }
+                Some(proc)
+            } else {
+                None
+            };
+
+            let mut sb_guard = spawn_managed_process(sing_box_path, &sb_cfg_path)?;
+            let ctrl = ControlClient::new(control_port, &secret)?;
+            let mut ready = false;
+            for _ in 0..40 {
+                if ctrl.get_version().await.is_ok()
+                    && TcpStream::connect(("127.0.0.1", proxy_port)).await.is_ok()
+                {
+                    ready = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+
+            let res = if ready {
+                let http = build_socks_probe_client(proxy_port, "exitip", "p", 5000)?;
+                probe_exit_ip_with_client(&http, exit_ip_cfg).await
+            } else {
+                Err(anyhow!("Isolated exit IP tester failed to start"))
+            };
+
+            sb_guard.terminate();
+            if let Some(mut xr) = xr_guard.take() {
+                xr.terminate();
+            }
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            res
+        }
+    }
 }
 
 #[cfg(test)]
