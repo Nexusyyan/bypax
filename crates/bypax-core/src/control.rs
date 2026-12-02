@@ -61,6 +61,16 @@ impl ControlClient {
         Ok(val["now"].as_str().unwrap_or_default().to_string())
     }
 
+    pub async fn get_proxies(&self) -> Result<Value> {
+        let url = format!("{}/proxies", self.base_url);
+        let resp = self.http.get(url).send().await?;
+        if !resp.status().is_success() {
+            return Err(anyhow!("GET /proxies failed: {}", resp.status()));
+        }
+        let val: Value = resp.json().await?;
+        Ok(val)
+    }
+
     /// 0ms live route-mode switch (`rule` | `global` | `direct`) via sing-box Clash API.
     pub async fn set_mode(&self, mode: &str) -> Result<()> {
         let url = format!("{}/configs", self.base_url);

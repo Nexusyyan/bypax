@@ -312,6 +312,7 @@ fn test_tree_shaking_2000_nodes_and_dynamic_matcher() {
     let compiled = SingBox114Compiler::compile(&CompileInput {
         nodes: &nodes,
         chains: &[],
+        groups: &[],
         rules: &rules,
         app_rules: &[],
         extra_ports: &[],
@@ -332,6 +333,7 @@ fn test_tree_shaking_2000_nodes_and_dynamic_matcher() {
     let recompiled = SingBox114Compiler::compile(&CompileInput {
         nodes: &nodes,
         chains: &[],
+        groups: &[],
         rules: &[SimpleRoutingRule {
             target: "auto:regex:NewName".to_string(),
             ..rules[0].clone()
@@ -364,6 +366,7 @@ fn test_windows_app_proxy_single_port_auth_user_and_missing_node_fallback() {
     let compiled = SingBox114Compiler::compile(&CompileInput {
         nodes: &nodes,
         chains: &[],
+        groups: &[],
         rules: &rules,
         app_rules: &app_rules,
         extra_ports: &[],
@@ -444,6 +447,7 @@ fn test_macos_utun_app_proxy_nested_invert_gate_and_preflight() {
     let compiled = SingBox114Compiler::compile(&CompileInput {
         nodes: &nodes,
         chains: &[],
+        groups: &[],
         rules: &rules,
         app_rules: &app_rules,
         extra_ports: &[],
@@ -774,7 +778,8 @@ fn test_singbox_v114_all_8_protocols_strict_check() {
         target: "auto:US".to_string(),
         enabled: true,
         allow_lan: false,
-    }];
+            ..Default::default()
+        }];
 
     for (mode, fake_ip, local_dns) in [
         (RouteMode::Rule, false, "223.5.5.5"),
@@ -794,6 +799,7 @@ fn test_singbox_v114_all_8_protocols_strict_check() {
         let compiled = SingBox114Compiler::compile(&CompileInput {
             nodes: &nodes,
             chains: &[],
+        groups: &[],
             rules: &rules,
             app_rules: &[],
             extra_ports: &extra_ports,
@@ -869,6 +875,7 @@ async fn test_real_singbox_multiport_hotswitch_and_bad_config_rollback() {
     let compiled = SingBox114Compiler::compile(&CompileInput {
         nodes: &nodes,
         chains: &[],
+        groups: &[],
         rules: &rules,
         app_rules: &[],
         extra_ports: &extra_ports,
@@ -1119,6 +1126,7 @@ fn test_route_eval_history_platform_and_extended_dns_v114_check() {
         let compiled = SingBox114Compiler::compile(&CompileInput {
             nodes: &nodes,
             chains: &[],
+        groups: &[],
             rules: &rules,
             app_rules: &[],
             extra_ports: &[],
@@ -1588,6 +1596,7 @@ proxies:
         let compiled = SingBox114Compiler::compile(&CompileInput {
             nodes: &all_hy2,
             chains: &[],
+        groups: &[],
             rules: &rules,
             app_rules: &[],
             extra_ports: &[],
@@ -1683,6 +1692,7 @@ fn test_cgnat_mesh_vpn_bypass_compiler_dns_and_rule_set_mirrors() {
     let compiled = SingBox114Compiler::compile(&CompileInput {
         nodes: &nodes,
         chains: &[],
+        groups: &[],
         rules: &rules,
         app_rules: &[],
         extra_ports: &[],
@@ -1788,6 +1798,7 @@ fn test_cgnat_mesh_vpn_bypass_compiler_dns_and_rule_set_mirrors() {
         let compiled_real = SingBox114Compiler::compile(&CompileInput {
             nodes: &nodes,
             chains: &[],
+        groups: &[],
             rules: &rules,
             app_rules: &[],
             extra_ports: &[],
@@ -1844,6 +1855,7 @@ fn test_tun_route_exclude_subtracts_tun_subnet_and_fakeip_pool() {
     let compiled = SingBox114Compiler::compile(&CompileInput {
         nodes: std::slice::from_ref(&node),
         chains: &[],
+        groups: &[],
         rules: &[],
         app_rules: &[],
         extra_ports: &[],
@@ -1996,6 +2008,7 @@ fn test_proxy_chains_compilation_wireguard_tree_shaking_and_fallback() {
     let compiled = SingBox114Compiler::compile(&CompileInput {
         nodes: &nodes,
         chains: &chains,
+        groups: &[],
         rules: &rules,
         app_rules: &[],
         extra_ports: &[],
@@ -2326,6 +2339,7 @@ proxies:
         let compiled = SingBox114Compiler::compile(&CompileInput {
             nodes: &all_nodes,
             chains: &[],
+        groups: &[],
             rules: &rules,
             app_rules: &[],
             extra_ports: &[],
@@ -3384,5 +3398,259 @@ fn test_legacy_same_name_subscriptions_require_explicit_disambiguation_before_co
     assert_eq!(store.count_subscription_nodes("sub-dup-1")?, 1);
     assert_eq!(store.count_subscription_nodes("sub-dup-2")?, 0);
 
+    Ok(())
+}
+
+#[test]
+fn test_router_mode_groups_paired_ports_heterogeneous_gcp_and_auth() -> anyhow::Result<()> {
+    use bypax_core::model::{OutboundGroup, OutboundGroupKind, RouterSettings};
+
+    let mut nodes = vec![
+        NodeIR::new("n-arm-hy2", Protocol::Hysteria2, "AU oracle-arm HY2", "198.51.100.10", 22371, "oracle-arm"),
+        NodeIR::new("n-arm-vless", Protocol::Vless, "AU oracle-arm VLESS", "198.51.100.10", 22374, "oracle-arm"),
+        NodeIR::new("n-arm-wss", Protocol::Vless, "AU oracle-arm CF Edge", "127.0.0.1", 30781, "oracle-arm"),
+        NodeIR::new("n-gcp-hy2", Protocol::Hysteria2, "US gcp HY2", "198.51.100.20", 443, "gcp"),
+        NodeIR::new("n-gcp-anytls", Protocol::Anytls, "US gcp AnyTLS", "198.51.100.20", 8443, "gcp"),
+        NodeIR::new("n-unused-dead", Protocol::Vless, "Dead Unused Node", "198.51.100.99", 443, "junk"),
+    ];
+    for n in &mut nodes {
+        n.password = Some("test-pass".to_string());
+        n.uuid = Some("11111111-2222-3333-4444-555555555555".to_string());
+    }
+
+    let groups = vec![
+        OutboundGroup {
+            id: "oracle-arm-direct".to_string(),
+            name: "oracle-arm Direct".to_string(),
+            kind: OutboundGroupKind::AutoSelector,
+            members: vec!["n-arm-hy2".to_string(), "n-arm-vless".to_string()],
+            default_member: None,
+            machine_id: Some("oracle-arm".to_string()),
+            lane: Some("direct".to_string()),
+            region: Some("AU".to_string()),
+            urltest_url: None,
+            interval: None,
+            tolerance: None,
+            managed_by: None,
+        },
+        OutboundGroup {
+            id: "oracle-arm-cfedge".to_string(),
+            name: "oracle-arm CF Edge".to_string(),
+            kind: OutboundGroupKind::Selector,
+            members: vec!["n-arm-wss".to_string()],
+            default_member: None,
+            machine_id: Some("oracle-arm".to_string()),
+            lane: Some("cfedge".to_string()),
+            region: Some("AU".to_string()),
+            urltest_url: None,
+            interval: None,
+            tolerance: None,
+            managed_by: None,
+        },
+        // Heterogeneous machine: GCP direct-only (no CF Edge group).
+        OutboundGroup {
+            id: "gcp-direct".to_string(),
+            name: "GCP Direct".to_string(),
+            kind: OutboundGroupKind::AutoSelector,
+            members: vec!["n-gcp-hy2".to_string(), "n-gcp-anytls".to_string()],
+            default_member: None,
+            machine_id: Some("gcp".to_string()),
+            lane: Some("direct".to_string()),
+            region: Some("US".to_string()),
+            urltest_url: None,
+            interval: None,
+            tolerance: None,
+            managed_by: None,
+        },
+    ];
+
+    let ports = vec![
+        InboundPort {
+            id: "port-7891".to_string(),
+            port: 7891,
+            note: "oracle-arm Direct".to_string(),
+            note_en: "oracle-arm Direct".to_string(),
+            target: "group:oracle-arm-direct".to_string(),
+            enabled: true,
+            allow_lan: true,
+            machine_id: Some("oracle-arm".to_string()),
+            lane: Some("direct".to_string()),
+            ..Default::default()
+        },
+        InboundPort {
+            id: "port-7991".to_string(),
+            port: 7991,
+            note: "oracle-arm CF Edge".to_string(),
+            note_en: "oracle-arm CF Edge".to_string(),
+            target: "group:oracle-arm-cfedge".to_string(),
+            enabled: true,
+            allow_lan: true,
+            machine_id: Some("oracle-arm".to_string()),
+            lane: Some("cfedge".to_string()),
+            ..Default::default()
+        },
+        InboundPort {
+            id: "port-7894".to_string(),
+            port: 7894,
+            note: "GCP Direct".to_string(),
+            note_en: "GCP Direct".to_string(),
+            target: "group:gcp-direct".to_string(),
+            enabled: true,
+            allow_lan: true,
+            machine_id: Some("gcp".to_string()),
+            lane: Some("direct".to_string()),
+            ..Default::default()
+        },
+        // Folded 10808 Home Direct port (overrides default mixed_port 10808 cleanly).
+        InboundPort {
+            id: "port-home-direct".to_string(),
+            port: 10808,
+            note: "R3S Home Direct".to_string(),
+            note_en: "R3S Home Direct".to_string(),
+            target: "direct".to_string(),
+            enabled: true,
+            allow_lan: false,
+            listen_addr: Some("100.64.0.4".to_string()),
+            ..Default::default()
+        },
+    ];
+
+    let settings = AppSettings {
+        mixed_port: 10808,
+        main_node_id: Some("group:gcp-direct".to_string()),
+        router: RouterSettings {
+            enabled: true,
+            transparent_mode: "redirect_tproxy".to_string(),
+            port_auth_enabled: true,
+            port_auth_username: Some("macuser".to_string()),
+            port_auth_password: Some("macpass".to_string()),
+            direct_domain_suffixes: vec!["example.internal".to_string()],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    let compiled = SingBox114Compiler::compile(&CompileInput {
+        nodes: &nodes,
+        chains: &[],
+        groups: &groups,
+        rules: &default_simple_rules(),
+        app_rules: &[],
+        extra_ports: &ports,
+        settings: &settings,
+        control_secret: "router-secret",
+        cache_db_path: None,
+        rule_cache: None,
+        platform: CompilePlatform::Linux,
+    })?;
+
+    // Tree-shaking: dead node must NOT be emitted.
+    assert!(!compiled.reachable_node_ids.contains(&"n-unused-dead".to_string()));
+    assert_eq!(compiled.reachable_nodes, 5);
+
+    // Check Linux router route settings (`default_mark: 100`, `find_process: false`).
+    let route = &compiled.config["route"];
+    assert_eq!(route["default_mark"], 100);
+    assert_eq!(route["find_process"], false);
+
+    // Check transparent inbounds + 4 extra ports (including 10808 without collision) and unified auth.
+    let inbounds = compiled.config["inbounds"].as_array().unwrap();
+    let tags: Vec<&str> = inbounds.iter().filter_map(|i| i["tag"].as_str()).collect();
+    assert!(tags.contains(&"dns-in"));
+    assert!(tags.contains(&"redirect-in"));
+    assert!(tags.contains(&"tproxy-in"));
+    assert!(tags.contains(&"port-7891"));
+    assert!(tags.contains(&"port-7991"));
+    assert!(tags.contains(&"port-7894"));
+    assert!(tags.contains(&"port-home-direct"));
+    assert!(!tags.contains(&"in-10808"), "extra port 10808 should cleanly override default mixed port");
+
+    let p7894 = inbounds.iter().find(|i| i["tag"] == "port-7894").unwrap();
+    assert_eq!(p7894["users"][0]["username"], "macuser");
+    assert_eq!(p7894["users"][0]["password"], "macpass");
+    let phome = inbounds.iter().find(|i| i["tag"] == "port-home-direct").unwrap();
+    assert_eq!(phome["listen"], "100.64.0.4");
+
+    // Check synthesized AutoSelector + Selector outbounds.
+    let outbounds = compiled.config["outbounds"].as_array().unwrap();
+    let ob_tags: Vec<&str> = outbounds.iter().filter_map(|o| o["tag"].as_str()).collect();
+    assert!(ob_tags.contains(&"grp-oracle-arm-direct"));
+    assert!(ob_tags.contains(&"auto-grp-oracle-arm-direct"));
+    assert!(ob_tags.contains(&"grp-oracle-arm-cfedge"));
+    assert!(ob_tags.contains(&"grp-gcp-direct"));
+    assert!(ob_tags.contains(&"auto-grp-gcp-direct"));
+    assert!(!ob_tags.contains(&"n-unused-dead"));
+
+    let main_exit = outbounds.iter().find(|o| o["tag"] == "main-exit").unwrap();
+    assert_eq!(main_exit["default"], "grp-gcp-direct");
+
+    // Dedicated ports with bypass_route_mode must sit BEFORE clash_mode:direct and clash_mode:global!
+    let r_rules = route["rules"].as_array().unwrap();
+    let idx_p7894 = r_rules
+        .iter()
+        .position(|r| r["inbound"] == serde_json::json!(["port-7894"]))
+        .expect("port-7894 rule");
+    let idx_clash_direct = r_rules
+        .iter()
+        .position(|r| r["clash_mode"] == "direct")
+        .expect("clash_mode direct rule");
+    assert!(
+        idx_p7894 < idx_clash_direct,
+        "dedicated port rules must precede clash_mode rules"
+    );
+    assert_eq!(r_rules[idx_p7894]["outbound"], "grp-gcp-direct");
+
+    // Store persistence round-trip for outbound_groups.
+    let tmp = tempfile::tempdir()?;
+    let store = Store::open(&tmp.path().join("router.db"))?;
+    for g in &groups {
+        store.upsert_group(g)?;
+    }
+    let loaded_groups = store.list_groups()?;
+    assert_eq!(loaded_groups.len(), 3);
+    assert_eq!(loaded_groups[2].id, "gcp-direct");
+    assert!(store.delete_group("oracle-arm-cfedge")?);
+    assert_eq!(store.list_groups()?.len(), 2);
+
+    // If real sing-box binary is available, run preflight check (strip default_mark on non-Linux hosts).
+    if let Some(sb) = find_test_singbox() {
+        let mut check_cfg = compiled.config.clone();
+        if !cfg!(target_os = "linux") {
+            if let Some(obj) = check_cfg["route"].as_object_mut() {
+                obj.remove("default_mark");
+            }
+        }
+        let report = SingBox114Compiler::preflight_check(&sb, &check_cfg)?;
+        assert!(
+            report.ok,
+            "sing-box v1.14 router config check failed: stderr={} stdout={}",
+            report.stderr, report.stdout
+        );
+        assert!(
+            report.deprecated_warnings.is_empty(),
+            "unexpected deprecation warnings: {:?}",
+            report.deprecated_warnings
+        );
+    }
+
+    Ok(())
+}
+
+#[test]
+fn test_validate_elf_binary_aarch64_and_mismatch() -> anyhow::Result<()> {
+    use bypax_core::updater::{validate_elf_binary, ELF_MACHINE_AARCH64, ELF_MACHINE_X86_64};
+
+    let tmp = tempfile::tempdir()?;
+    let elf_path = tmp.path().join("bypax-routerd");
+    let mut bytes = vec![0u8; 4096];
+    bytes[0..4].copy_from_slice(&[0x7F, b'E', b'L', b'F']);
+    bytes[4] = 2; // 64-bit
+    bytes[5] = 1; // little-endian
+    bytes[18..20].copy_from_slice(&ELF_MACHINE_AARCH64.to_le_bytes());
+    std::fs::write(&elf_path, &bytes)?;
+
+    validate_elf_binary(&elf_path, 1024, Some(ELF_MACHINE_AARCH64))?;
+    assert!(validate_elf_binary(&elf_path, 1024, Some(ELF_MACHINE_X86_64)).is_err());
+    assert!(validate_elf_binary(&elf_path, 8192, Some(ELF_MACHINE_AARCH64)).is_err());
     Ok(())
 }

@@ -1,10 +1,10 @@
 use crate::model::{
     AppProxyRule, AppSettings, ConnectionHistoryRecord, DomainOverride, InboundPort,
     LegacySubscriptionAmbiguity, LegacySubscriptionCandidate, NetworkSnapshot, NodeIR,
-    PlatformTrafficStat, ProxyChain, RouteRegressionCase, RouteRegressionCaseResult,
-    RulePresetSpec, SimpleRoutingRule, SubscriptionAffectedReference, SubscriptionCommitResult, SubscriptionFieldDiff, SubscriptionGroup, SubscriptionNodeChange,
-    SubscriptionNodeSummary, SubscriptionRefreshPreview, SubscriptionUndoInfo,
-    SubscriptionUndoResult,
+    OutboundGroup, PlatformTrafficStat, ProxyChain, RouteRegressionCase, RouteRegressionCaseResult,
+    RulePresetSpec, SimpleRoutingRule, SubscriptionAffectedReference, SubscriptionCommitResult,
+    SubscriptionFieldDiff, SubscriptionGroup, SubscriptionNodeChange, SubscriptionNodeSummary,
+    SubscriptionRefreshPreview, SubscriptionUndoInfo, SubscriptionUndoResult,
 };
 use anyhow::{anyhow, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
@@ -1126,6 +1126,11 @@ impl Store {
                 payload TEXT NOT NULL
             );
             CREATE TABLE IF NOT EXISTS proxy_chains (
+                id TEXT PRIMARY KEY,
+                sort_order INTEGER NOT NULL DEFAULT 0,
+                payload TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS outbound_groups (
                 id TEXT PRIMARY KEY,
                 sort_order INTEGER NOT NULL DEFAULT 0,
                 payload TEXT NOT NULL
@@ -2638,6 +2643,42 @@ impl Store {
         let changed = self
             .conn
             .execute("DELETE FROM proxy_chains WHERE id = ?1", params![id])?;
+        Ok(changed > 0)
+    }
+
+    pub fn list_groups(&self) -> Result<Vec<OutboundGroup>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT payload FROM outbound_groups ORDER BY sort_order ASC, rowid ASC")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            if let Ok(group) = serde_json::from_str::<OutboundGroup>(&row?) {
+                out.push(group);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn upsert_group(&self, group: &OutboundGroup) -> Result<()> {
+        let payload = serde_json::to_string(group)?;
+        let max_order: i64 = self.conn.query_row(
+            "SELECT COALESCE(MAX(sort_order), 0) FROM outbound_groups",
+            [],
+            |r| r.get(0),
+        )?;
+        self.conn.execute(
+            "INSERT INTO outbound_groups (id, sort_order, payload) VALUES (?1, ?2, ?3)
+             ON CONFLICT(id) DO UPDATE SET payload = excluded.payload",
+            params![group.id, max_order + 1, payload],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_group(&self, id: &str) -> Result<bool> {
+        let changed = self
+            .conn
+            .execute("DELETE FROM outbound_groups WHERE id = ?1", params![id])?;
         Ok(changed > 0)
     }
 

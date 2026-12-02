@@ -38,6 +38,9 @@ const FAT_MAGIC: u32 = 0xCAFE_BABE;
 const FAT_MAGIC_64: u32 = 0xCAFE_BABF;
 pub const MACHO_CPU_TYPE_X86_64: u32 = 0x0100_0007;
 pub const MACHO_CPU_TYPE_ARM64: u32 = 0x0100_000C;
+pub const ELF_MACHINE_X86_64: u16 = 62;
+pub const ELF_MACHINE_AARCH64: u16 = 183;
+const ELF_MAGIC: [u8; 4] = [0x7F, b'E', b'L', b'F'];
 const PROGRESS_EMIT_INTERVAL_MS: u64 = 100;
 const DEFAULT_SWAP_MAX_ATTEMPTS: usize = 25;
 const DEFAULT_SWAP_RETRY_DELAY_MS: u64 = 200;
@@ -633,6 +636,49 @@ pub fn expected_host_macho_cputype() -> Option<u32> {
     {
         None
     }
+}
+
+/// Validates that a file is a plausible 64-bit ELF executable with at least `min_bytes` size,
+/// matching `expected_machine` (`ELF_MACHINE_AARCH64` / `ELF_MACHINE_X86_64`) when specified.
+pub fn validate_elf_binary(
+    path: &Path,
+    min_bytes: u64,
+    expected_machine: Option<u16>,
+) -> Result<()> {
+    let meta = std::fs::metadata(path)
+        .with_context(|| format!("Missing ELF binary at {}", path.display()))?;
+    if meta.len() < min_bytes {
+        bail!(
+            "ELF binary too small ({} bytes; expected >= {} bytes)",
+            meta.len(),
+            min_bytes
+        );
+    }
+    let mut f = std::fs::File::open(path)?;
+    let mut hdr = [0u8; 20];
+    f.read_exact(&mut hdr)?;
+    if hdr[0..4] != ELF_MAGIC {
+        bail!("Invalid ELF magic header in {}", path.display());
+    }
+    if hdr[4] != 2 {
+        bail!("Expected 64-bit ELF class (2), got {}", hdr[4]);
+    }
+    let machine = if hdr[5] == 2 {
+        u16::from_be_bytes([hdr[18], hdr[19]])
+    } else {
+        u16::from_le_bytes([hdr[18], hdr[19]])
+    };
+    if let Some(exp) = expected_machine {
+        if machine != exp {
+            bail!(
+                "ELF architecture mismatch for {} (expected {}, got {})",
+                path.display(),
+                exp,
+                machine
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Validates that a file is a plausible 64-bit Mach-O or Universal (Fat) binary with at least

@@ -1,7 +1,7 @@
 use crate::model::{
     AppProxyRule, AppSettings, CompileOutput, DomainOverrideAction, InboundPort,
-    MissingAppTargetWarning, MissingChainWarning, NodeIR, PreflightReport, Protocol, ProxyChain,
-    SimpleRoutingRule,
+    MissingAppTargetWarning, MissingChainWarning, NodeIR, OutboundGroup, OutboundGroupKind,
+    PreflightReport, Protocol, ProxyChain, SimpleRoutingRule,
 };
 use crate::rule_cache::RuleCache;
 use anyhow::{anyhow, Context, Result};
@@ -57,6 +57,7 @@ impl CompilePlatform {
 pub struct CompileInput<'a> {
     pub nodes: &'a [NodeIR],
     pub chains: &'a [ProxyChain],
+    pub groups: &'a [OutboundGroup],
     pub rules: &'a [SimpleRoutingRule],
     pub app_rules: &'a [AppProxyRule],
     pub extra_ports: &'a [InboundPort],
@@ -65,6 +66,32 @@ pub struct CompileInput<'a> {
     pub cache_db_path: Option<&'a Path>,
     pub rule_cache: Option<&'a RuleCache>,
     pub platform: CompilePlatform,
+}
+
+pub fn group_outbound_tag(group_id: &str) -> String {
+    let clean: String = group_id
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let trimmed = clean.trim_matches('-');
+    if trimmed.is_empty() {
+        "grp-default".to_string()
+    } else if trimmed.starts_with("grp-") {
+        trimmed.to_string()
+    } else {
+        format!("grp-{}", trimmed)
+    }
+}
+
+pub fn auto_group_outbound_tag(group_id: &str) -> String {
+    format!("auto-{}", group_outbound_tag(group_id))
 }
 
 pub fn chain_outbound_tag(chain_id: &str) -> String {
@@ -246,17 +273,46 @@ impl SingBox114Compiler {
             input.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
         let chain_map: HashMap<&str, &ProxyChain> =
             input.chains.iter().map(|c| (c.id.as_str(), c)).collect();
+        let group_map: HashMap<&str, &OutboundGroup> =
+            input.groups.iter().map(|g| (g.id.as_str(), g)).collect();
 
-        // Collect all referenced logical auto-groups, concrete node IDs, and proxy chains.
+        // Collect all referenced logical auto-groups, concrete node IDs, proxy chains, and outbound groups.
         let mut needed_autos: BTreeSet<String> = BTreeSet::new();
         let mut reachable: BTreeSet<String> = BTreeSet::new();
         let mut reachable_chains: BTreeSet<String> = BTreeSet::new();
+        let mut reachable_groups: BTreeSet<String> = BTreeSet::new();
+        let mut visited_groups: HashSet<String> = HashSet::new();
         let mut missing_app_rule_targets: Vec<MissingAppTargetWarning> = Vec::new();
         let mut missing_chain_warnings: Vec<MissingChainWarning> = Vec::new();
         let mut warned_chains: HashSet<String> = HashSet::new();
 
-        // Pick active main exit (supports concrete node ID or `chain:<id>`, falling back to first node).
+        // Pick active main exit (supports `group:<id>`, `chain:<id>`, concrete node ID, or fallback).
         let default_member: String = match input.settings.main_node_id.as_deref() {
+            Some(raw) if raw.starts_with("group:") => {
+                let gid = raw.trim_start_matches("group:");
+                if group_map.contains_key(gid) {
+                    collect_target_reachability(
+                        raw,
+                        &node_map,
+                        &chain_map,
+                        &group_map,
+                        input.nodes,
+                        &mut needed_autos,
+                        &mut reachable,
+                        &mut reachable_chains,
+                        &mut reachable_groups,
+                        &mut visited_groups,
+                        &mut missing_chain_warnings,
+                        &mut warned_chains,
+                    );
+                    group_outbound_tag(gid)
+                } else if let Some(first) = input.nodes.first() {
+                    reachable.insert(first.id.clone());
+                    first.id.clone()
+                } else {
+                    "direct".to_string()
+                }
+            }
             Some(raw) if raw.starts_with("chain:") => {
                 let cid = raw.trim_start_matches("chain:");
                 match chain_map.get(cid) {
@@ -296,7 +352,31 @@ impl SingBox114Compiler {
                 id.to_string()
             }
             _ => {
-                if let Some(first) = input.nodes.first() {
+                if input.settings.router.enabled {
+                    if let Some(first_grp) = input.groups.iter().find(|g| !g.members.is_empty()) {
+                        let ref_str = format!("group:{}", first_grp.id);
+                        collect_target_reachability(
+                            &ref_str,
+                            &node_map,
+                            &chain_map,
+                            &group_map,
+                            input.nodes,
+                            &mut needed_autos,
+                            &mut reachable,
+                            &mut reachable_chains,
+                            &mut reachable_groups,
+                            &mut visited_groups,
+                            &mut missing_chain_warnings,
+                            &mut warned_chains,
+                        );
+                        group_outbound_tag(&first_grp.id)
+                    } else if let Some(first) = input.nodes.first() {
+                        reachable.insert(first.id.clone());
+                        first.id.clone()
+                    } else {
+                        "direct".to_string()
+                    }
+                } else if let Some(first) = input.nodes.first() {
                     reachable.insert(first.id.clone());
                     first.id.clone()
                 } else {
@@ -305,6 +385,28 @@ impl SingBox114Compiler {
             }
         };
 
+        // In router mode, keep all configured non-empty OutboundGroups reachable so the gateway
+        // `main-exit` selector can switch between any machine group in 0ms without core restart.
+        if input.settings.router.enabled {
+            for grp in input.groups.iter().filter(|g| !g.members.is_empty()) {
+                let ref_str = format!("group:{}", grp.id);
+                collect_target_reachability(
+                    &ref_str,
+                    &node_map,
+                    &chain_map,
+                    &group_map,
+                    input.nodes,
+                    &mut needed_autos,
+                    &mut reachable,
+                    &mut reachable_chains,
+                    &mut reachable_groups,
+                    &mut visited_groups,
+                    &mut missing_chain_warnings,
+                    &mut warned_chains,
+                );
+            }
+        }
+
         // Always collect targets from enabled rules, extra ports, app rules, and remote DNS detour
         // so 0ms live `clash_mode` switching between direct / global / rule works without restarting core.
         for port in input.extra_ports.iter().filter(|p| p.enabled) {
@@ -312,10 +414,13 @@ impl SingBox114Compiler {
                 &port.target,
                 &node_map,
                 &chain_map,
+                &group_map,
                 input.nodes,
                 &mut needed_autos,
                 &mut reachable,
                 &mut reachable_chains,
+                &mut reachable_groups,
+                &mut visited_groups,
                 &mut missing_chain_warnings,
                 &mut warned_chains,
             );
@@ -325,10 +430,13 @@ impl SingBox114Compiler {
                 &rule.target,
                 &node_map,
                 &chain_map,
+                &group_map,
                 input.nodes,
                 &mut needed_autos,
                 &mut reachable,
                 &mut reachable_chains,
+                &mut reachable_groups,
+                &mut visited_groups,
                 &mut missing_chain_warnings,
                 &mut warned_chains,
             );
@@ -338,15 +446,18 @@ impl SingBox114Compiler {
             if matches!(target, "" | "follow" | "main" | "direct" | "reject") {
                 continue;
             }
-            if target.starts_with("auto:") {
+            if target.starts_with("auto:") || target.starts_with("group:") {
                 collect_target_reachability(
                     target,
                     &node_map,
                     &chain_map,
+                    &group_map,
                     input.nodes,
                     &mut needed_autos,
                     &mut reachable,
                     &mut reachable_chains,
+                    &mut reachable_groups,
+                    &mut visited_groups,
                     &mut missing_chain_warnings,
                     &mut warned_chains,
                 );
@@ -396,10 +507,13 @@ impl SingBox114Compiler {
             &input.settings.dns_remote_detour,
             &node_map,
             &chain_map,
+            &group_map,
             input.nodes,
             &mut needed_autos,
             &mut reachable,
             &mut reachable_chains,
+            &mut reachable_groups,
+            &mut visited_groups,
             &mut missing_chain_warnings,
             &mut warned_chains,
         );
@@ -420,43 +534,154 @@ impl SingBox114Compiler {
         }
 
         // Determine active platform capture topology (mutually exclusive: TUN vs App Proxy).
-        let windows_app_proxy_active = input.platform == CompilePlatform::Windows
+        let router_active = input.settings.router.enabled;
+        let router_transparent_active = router_active
+            && input
+                .settings
+                .router
+                .transparent_mode
+                .eq_ignore_ascii_case("redirect_tproxy");
+        let windows_app_proxy_active = !router_active
+            && input.platform == CompilePlatform::Windows
             && input.settings.app_proxy_enabled
             && !input.settings.tun_enabled;
-        let macos_app_proxy_active = input.platform == CompilePlatform::MacOs
+        let macos_app_proxy_active = !router_active
+            && input.platform == CompilePlatform::MacOs
             && input.settings.app_proxy_enabled
             && !input.settings.tun_enabled;
-        let emit_tun_inbound = input.settings.tun_enabled || macos_app_proxy_active;
+        let emit_tun_inbound =
+            !router_active && (input.settings.tun_enabled || macos_app_proxy_active);
 
-        // Build inbounds: primary mixed port + enabled dedicated ports + optional app-proxy-in / TUN.
-        let listen_addr = if input.settings.allow_lan {
-            "0.0.0.0"
-        } else {
-            "127.0.0.1"
-        };
-        let mut inbounds: Vec<Value> = vec![json!({
-            "type": "mixed",
-            "tag": format!("in-{}", input.settings.mixed_port),
-            "listen": listen_addr,
-            "listen_port": input.settings.mixed_port,
-        })];
+        // Build inbounds: primary mixed port + router transparent/DNS inbounds + enabled dedicated ports.
+        let mut inbounds: Vec<Value> = Vec::new();
+        let mut reserved_ports: HashSet<u16> = HashSet::new();
 
-        for p in input
-            .extra_ports
-            .iter()
-            .filter(|p| p.enabled && p.port != input.settings.mixed_port)
+        if router_transparent_active {
+            let dns_port = if input.settings.router.dns_in_port == 0 {
+                5333
+            } else {
+                input.settings.router.dns_in_port
+            };
+            let redir_port = if input.settings.router.redirect_port == 0 {
+                5331
+            } else {
+                input.settings.router.redirect_port
+            };
+            let tproxy_port = if input.settings.router.tproxy_port == 0 {
+                5332
+            } else {
+                input.settings.router.tproxy_port
+            };
+            inbounds.push(json!({
+                "type": "direct",
+                "tag": "dns-in",
+                "listen": "::",
+                "listen_port": dns_port,
+            }));
+            inbounds.push(json!({
+                "type": "redirect",
+                "tag": "redirect-in",
+                "listen": "::",
+                "listen_port": redir_port,
+            }));
+            inbounds.push(json!({
+                "type": "tproxy",
+                "tag": "tproxy-in",
+                "listen": "::",
+                "listen_port": tproxy_port,
+                "network": "udp",
+            }));
+            reserved_ports.insert(dns_port);
+            reserved_ports.insert(redir_port);
+            reserved_ports.insert(tproxy_port);
+        }
+
+        let extra_overrides_mixed = router_active
+            && input
+                .extra_ports
+                .iter()
+                .any(|p| p.enabled && p.port == input.settings.mixed_port);
+        if input.settings.mixed_port > 0
+            && !extra_overrides_mixed
+            && !reserved_ports.contains(&input.settings.mixed_port)
         {
-            let p_listen = if p.allow_lan || input.settings.allow_lan {
+            let listen_addr = if input.settings.allow_lan {
                 "0.0.0.0"
             } else {
                 "127.0.0.1"
             };
             inbounds.push(json!({
                 "type": "mixed",
-                "tag": p.id,
-                "listen": p_listen,
-                "listen_port": p.port,
+                "tag": format!("in-{}", input.settings.mixed_port),
+                "listen": listen_addr,
+                "listen_port": input.settings.mixed_port,
             }));
+            reserved_ports.insert(input.settings.mixed_port);
+        }
+
+        let mut active_extra_ports: Vec<&InboundPort> = Vec::new();
+        for p in input.extra_ports.iter().filter(|p| p.enabled && p.port > 0) {
+            if reserved_ports.contains(&p.port) {
+                continue;
+            }
+            reserved_ports.insert(p.port);
+            active_extra_ports.push(p);
+
+            let p_type = match p.protocol.trim().to_ascii_lowercase().as_str() {
+                "socks" | "socks5" => "socks",
+                "http" => "http",
+                _ => "mixed",
+            };
+            let default_p_listen = if p.allow_lan || input.settings.allow_lan {
+                "0.0.0.0"
+            } else {
+                "127.0.0.1"
+            };
+            let p_listen = p
+                .listen_addr
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(default_p_listen);
+            let mut in_obj = Map::new();
+            in_obj.insert("type".to_string(), json!(p_type));
+            in_obj.insert("tag".to_string(), json!(p.id));
+            in_obj.insert("listen".to_string(), json!(p_listen));
+            in_obj.insert("listen_port".to_string(), json!(p.port));
+
+            let port_creds = match (
+                p.username.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+                p.password.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+            ) {
+                (Some(u), Some(pw)) => Some((u, pw)),
+                _ if router_active && input.settings.router.port_auth_enabled => match (
+                    input
+                        .settings
+                        .router
+                        .port_auth_username
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty()),
+                    input
+                        .settings
+                        .router
+                        .port_auth_password
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty()),
+                ) {
+                    (Some(u), Some(pw)) => Some((u, pw)),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some((u, pw)) = port_creds {
+                in_obj.insert(
+                    "users".to_string(),
+                    json!([{ "username": u, "password": pw }]),
+                );
+            }
+            inbounds.push(Value::Object(in_obj));
         }
 
         let mut win_app_auth_routes: Vec<(String, String)> = Vec::new();
@@ -581,17 +806,42 @@ impl SingBox114Compiler {
         let mut synthesized_groups: Vec<String> = Vec::new();
 
         // Always synthesize `main-exit` selector so Control API hot-switch works in 0ms.
-        let mut main_selector_members: Vec<String> = reachable.iter().cloned().collect();
-        for cid in &reachable_chains {
-            main_selector_members.push(chain_outbound_tag(cid));
+        let mut main_selector_members: Vec<String> = Vec::new();
+        let mut main_seen: HashSet<String> = HashSet::new();
+        for gid in &reachable_groups {
+            let tag = group_outbound_tag(gid);
+            if main_seen.insert(tag.clone()) {
+                main_selector_members.push(tag);
+            }
         }
-        main_selector_members.push("direct".to_string());
+        for nid in &reachable {
+            if main_seen.insert(nid.clone()) {
+                main_selector_members.push(nid.clone());
+            }
+        }
+        for cid in &reachable_chains {
+            let tag = chain_outbound_tag(cid);
+            if main_seen.insert(tag.clone()) {
+                main_selector_members.push(tag);
+            }
+        }
+        if main_seen.insert("direct".to_string()) {
+            main_selector_members.push("direct".to_string());
+        }
+        let effective_default_member = if main_seen.contains(&default_member) {
+            default_member.clone()
+        } else {
+            main_selector_members
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "direct".to_string())
+        };
 
         outbounds.push(json!({
             "type": "selector",
             "tag": "main-exit",
             "outbounds": main_selector_members,
-            "default": default_member,
+            "default": effective_default_member,
         }));
         synthesized_groups.push("main-exit".to_string());
 
@@ -607,7 +857,7 @@ impl SingBox114Compiler {
             let tag = auto_target_to_tag(auto_key);
             let matched = match_auto_nodes(auto_key, input.nodes);
             let members: Vec<String> = if matched.is_empty() {
-                vec![default_member.clone()]
+                vec![effective_default_member.clone()]
             } else {
                 matched
             };
@@ -621,6 +871,129 @@ impl SingBox114Compiler {
             }));
             synthesized_groups.push(tag.clone());
             auto_tag_map.insert(auto_key.clone(), tag);
+        }
+
+        // Synthesize explicit OutboundGroups (machine direct pools, CF Edge selectors, etc.).
+        for gid in &reachable_groups {
+            let Some(group) = group_map.get(gid.as_str()) else {
+                continue;
+            };
+            let base_tag = group_outbound_tag(&group.id);
+            let mut resolved_members: Vec<String> = Vec::new();
+            let mut seen_mem: HashSet<String> = HashSet::new();
+            for raw_m in &group.members {
+                let clean = raw_m.trim().strip_prefix("node:").unwrap_or(raw_m.trim());
+                if clean.is_empty() {
+                    continue;
+                }
+                let tag = resolve_compiled_outbound(
+                    clean,
+                    &auto_tag_map,
+                    &reachable,
+                    &reachable_chains,
+                    &reachable_groups,
+                );
+                if tag == "reject" || tag == base_tag || tag == "main-exit" {
+                    continue;
+                }
+                if seen_mem.insert(tag.clone()) {
+                    resolved_members.push(tag);
+                }
+            }
+            if resolved_members.is_empty() {
+                resolved_members.push("direct".to_string());
+            }
+
+            let grp_url = group
+                .urltest_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&input.settings.latency_test_url);
+            let grp_interval = group
+                .interval
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(urltest_interval);
+            let grp_tol = group.tolerance.unwrap_or(urltest_tolerance).clamp(10, 2000);
+
+            match group.kind {
+                OutboundGroupKind::Selector => {
+                    let def = group
+                        .default_member
+                        .as_deref()
+                        .map(|m| {
+                            let clean = m.trim().strip_prefix("node:").unwrap_or(m.trim());
+                            resolve_compiled_outbound(
+                                clean,
+                                &auto_tag_map,
+                                &reachable,
+                                &reachable_chains,
+                                &reachable_groups,
+                            )
+                        })
+                        .filter(|t| resolved_members.contains(t))
+                        .unwrap_or_else(|| resolved_members[0].clone());
+                    outbounds.push(json!({
+                        "type": "selector",
+                        "tag": base_tag,
+                        "outbounds": resolved_members,
+                        "default": def,
+                        "interrupt_exist_connections": false,
+                    }));
+                    synthesized_groups.push(base_tag);
+                }
+                OutboundGroupKind::UrlTest => {
+                    outbounds.push(json!({
+                        "type": "urltest",
+                        "tag": base_tag,
+                        "outbounds": resolved_members,
+                        "url": grp_url,
+                        "interval": grp_interval,
+                        "tolerance": grp_tol,
+                    }));
+                    synthesized_groups.push(base_tag);
+                }
+                OutboundGroupKind::AutoSelector => {
+                    let auto_tag = auto_group_outbound_tag(&group.id);
+                    outbounds.push(json!({
+                        "type": "urltest",
+                        "tag": auto_tag,
+                        "outbounds": resolved_members,
+                        "url": grp_url,
+                        "interval": grp_interval,
+                        "tolerance": grp_tol,
+                    }));
+                    let mut sel_members = Vec::with_capacity(resolved_members.len() + 1);
+                    sel_members.push(auto_tag.clone());
+                    sel_members.extend(resolved_members);
+                    let def = group
+                        .default_member
+                        .as_deref()
+                        .map(|m| {
+                            let clean = m.trim().strip_prefix("node:").unwrap_or(m.trim());
+                            resolve_compiled_outbound(
+                                clean,
+                                &auto_tag_map,
+                                &reachable,
+                                &reachable_chains,
+                                &reachable_groups,
+                            )
+                        })
+                        .filter(|t| sel_members.contains(t))
+                        .unwrap_or_else(|| auto_tag.clone());
+                    outbounds.push(json!({
+                        "type": "selector",
+                        "tag": base_tag,
+                        "outbounds": sel_members,
+                        "default": def,
+                        "interrupt_exist_connections": false,
+                    }));
+                    synthesized_groups.push(auto_tag);
+                    synthesized_groups.push(base_tag);
+                }
+            }
         }
 
         // Direct outbound is always present.
@@ -680,8 +1053,9 @@ impl SingBox114Compiler {
         }
 
         // Build route rules & optional local .srs rule sets (3-tier offline fallback).
-        // `clash_mode` rules sit immediately after sniff / hijack-dns / private LAN bypass so
-        // PATCH /configs {"mode":"direct"|"global"|"rule"} switches live traffic in 0ms.
+        // `clash_mode` rules sit immediately after sniff / hijack-dns / private LAN bypass and
+        // pinned dedicated ports so PATCH /configs {"mode":"direct"|"global"|"rule"} switches
+        // LAN/system traffic in 0ms without disrupting pinned machine-group ports.
         let mut route_rules: Vec<Value> = Vec::new();
         if input.settings.sniff_enabled {
             let timeout = input.settings.sniff_timeout.trim();
@@ -691,6 +1065,9 @@ impl SingBox114Compiler {
                 route_rules.push(json!({ "action": "sniff", "timeout": timeout }));
             }
         }
+        if router_transparent_active {
+            route_rules.push(json!({ "inbound": ["dns-in"], "action": "hijack-dns" }));
+        }
         route_rules.push(json!({ "protocol": "dns", "action": "hijack-dns" }));
         route_rules.push(json!({ "ip_is_private": true, "outbound": "direct" }));
         route_rules.push(json!({ "ip_cidr": CGNAT_MESH_CIDRS, "outbound": "direct" }));
@@ -698,6 +1075,50 @@ impl SingBox114Compiler {
             "domain_suffix": MESH_AND_LOCAL_DOMAIN_SUFFIXES,
             "outbound": "direct"
         }));
+
+        // Dedicated ports with `bypass_route_mode: true` sit BEFORE `clash_mode` so switching
+        // LAN gateway mode never hijacks remote Mac machine-group ports or Home Direct ports.
+        for port in active_extra_ports.iter().filter(|p| p.bypass_route_mode) {
+            let clean_target = port.target.trim().strip_prefix("node:").unwrap_or(port.target.trim());
+            let resolved = resolve_compiled_outbound(
+                clean_target,
+                &auto_tag_map,
+                &reachable,
+                &reachable_chains,
+                &reachable_groups,
+            );
+            if resolved == "reject" {
+                route_rules.push(json!({
+                    "inbound": [port.id],
+                    "action": "reject"
+                }));
+            } else {
+                route_rules.push(json!({
+                    "inbound": [port.id],
+                    "outbound": resolved
+                }));
+            }
+        }
+
+        let router_direct_suffixes: Vec<String> = if router_active {
+            input
+                .settings
+                .router
+                .direct_domain_suffixes
+                .iter()
+                .map(|s| s.trim().trim_start_matches('.').to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        if !router_direct_suffixes.is_empty() {
+            route_rules.push(json!({
+                "domain_suffix": router_direct_suffixes,
+                "outbound": "direct"
+            }));
+        }
+
         route_rules.push(json!({ "clash_mode": "direct", "outbound": "direct" }));
 
         // Windows App Proxy single-port SOCKS5 `auth_user` routing (explicit non-follow pins).
@@ -710,6 +1131,7 @@ impl SingBox114Compiler {
                     &auto_tag_map,
                     &reachable,
                     &reachable_chains,
+                    &reachable_groups,
                 );
                 if resolved == "reject" {
                     route_rules.push(json!({
@@ -749,9 +1171,13 @@ impl SingBox114Compiler {
                     let valid_chain = stripped
                         .strip_prefix("chain:")
                         .is_some_and(|cid| reachable_chains.contains(cid));
+                    let valid_group = stripped
+                        .strip_prefix("group:")
+                        .is_some_and(|gid| reachable_groups.contains(gid));
                     if matches!(stripped, "direct" | "reject" | "main")
                         || stripped.starts_with("auto:")
                         || valid_chain
+                        || valid_group
                         || reachable.contains(stripped)
                     {
                         Some(resolve_compiled_outbound(
@@ -759,6 +1185,7 @@ impl SingBox114Compiler {
                             &auto_tag_map,
                             &reachable,
                             &reachable_chains,
+                            &reachable_groups,
                         ))
                     } else {
                         // Missing node or broken chain safely falls back to `follow`.
@@ -844,13 +1271,15 @@ impl SingBox114Compiler {
         let mut rule_sets: Vec<Value> = Vec::new();
         let mut added_rule_sets: HashSet<String> = HashSet::new();
 
-        // Dedicated extra port bindings take priority over generic domain rules in rule mode.
-        for port in input.extra_ports.iter().filter(|p| p.enabled && p.port != input.settings.mixed_port) {
+        // Dedicated extra port bindings with `bypass_route_mode: false` take priority over generic domain rules in rule mode.
+        for port in active_extra_ports.iter().filter(|p| !p.bypass_route_mode) {
+            let clean_target = port.target.trim().strip_prefix("node:").unwrap_or(port.target.trim());
             let resolved = resolve_compiled_outbound(
-                &port.target,
+                clean_target,
                 &auto_tag_map,
                 &reachable,
                 &reachable_chains,
+                &reachable_groups,
             );
             if resolved == "reject" {
                 route_rules.push(json!({
@@ -977,6 +1406,7 @@ impl SingBox114Compiler {
                 &auto_tag_map,
                 &reachable,
                 &reachable_chains,
+                &reachable_groups,
             );
             if resolved == "reject" {
                 rule_obj.insert("action".to_string(), json!("reject"));
@@ -1001,6 +1431,7 @@ impl SingBox114Compiler {
             &auto_tag_map,
             &reachable,
             &reachable_chains,
+            &reachable_groups,
         );
         let remote_detour_opt = if remote_detour_resolved == "direct"
             || remote_detour_resolved == "reject"
@@ -1150,6 +1581,34 @@ impl SingBox114Compiler {
             "domain_suffix": MESH_AND_LOCAL_DOMAIN_SUFFIXES,
             "server": "dns-system"
         }));
+        if !router_direct_suffixes.is_empty() {
+            dns_rules.push(json!({
+                "domain_suffix": router_direct_suffixes,
+                "server": "dns-local"
+            }));
+        }
+        if router_active && input.settings.router.adblock_enabled {
+            let ads_tag = "geosite-category-ads-all";
+            if !added_rule_sets.contains(ads_tag) {
+                if let Some(cache) = input.rule_cache {
+                    if let Some(local_path) = cache.local_srs_path(ads_tag) {
+                        added_rule_sets.insert(ads_tag.to_string());
+                        rule_sets.push(json!({
+                            "type": "local",
+                            "tag": ads_tag,
+                            "format": "binary",
+                            "path": local_path.to_string_lossy(),
+                        }));
+                    }
+                }
+            }
+            if added_rule_sets.contains(ads_tag) {
+                dns_rules.push(json!({
+                    "rule_set": [ads_tag],
+                    "action": "reject"
+                }));
+            }
+        }
         if added_rule_sets.contains("geosite-private") {
             dns_rules.push(json!({
                 "rule_set": ["geosite-private"],
@@ -1246,8 +1705,21 @@ impl SingBox114Compiler {
         let mut route_obj = Map::new();
         route_obj.insert(
             "find_process".to_string(),
-            json!(input.settings.find_process || macos_app_proxy_active),
+            json!(if router_active {
+                false
+            } else {
+                input.settings.find_process || macos_app_proxy_active
+            }),
         );
+        if router_active
+            && input.platform == CompilePlatform::Linux
+            && input.settings.router.routing_mark > 0
+        {
+            route_obj.insert(
+                "default_mark".to_string(),
+                json!(input.settings.router.routing_mark),
+            );
+        }
         route_obj.insert("default_http_client".to_string(), json!("proxy-http"));
         route_obj.insert("default_domain_resolver".to_string(), json!("dns-local"));
         route_obj.insert(
@@ -1391,20 +1863,48 @@ fn collect_target_reachability(
     target: &str,
     node_map: &HashMap<&str, &NodeIR>,
     chain_map: &HashMap<&str, &ProxyChain>,
+    group_map: &HashMap<&str, &OutboundGroup>,
     all_nodes: &[NodeIR],
     needed_autos: &mut BTreeSet<String>,
     reachable: &mut BTreeSet<String>,
     reachable_chains: &mut BTreeSet<String>,
+    reachable_groups: &mut BTreeSet<String>,
+    visited_groups: &mut HashSet<String>,
     missing_chain_warnings: &mut Vec<MissingChainWarning>,
     warned_chains: &mut HashSet<String>,
 ) {
-    if target == "direct" || target == "reject" || target == "main" {
+    let target = target.trim();
+    if target.is_empty() || target == "direct" || target == "reject" || target == "main" {
         return;
     }
     if target.starts_with("auto:") {
         needed_autos.insert(target.to_string());
         for id in match_auto_nodes(target, all_nodes) {
             reachable.insert(id);
+        }
+        return;
+    }
+    if let Some(gid) = target.strip_prefix("group:") {
+        if let Some(group) = group_map.get(gid) {
+            reachable_groups.insert(group.id.clone());
+            if visited_groups.insert(group.id.clone()) {
+                for member in &group.members {
+                    collect_target_reachability(
+                        member,
+                        node_map,
+                        chain_map,
+                        group_map,
+                        all_nodes,
+                        needed_autos,
+                        reachable,
+                        reachable_chains,
+                        reachable_groups,
+                        visited_groups,
+                        missing_chain_warnings,
+                        warned_chains,
+                    );
+                }
+            }
         }
         return;
     }
@@ -1427,8 +1927,9 @@ fn collect_target_reachability(
         }
         return;
     }
-    if node_map.contains_key(target) {
-        reachable.insert(target.to_string());
+    let clean_id = target.strip_prefix("node:").unwrap_or(target);
+    if node_map.contains_key(clean_id) {
+        reachable.insert(clean_id.to_string());
     }
 }
 
@@ -1475,6 +1976,7 @@ fn resolve_compiled_outbound(
     auto_tag_map: &HashMap<String, String>,
     reachable: &BTreeSet<String>,
     reachable_chains: &BTreeSet<String>,
+    reachable_groups: &BTreeSet<String>,
 ) -> String {
     match target {
         "direct" => "direct".to_string(),
@@ -1484,6 +1986,14 @@ fn resolve_compiled_outbound(
             .get(t)
             .cloned()
             .unwrap_or_else(|| "main-exit".to_string()),
+        t if t.starts_with("group:") => {
+            let gid = t.trim_start_matches("group:");
+            if reachable_groups.contains(gid) {
+                group_outbound_tag(gid)
+            } else {
+                "main-exit".to_string()
+            }
+        }
         t if t.starts_with("chain:") => {
             let cid = t.trim_start_matches("chain:");
             if reachable_chains.contains(cid) {
