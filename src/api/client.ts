@@ -365,51 +365,57 @@ export const api = {
   },
 
   async previewSubscriptionRefresh(id: string): Promise<SubscriptionRefreshPreview> {
-    if (!isTauriEnv()) {
-      return mockBackend.previewSubscriptionRefresh(id);
-    }
-    return invoke<SubscriptionRefreshPreview>("preview_subscription_refresh", { id });
+    return invokeRpc<SubscriptionRefreshPreview>(
+      "preview_subscription_refresh",
+      { id },
+      () => mockBackend.previewSubscriptionRefresh(id),
+    );
   },
 
   async commitSubscriptionRefresh(
     id: string,
     previewToken: string,
   ): Promise<SubscriptionCommitResult> {
-    if (!isTauriEnv()) {
-      return mockBackend.commitSubscriptionRefresh(id, previewToken);
-    }
-    return invoke<SubscriptionCommitResult>("commit_subscription_refresh", { id, previewToken });
+    return invokeRpc<SubscriptionCommitResult>(
+      "commit_subscription_refresh",
+      { id, previewToken },
+      () => mockBackend.commitSubscriptionRefresh(id, previewToken),
+    );
   },
 
   async cancelSubscriptionPreview(previewToken: string): Promise<boolean> {
-    if (!isTauriEnv()) {
-      return mockBackend.cancelSubscriptionPreview(previewToken);
-    }
-    return invoke<boolean>("cancel_subscription_preview", { previewToken });
+    return invokeRpc<boolean>(
+      "cancel_subscription_preview",
+      { previewToken },
+      () => mockBackend.cancelSubscriptionPreview(previewToken),
+    );
   },
 
   async undoSubscriptionRefresh(id: string): Promise<SubscriptionUndoResult> {
-    if (!isTauriEnv()) {
-      return mockBackend.undoSubscriptionRefresh(id);
-    }
-    return invoke<SubscriptionUndoResult>("undo_subscription_refresh", { id });
+    return invokeRpc<SubscriptionUndoResult>(
+      "undo_subscription_refresh",
+      { id },
+      () => mockBackend.undoSubscriptionRefresh(id),
+    );
   },
 
   async resolveLegacySubscriptionOwnership(
     id: string,
     claimUnowned: boolean,
   ): Promise<number> {
-    if (!isTauriEnv()) {
-      return mockBackend.resolveLegacySubscriptionOwnership(id, claimUnowned);
-    }
-    return invoke<number>("resolve_legacy_subscription_ownership", { id, claimUnowned });
+    return invokeRpc<number>(
+      "resolve_legacy_subscription_ownership",
+      { id, claimUnowned },
+      () => mockBackend.resolveLegacySubscriptionOwnership(id, claimUnowned),
+    );
   },
 
   async listSubscriptionUndos(): Promise<SubscriptionUndoInfo[]> {
-    if (!isTauriEnv()) {
-      return mockBackend.listSubscriptionUndos();
-    }
-    return invoke<SubscriptionUndoInfo[]>("list_subscription_undos");
+    return invokeRpc<SubscriptionUndoInfo[]>(
+      "list_subscription_undos",
+      undefined,
+      () => mockBackend.listSubscriptionUndos(),
+    );
   },
 
   async updateSubscription(
@@ -642,23 +648,35 @@ export const api = {
   },
 
   async listRouteRegressionCases(): Promise<RouteRegressionCase[]> {
-    if (!isTauriEnv()) return mockBackend.listRouteRegressionCases();
-    return invoke<RouteRegressionCase[]>("list_route_regression_cases");
+    return invokeRpc<RouteRegressionCase[]>(
+      "list_route_regression_cases",
+      undefined,
+      () => mockBackend.listRouteRegressionCases(),
+    );
   },
 
   async saveRouteRegressionCase(testCase: RouteRegressionCase): Promise<RouteRegressionCase> {
-    if (!isTauriEnv()) return mockBackend.saveRouteRegressionCase(testCase);
-    return invoke<RouteRegressionCase>("save_route_regression_case", { case: testCase });
+    return invokeRpc<RouteRegressionCase>(
+      "save_route_regression_case",
+      { case: testCase },
+      () => mockBackend.saveRouteRegressionCase(testCase),
+    );
   },
 
   async deleteRouteRegressionCase(id: string): Promise<boolean> {
-    if (!isTauriEnv()) return mockBackend.deleteRouteRegressionCase(id);
-    return invoke<boolean>("delete_route_regression_case", { id });
+    return invokeRpc<boolean>(
+      "delete_route_regression_case",
+      { id },
+      () => mockBackend.deleteRouteRegressionCase(id),
+    );
   },
 
   async runRouteRegressionCases(): Promise<RouteRegressionRunReport> {
-    if (!isTauriEnv()) return mockBackend.runRouteRegressionCases();
-    return invoke<RouteRegressionRunReport>("run_route_regression_cases");
+    return invokeRpc<RouteRegressionRunReport>(
+      "run_route_regression_cases",
+      undefined,
+      () => mockBackend.runRouteRegressionCases(),
+    );
   },
 
   async saveInboundPort(port: InboundPort): Promise<CompileOutput> {
@@ -891,7 +909,7 @@ export const api = {
   },
 
   async clearConnectionHistory(): Promise<void> {
-    if (isTauriEnv()) return invoke("clear_connection_history");
+    await invokeRpc<void>("clear_connection_history", undefined, () => undefined);
   },
 
   async closeConnection(id: string): Promise<void> {

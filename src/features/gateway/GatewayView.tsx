@@ -59,6 +59,7 @@ interface GatewayViewProps {
   onSaveGroup: (group: OutboundGroup) => Promise<void>;
   onDeleteGroup: (id: string) => Promise<void>;
   onSelectGroupMember: (groupId: string, member: string) => Promise<void>;
+  onSelectMainNode: (id: string) => Promise<void>;
   onCopySubscriptionUrl: (format: string) => Promise<void>;
   onCopyText: (text: string) => void;
 }
@@ -139,6 +140,7 @@ export function GatewayView({
   onSaveGroup,
   onDeleteGroup,
   onSelectGroupMember,
+  onSelectMainNode,
   onCopySubscriptionUrl,
   onCopyText,
 }: GatewayViewProps) {
@@ -290,6 +292,47 @@ export function GatewayView({
         })),
       });
     }
+    if (nodes.length > 0) {
+      out.push({
+        label: dict.routing.optNodesGroup,
+        options: nodes.map((n) => ({
+          value: n.id,
+          label: n.remark,
+          meta: PROTO_BADGES[n.protocol],
+          icon: n.region && n.region !== "OTHER" ? <RegionFlag code={n.region} size="xs" /> : undefined,
+        })),
+      });
+    }
+    return out;
+  }, [dict, groups, chains, nodes]);
+
+  const mainExitGroups = useMemo((): SelectGroup[] => {
+    const out: SelectGroup[] = [];
+    if (groups.length > 0) {
+      out.push({
+        label: dict.routing.optGroupsGroup,
+        options: groups.map((g) => ({
+          value: `group:${g.id}`,
+          label: g.name,
+          meta: `${g.members.length}`,
+          icon: g.region ? <RegionFlag code={g.region} size="xs" /> : undefined,
+        })),
+      });
+    }
+    if (chains.length > 0) {
+      out.push({
+        label: dict.routing.optChainsGroup,
+        options: chains.map((c) => ({
+          value: `chain:${c.id}`,
+          label: c.name,
+          meta: `${c.hops.length}H`,
+        })),
+      });
+    }
+    out.push({
+      label: dict.routing.optActionsGroup,
+      options: [{ value: "direct", label: dict.routing.optDirect }],
+    });
     if (nodes.length > 0) {
       out.push({
         label: dict.routing.optNodesGroup,
@@ -794,6 +837,23 @@ export function GatewayView({
                     {router.listenInterfaces.join(", ")}
                   </span>
                 </span>
+              </div>
+
+              {/* Transparent Proxy Default Main Exit Selector */}
+              <div className="flex flex-col gap-2 rounded-[9px] border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-3 py-2 sm:flex-row sm:items-center sm:justify-between">
+                <div className="flex shrink-0 items-center gap-1.5 text-[12px] font-medium text-[var(--text-secondary)]">
+                  <Server className="h-3.5 w-3.5 text-[var(--text-tertiary)]" strokeWidth={1.6} />
+                  <span>{dict.gateway.mainExitLabel}</span>
+                </div>
+                <div className="w-full min-w-0 sm:max-w-[290px]">
+                  <CustomSelect
+                    value={settings.mainNodeId ?? "direct"}
+                    onChange={(val) => void onSelectMainNode(val)}
+                    groups={mainExitGroups}
+                    placeholder={dict.gateway.mainExitPlaceholder}
+                    size="sm"
+                  />
+                </div>
               </div>
 
               {/* Kernel Bypass Stats Strip */}

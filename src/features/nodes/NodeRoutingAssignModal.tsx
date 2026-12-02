@@ -8,6 +8,7 @@ import type {
   BatchAssignRoutingPayload,
   InboundPort,
   NodeIR,
+  OutboundGroup,
   ProxyChain,
   SimpleRoutingRule,
 } from "../../types";
@@ -22,6 +23,7 @@ interface NodeRoutingAssignModalProps {
     | null;
   nodes: NodeIR[];
   chains: ProxyChain[];
+  groups?: OutboundGroup[];
   rules: SimpleRoutingRule[];
   appRules: AppProxyRule[];
   extraPorts: InboundPort[];
@@ -37,6 +39,7 @@ export function NodeRoutingAssignModal({
   target,
   nodes,
   chains,
+  groups = [],
   rules,
   appRules,
   extraPorts,
@@ -125,7 +128,7 @@ export function NodeRoutingAssignModal({
       const code = rawTarget.slice("auto:".length);
       return code === "ALL" ? dict.routing.optAutoAll : `Auto ${code}`;
     }
-    const res = resolveTargetExit(rawTarget, nodes, mainNodeId, targetLabels, chains);
+    const res = resolveTargetExit(rawTarget, nodes, mainNodeId, targetLabels, chains, groups);
     return res.label;
   };
 

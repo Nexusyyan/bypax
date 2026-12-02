@@ -40,6 +40,7 @@ import type {
   LatencyProgressEvent,
   NodeIR,
   NodeSubGroupMode,
+  OutboundGroup,
   ProxyChain,
   SimpleRoutingRule,
   SubscriptionCommitResult,
@@ -150,6 +151,7 @@ interface NodesViewProps {
   coreInfo: CoreInfo;
   nodes: NodeIR[];
   chains: ProxyChain[];
+  outboundGroups?: OutboundGroup[];
   subscriptions: SubscriptionGroup[];
   subscriptionUndos: SubscriptionUndoInfo[];
   rules: SimpleRoutingRule[];
@@ -210,6 +212,7 @@ export function NodesView({
   coreInfo,
   nodes,
   chains,
+  outboundGroups = [],
   subscriptions,
   subscriptionUndos,
   rules,
@@ -720,10 +723,12 @@ export function NodesView({
       if (!r.enabled || r.target === "direct" || r.target === "reject" || r.target === "main") {
         continue;
       }
-      const res = resolveTargetExit(r.target, nodes, mainNodeId, labels, chains);
+      const res = resolveTargetExit(r.target, nodes, mainNodeId, labels, chains, outboundGroups);
       const title = presets[r.id] ?? r.title;
       if (res.kind === "chain" && res.chain) {
         pushTag(`chain:${res.chain.id}`, title);
+      } else if (res.kind === "group") {
+        // OutboundGroup rules belong to the machine group rather than any single fallback node.
       } else if (res.node) {
         pushTag(res.node.id, title);
       }
@@ -756,7 +761,7 @@ export function NodesView({
       }
     }
     return map;
-  }, [rules, appRules, extraPorts, nodes, chains, mainNodeId, nodeById, dict]);
+  }, [rules, appRules, extraPorts, nodes, chains, outboundGroups, mainNodeId, nodeById, dict]);
 
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const virtualizer = useVirtualizer({
@@ -2634,6 +2639,7 @@ export function NodesView({
         target={assignTarget}
         nodes={nodes}
         chains={chains}
+        groups={outboundGroups}
         rules={rules}
         appRules={appRules}
         extraPorts={extraPorts}
