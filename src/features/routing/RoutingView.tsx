@@ -702,7 +702,7 @@ export function RoutingView({
       <div className="min-h-0 flex-1 overflow-auto">
         <div className="w-full space-y-5 px-4 py-4 lg:px-5">
           {/* Dedicated Route & DNS Target Tester Card */}
-          <div className="ui-card max-w-5xl overflow-hidden">
+          <div className="ui-card w-full overflow-hidden">
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-4 py-2">
             <span className="text-[11.5px] font-medium text-[var(--text-secondary)]">
               {dict.routing.testTitle}
@@ -877,7 +877,7 @@ export function RoutingView({
         />
 
         {/* Classic Community Site/IP Strategies */}
-        <div className="max-w-5xl space-y-2">
+        <div className="w-full space-y-2">
           <div className="flex items-center justify-between gap-2">
             <span className="text-[11.5px] font-medium text-[var(--text-secondary)]">
               {dict.routing.strategyLabel}
@@ -942,10 +942,10 @@ export function RoutingView({
 
         {/* Routing Rules List (B6: Full width!) */}
         <div className="ui-card w-full overflow-hidden">
-          <div className="grid grid-cols-12 border-b border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-4 py-2 text-[11.5px] font-medium text-[var(--text-secondary)]">
-            <div className="col-span-5">{dict.routing.colWhen}</div>
-            <div className="col-span-5">{dict.routing.colThen}</div>
-            <div className="col-span-2 text-right">{dict.routing.colState}</div>
+          <div className="grid grid-cols-12 border-b border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-4 py-2 text-center text-[11.5px] font-medium text-[var(--text-secondary)]">
+            <div className="col-span-5 text-center">{dict.routing.colWhen}</div>
+            <div className="col-span-5 text-center">{dict.routing.colThen}</div>
+            <div className="col-span-2 text-center">{dict.routing.colState}</div>
           </div>
 
           <div className="divide-y divide-[var(--border-hairline)]">
@@ -1148,7 +1148,7 @@ export function RoutingView({
         </div>
 
         {/* Collapsible Local Inbound Ports */}
-        <div className="ui-card max-w-5xl overflow-hidden">
+        <div className="ui-card w-full overflow-hidden">
           <button
             type="button"
             onClick={() => setPortsOpen((v) => !v)}

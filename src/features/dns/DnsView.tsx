@@ -267,7 +267,7 @@ export function DnsView({ dict, settings, nodes, chains, onUpdateSettings }: Dns
       </div>
 
       <div className="min-h-0 flex-1 overflow-auto">
-        <div className="mx-auto w-full max-w-4xl space-y-5 px-4 py-4 lg:px-5">
+        <div className="w-full space-y-5 px-4 py-4 lg:px-5">
         {/* Active Resolution Pipeline Preview */}
         <div className="rounded-[12px] border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-4 py-3">
           <div className="mb-2 text-[11.5px] font-medium text-[var(--text-secondary)]">

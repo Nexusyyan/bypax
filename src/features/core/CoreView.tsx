@@ -394,7 +394,7 @@ export function CoreView({
       {/* Body: Visual Config Editor OR Compiled JSON */}
       {viewMode === "visual" ? (
         <div className="min-h-0 flex-1 overflow-auto">
-          <div className="mx-auto w-full max-w-4xl space-y-5 px-6 py-5">
+          <div className="w-full space-y-5 px-4 py-4 lg:px-5">
             {/* Logging & Route Engine */}
             <div className="ui-card divide-y divide-[var(--border-hairline)] overflow-hidden">
               <div className="bg-[var(--bg-subtle)] px-4 py-2 text-[11.5px] font-medium text-[var(--text-secondary)]">
