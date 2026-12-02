@@ -26,6 +26,7 @@ import type {
   InboundPort,
   Locale,
   NodeIR,
+  OutboundGroup,
   ProxyChain,
   RouteMode,
   RouteRegressionCase,
@@ -70,6 +71,7 @@ interface RoutingViewProps {
   routeMode: RouteMode;
   nodes: NodeIR[];
   chains: ProxyChain[];
+  groups?: OutboundGroup[];
   rules: SimpleRoutingRule[];
   regressionCases: RouteRegressionCase[];
   regressionReport: RouteRegressionRunReport | null;
@@ -105,6 +107,7 @@ export function RoutingView({
   routeMode,
   nodes,
   chains,
+  groups: outboundGroups = [],
   rules,
   regressionCases,
   regressionReport,
@@ -247,6 +250,22 @@ export function RoutingView({
       { label: dict.routing.optActionsGroup, options: actionOptions },
     ];
 
+    if (outboundGroups.length > 0) {
+      groups.push({
+        label: dict.routing.optGroupsGroup,
+        options: outboundGroups.map((g) => ({
+          value: `group:${g.id}`,
+          label: g.name,
+          meta: String(g.members.length),
+          icon: g.region ? (
+            <RegionFlag code={g.region} size="xs" />
+          ) : (
+            <Layers className="h-3 w-3 shrink-0 text-[var(--accent-focus)]" strokeWidth={1.6} />
+          ),
+        })),
+      });
+    }
+
     if (chains.length > 0) {
       groups.push({
         label: dict.routing.optChainsGroup,
@@ -299,8 +318,21 @@ export function RoutingView({
         locale === "en",
         presets,
         chains,
+        outboundGroups,
       ),
-    [testInput, routeMode, rules, nodes, mainNodeId, targetLabels, dict, locale, presets, chains]
+    [
+      testInput,
+      routeMode,
+      rules,
+      nodes,
+      mainNodeId,
+      targetLabels,
+      dict,
+      locale,
+      presets,
+      chains,
+      outboundGroups,
+    ]
   );
 
   const runRouteTest = async (overrideInput?: string) => {

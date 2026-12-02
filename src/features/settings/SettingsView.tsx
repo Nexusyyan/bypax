@@ -6,15 +6,19 @@ import {
   Copy,
   Download,
   ExternalLink,
+  Eye,
+  EyeOff,
   FolderOpen,
   Globe,
   HardDrive,
+  LogOut,
   RefreshCw,
   RotateCw,
   ShieldCheck,
   Terminal,
   X,
 } from "lucide-react";
+import { api } from "../../api/client";
 import { BrandLogo } from "../../components/BrandLogo";
 import { SegmentedControl } from "../../components/SegmentedControl";
 import type { Dict } from "../../i18n";
@@ -26,6 +30,8 @@ import type {
   CoreInfo,
   Locale,
   PlatformKind,
+  RouterSettings,
+  RuntimeKind,
   ThemeMode,
 } from "../../types";
 import { formatBytes } from "../../utils/nodes";
@@ -33,6 +39,7 @@ import { formatBytes } from "../../utils/nodes";
 interface SettingsViewProps {
   dict: Dict;
   platform: PlatformKind | string;
+  runtimeKind?: RuntimeKind | string;
   locale: Locale;
   theme: ThemeMode;
   appVersion: string;
@@ -50,6 +57,7 @@ interface SettingsViewProps {
   onCleanupLegacy: () => Promise<void>;
   onOpenLogsDir: () => void;
   onGoToDns: () => void;
+  onLogoutWeb?: () => void;
   onCopyText: (text: string) => void;
   onCheckAppUpdate: () => Promise<void>;
   onDownloadAppUpdate: () => Promise<void>;
@@ -69,6 +77,7 @@ const TEST_URL_PRESETS = [
 export function SettingsView({
   dict,
   platform,
+  runtimeKind = "desktop",
   locale,
   theme,
   appVersion,
@@ -86,6 +95,7 @@ export function SettingsView({
   onCleanupLegacy,
   onOpenLogsDir,
   onGoToDns,
+  onLogoutWeb,
   onCopyText,
   onCheckAppUpdate,
   onDownloadAppUpdate,
@@ -93,8 +103,32 @@ export function SettingsView({
   onRestartToUpdate,
   onOpenExternalUrl,
 }: SettingsViewProps) {
+  const isRouter = runtimeKind === "router";
+  const routerCfg: RouterSettings = settings.router ?? {
+    enabled: isRouter,
+    transparentMode: "redirect_tproxy",
+    redirectPort: 5331,
+    tproxyPort: 5332,
+    dnsInPort: 5333,
+    ipv6Enabled: true,
+    proxyRouterSelf: true,
+    listenInterfaces: ["br-lan", "wt0"],
+    routingMark: 100,
+    tproxyMark: 101,
+    routeTable: 100,
+    wanDirectCidrs: [],
+    directDomainSuffixes: [],
+    adblockEnabled: true,
+    persistConnectionHistory: false,
+    exportHost: "100.64.0.4",
+    portAuthEnabled: true,
+    portAuthUsername: null,
+    portAuthPassword: null,
+    webPort: 8880,
+  };
   const [savedTick, setSavedTick] = useState(false);
   const [showNotes, setShowNotes] = useState(false);
+  const [showPortPass, setShowPortPass] = useState(false);
   const [agentTab, setAgentTab] = useState<"mcp" | "cli">("mcp");
   const [agentCopied, setAgentCopied] = useState(false);
 
@@ -102,16 +136,46 @@ export function SettingsView({
   const [controlPortDraft, setControlPortDraft] = useState(String(settings.controlPort));
   const [testUrlDraft, setTestUrlDraft] = useState(settings.latencyTestUrl);
   const [overrideDraft, setOverrideDraft] = useState(settings.customJsonOverride ?? "");
+  const [ifacesDraft, setIfacesDraft] = useState(routerCfg.listenInterfaces.join(", "));
+  const [exportHostDraft, setExportHostDraft] = useState(routerCfg.exportHost);
+  const [portUserDraft, setPortUserDraft] = useState(routerCfg.portAuthUsername ?? "");
+  const [portPassDraft, setPortPassDraft] = useState(routerCfg.portAuthPassword ?? "");
+  const [directDomainsDraft, setDirectDomainsDraft] = useState(
+    routerCfg.directDomainSuffixes.join(", "),
+  );
+  const [wanDirectDraft, setWanDirectDraft] = useState(routerCfg.wanDirectCidrs.join(", "));
 
   useEffect(() => setMixedPortDraft(String(settings.mixedPort)), [settings.mixedPort]);
   useEffect(() => setControlPortDraft(String(settings.controlPort)), [settings.controlPort]);
   useEffect(() => setTestUrlDraft(settings.latencyTestUrl), [settings.latencyTestUrl]);
   useEffect(() => setOverrideDraft(settings.customJsonOverride ?? ""), [settings.customJsonOverride]);
+  useEffect(
+    () => setIfacesDraft(routerCfg.listenInterfaces.join(", ")),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [settings.router?.listenInterfaces?.join(",")],
+  );
+  useEffect(() => setExportHostDraft(routerCfg.exportHost), [routerCfg.exportHost]);
+  useEffect(() => setPortUserDraft(routerCfg.portAuthUsername ?? ""), [routerCfg.portAuthUsername]);
+  useEffect(() => setPortPassDraft(routerCfg.portAuthPassword ?? ""), [routerCfg.portAuthPassword]);
+  useEffect(
+    () => setDirectDomainsDraft(routerCfg.directDomainSuffixes.join(", ")),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [settings.router?.directDomainSuffixes?.join(",")],
+  );
+  useEffect(
+    () => setWanDirectDraft(routerCfg.wanDirectCidrs.join(", ")),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [settings.router?.wanDirectCidrs?.join(",")],
+  );
 
   const commit = (patch: Partial<AppSettings>) => {
     onUpdateSettings({ ...settings, ...patch });
     setSavedTick(true);
     window.setTimeout(() => setSavedTick(false), 1600);
+  };
+
+  const commitRouter = (patch: Partial<RouterSettings>) => {
+    commit({ router: { ...routerCfg, ...patch } });
   };
 
   const mixedPortNum = Number.parseInt(mixedPortDraft, 10);
@@ -233,30 +297,257 @@ export function SettingsView({
             />
           </div>
 
-          {(
-            [
-              ["launchAtLogin", dict.settings.autostartLabel],
-              ["minimizeToTray", dict.settings.trayLabel],
-              ["autoCheckUpdates", dict.settings.autoUpdateLabel],
-            ] as const
-          ).map(([field, label]) => (
-            <div key={field} className="flex items-center justify-between gap-4 px-4 py-3">
-              <div className="min-w-0 text-[12.5px] font-medium text-[var(--text-primary)]">
-                {label}
+          {!isRouter &&
+            (
+              [
+                ["launchAtLogin", dict.settings.autostartLabel],
+                ["minimizeToTray", dict.settings.trayLabel],
+                ["autoCheckUpdates", dict.settings.autoUpdateLabel],
+              ] as const
+            ).map(([field, label]) => (
+              <div key={field} className="flex items-center justify-between gap-4 px-4 py-3">
+                <div className="min-w-0 text-[12.5px] font-medium text-[var(--text-primary)]">
+                  {label}
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={settings[field]}
+                  aria-label={label}
+                  onClick={() => commit({ [field]: !settings[field] })}
+                  className="ui-switch"
+                >
+                  <span className="ui-switch-knob" />
+                </button>
               </div>
-              <button
-                type="button"
-                role="switch"
-                aria-checked={settings[field]}
-                aria-label={label}
-                onClick={() => commit({ [field]: !settings[field] })}
-                className="ui-switch"
-              >
-                <span className="ui-switch-knob" />
-              </button>
-            </div>
-          ))}
+            ))}
         </div>
+
+        {/* Router Gateway & Auth (Router mode only) */}
+        {isRouter && (
+          <div className="ui-card divide-y divide-[var(--border-hairline)] overflow-hidden">
+            <div className="bg-[var(--bg-subtle)] px-4 py-2 text-[11.5px] font-medium text-[var(--text-secondary)]">
+              {dict.settings.secRouter}
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3">
+              <div>
+                <div className="text-[12.5px] font-medium text-[var(--text-primary)]">
+                  {dict.settings.routerTransparentLabel}
+                </div>
+                <div className="text-[11.5px] text-[var(--text-secondary)]">
+                  {dict.settings.routerTransparentDesc}
+                </div>
+              </div>
+              <SegmentedControl
+                value={routerCfg.transparentMode === "redirect_tproxy" ? "redirect_tproxy" : "off"}
+                options={[
+                  { value: "redirect_tproxy", label: dict.gateway.modeRedirectTproxy },
+                  { value: "off", label: dict.gateway.modeOff },
+                ]}
+                onChange={(mode) => commitRouter({ transparentMode: mode })}
+                ariaLabel={dict.settings.routerTransparentLabel}
+              />
+            </div>
+
+            {(
+              [
+                [
+                  "ipv6Enabled",
+                  dict.settings.routerIpv6Label,
+                  dict.settings.routerIpv6Desc,
+                ],
+                [
+                  "proxyRouterSelf",
+                  dict.settings.routerSelfLabel,
+                  dict.settings.routerSelfDesc,
+                ],
+                [
+                  "adblockEnabled",
+                  dict.settings.routerAdblockLabel,
+                  dict.settings.routerAdblockDesc,
+                ],
+                [
+                  "portAuthEnabled",
+                  dict.settings.routerPortAuthLabel,
+                  dict.settings.routerPortAuthDesc,
+                ],
+              ] as const
+            ).map(([field, label, desc]) => (
+              <div key={field} className="flex items-center justify-between gap-4 px-4 py-3">
+                <div className="min-w-0">
+                  <div className="text-[12.5px] font-medium text-[var(--text-primary)]">
+                    {label}
+                  </div>
+                  <div className="text-[11.5px] text-[var(--text-secondary)]">{desc}</div>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={routerCfg[field]}
+                  aria-label={label}
+                  onClick={() => commitRouter({ [field]: !routerCfg[field] })}
+                  className="ui-switch"
+                >
+                  <span className="ui-switch-knob" />
+                </button>
+              </div>
+            ))}
+
+            <div className="grid grid-cols-1 gap-4 px-4 py-3 sm:grid-cols-2">
+              <div className="space-y-1">
+                <label className="block text-[12px] font-medium text-[var(--text-primary)]">
+                  {dict.settings.routerPortUserLabel}
+                </label>
+                <input
+                  type="text"
+                  value={portUserDraft}
+                  onChange={(e) => setPortUserDraft(e.target.value)}
+                  onBlur={() =>
+                    commitRouter({ portAuthUsername: portUserDraft.trim() || null })
+                  }
+                  className="ui-input h-8 w-full px-3 font-mono text-[12px]"
+                />
+              </div>
+
+              <div className="space-y-1">
+                <label className="block text-[12px] font-medium text-[var(--text-primary)]">
+                  {dict.settings.routerPortPassLabel}
+                </label>
+                <div className="relative">
+                  <input
+                    type={showPortPass ? "text" : "password"}
+                    value={portPassDraft}
+                    onChange={(e) => setPortPassDraft(e.target.value)}
+                    onBlur={() =>
+                      commitRouter({ portAuthPassword: portPassDraft.trim() || null })
+                    }
+                    className="ui-input h-8 w-full pr-8 pl-3 font-mono text-[12px]"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowPortPass((v) => !v)}
+                    aria-label={showPortPass ? "Hide password" : "Show password"}
+                    className="absolute top-1/2 right-2 -translate-y-1/2 rounded p-1 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] cursor-pointer"
+                  >
+                    {showPortPass ? (
+                      <EyeOff className="h-3.5 w-3.5" strokeWidth={1.6} />
+                    ) : (
+                      <Eye className="h-3.5 w-3.5" strokeWidth={1.6} />
+                    )}
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 gap-4 px-4 py-3 sm:grid-cols-2">
+              <div className="space-y-1">
+                <label className="block text-[12px] font-medium text-[var(--text-primary)]">
+                  {dict.settings.routerExportHostLabel}
+                </label>
+                <input
+                  type="text"
+                  value={exportHostDraft}
+                  onChange={(e) => setExportHostDraft(e.target.value)}
+                  onBlur={() => {
+                    const v = exportHostDraft.trim();
+                    if (v && v !== routerCfg.exportHost) commitRouter({ exportHost: v });
+                  }}
+                  className="ui-input h-8 w-full px-3 font-mono text-[12px]"
+                />
+              </div>
+
+              <div className="space-y-1">
+                <label className="block text-[12px] font-medium text-[var(--text-primary)]">
+                  {dict.settings.routerInterfacesLabel}
+                </label>
+                <input
+                  type="text"
+                  value={ifacesDraft}
+                  onChange={(e) => setIfacesDraft(e.target.value)}
+                  onBlur={() => {
+                    const list = ifacesDraft
+                      .split(",")
+                      .map((x) => x.trim())
+                      .filter(Boolean);
+                    if (list.length > 0) commitRouter({ listenInterfaces: list });
+                  }}
+                  className="ui-input h-8 w-full px-3 font-mono text-[12px]"
+                />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 gap-4 px-4 py-3 sm:grid-cols-2">
+              <div className="space-y-1">
+                <label className="block text-[12px] font-medium text-[var(--text-primary)]">
+                  {dict.settings.routerDirectDomainsLabel}
+                </label>
+                <input
+                  type="text"
+                  value={directDomainsDraft}
+                  onChange={(e) => setDirectDomainsDraft(e.target.value)}
+                  onBlur={() =>
+                    commitRouter({
+                      directDomainSuffixes: directDomainsDraft
+                        .split(",")
+                        .map((x) => x.trim())
+                        .filter(Boolean),
+                    })
+                  }
+                  placeholder="lan, home.arpa"
+                  className="ui-input h-8 w-full px-3 font-mono text-[12px]"
+                />
+              </div>
+
+              <div className="space-y-1">
+                <label className="block text-[12px] font-medium text-[var(--text-primary)]">
+                  {dict.settings.routerWanDirectLabel}
+                </label>
+                <input
+                  type="text"
+                  value={wanDirectDraft}
+                  onChange={(e) => setWanDirectDraft(e.target.value)}
+                  onBlur={() =>
+                    commitRouter({
+                      wanDirectCidrs: wanDirectDraft
+                        .split(",")
+                        .map((x) => x.trim())
+                        .filter(Boolean),
+                    })
+                  }
+                  placeholder="203.0.113.0/24"
+                  className="ui-input h-8 w-full px-3 font-mono text-[12px]"
+                />
+              </div>
+            </div>
+
+            <div className="flex items-start gap-2.5 bg-[var(--bg-subtle)] px-4 py-2.5 text-[11.5px] text-[var(--text-secondary)]">
+              <HardDrive className="mt-0.5 h-3.5 w-3.5 shrink-0" strokeWidth={1.6} />
+              <div>
+                <span className="font-medium text-[var(--text-primary)]">
+                  {dict.settings.routerFlashProtectLabel}:{" "}
+                </span>
+                {dict.settings.routerFlashProtectDesc}
+              </div>
+            </div>
+
+            {api.isWeb() && onLogoutWeb && (
+              <div className="flex items-center justify-between gap-4 px-4 py-3">
+                <div className="text-[12.5px] font-medium text-[var(--text-primary)]">
+                  {dict.settings.routerWebSession}
+                </div>
+                <button
+                  type="button"
+                  onClick={onLogoutWeb}
+                  className="ui-btn-secondary h-8 text-[12px]"
+                >
+                  <LogOut className="h-3.5 w-3.5 text-[var(--text-secondary)]" strokeWidth={1.5} />
+                  {dict.settings.routerSignOut}
+                </button>
+              </div>
+            )}
+          </div>
+        )}
 
         {/* Network & Ports */}
         <div className="ui-card divide-y divide-[var(--border-hairline)] overflow-hidden">
@@ -495,7 +786,8 @@ export function SettingsView({
           </div>
         </div>
 
-        {/* NetGuard & Storage */}
+        {/* NetGuard & Storage (Desktop only) */}
+        {!isRouter && (
         <div className="ui-card divide-y divide-[var(--border-hairline)] overflow-hidden">
           <div className="bg-[var(--bg-subtle)] px-4 py-2 text-[11.5px] font-medium text-[var(--text-secondary)]">
             {dict.settings.secNetGuard}
@@ -557,6 +849,7 @@ export function SettingsView({
             </button>
           </div>
         </div>
+        )}
 
         {/* Advanced JSON Override */}
         <div className="ui-card overflow-hidden">
@@ -641,9 +934,11 @@ export function SettingsView({
                           v{appVersion}
                         </span>
                         <span className="rounded-full border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2 py-0.5 font-mono text-[11.5px] font-normal text-[var(--text-secondary)]">
-                          {coreInfo.portableMode
-                            ? dict.settings.installModePortable
-                            : dict.settings.installModeStandalone}
+                          {isRouter
+                            ? dict.titlebar.routerBadge
+                            : coreInfo.portableMode
+                              ? dict.settings.installModePortable
+                              : dict.settings.installModeStandalone}
                         </span>
                         <span className="rounded-full border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2 py-0.5 font-mono text-[11.5px] font-normal text-[var(--text-secondary)]">
                           MIT
@@ -652,6 +947,7 @@ export function SettingsView({
                     </div>
                   </div>
 
+                  {!isRouter && (
                   <div className="flex flex-wrap items-center gap-2">
                     {isReady ? (
                       <button
@@ -725,6 +1021,7 @@ export function SettingsView({
                       </button>
                     )}
                   </div>
+                  )}
                 </div>
 
                 {/* Status line (only shown once checked or updating) */}

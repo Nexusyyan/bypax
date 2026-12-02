@@ -24,6 +24,9 @@ import type {
   CoreUpdateCheckReport,
   DriverProbeDto,
   ExternalChildAlert,
+  GatewayStatusDto,
+  GeoSyncReport,
+  GroupMutationResult,
   ImportSummary,
   InboundPort,
   InstalledAppItem,
@@ -32,6 +35,7 @@ import type {
   LatencyResult,
   LiveMonitorPayload,
   NodeIR,
+  OutboundGroup,
   PlatformTrafficPayload,
   PreflightReport,
   PrivilegedServiceStatus,
@@ -48,6 +52,7 @@ import type {
   SetCaptureModeResult,
   SimpleRoutingRule,
   SubscriptionCommitResult,
+  SubscriptionExportUrlDto,
   SubscriptionGroup,
   SubscriptionRefreshPreview,
   SubscriptionUndoInfo,
@@ -57,21 +62,282 @@ import type {
 } from "../types";
 import { mockBackend } from "./mockState";
 
+const WEB_TOKEN_STORAGE_KEY = "bypax-web-token";
+
+interface BypaxWindowGlobals {
+  __TAURI_INTERNALS__?: unknown;
+  __BYPAX_WEB__?: boolean;
+  __BYPAX_RUNTIME__?: string;
+}
+
+export class WebAuthError extends Error {
+  readonly code = "AUTH_REQUIRED";
+
+  constructor(message = "Authentication required") {
+    super(message);
+    this.name = "WebAuthError";
+  }
+}
+
+export function isWebAuthError(err: unknown): boolean {
+  if (err instanceof WebAuthError) return true;
+  if (typeof err === "object" && err !== null && "code" in err) {
+    return (err as { code?: unknown }).code === "AUTH_REQUIRED";
+  }
+  return false;
+}
+
 function isTauriEnv(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 }
 
+function isWebRuntime(): boolean {
+  if (typeof window === "undefined" || isTauriEnv()) return false;
+  return Boolean((window as unknown as BypaxWindowGlobals).__BYPAX_WEB__);
+}
+
+function getWebToken(): string {
+  if (typeof window === "undefined") return "";
+  try {
+    const sess = window.sessionStorage.getItem(WEB_TOKEN_STORAGE_KEY);
+    if (sess) return sess;
+    return window.localStorage.getItem(WEB_TOKEN_STORAGE_KEY) ?? "";
+  } catch {
+    return "";
+  }
+}
+
+function setWebToken(token: string, persist = true): void {
+  if (typeof window === "undefined") return;
+  const trimmed = token.trim();
+  try {
+    if (!trimmed) {
+      window.sessionStorage.removeItem(WEB_TOKEN_STORAGE_KEY);
+      window.localStorage.removeItem(WEB_TOKEN_STORAGE_KEY);
+    } else if (persist) {
+      window.localStorage.setItem(WEB_TOKEN_STORAGE_KEY, trimmed);
+      window.sessionStorage.removeItem(WEB_TOKEN_STORAGE_KEY);
+    } else {
+      window.sessionStorage.setItem(WEB_TOKEN_STORAGE_KEY, trimmed);
+      window.localStorage.removeItem(WEB_TOKEN_STORAGE_KEY);
+    }
+  } catch {
+    // ignore storage errors
+  }
+  restartWebSse();
+}
+
+function clearWebToken(): void {
+  setWebToken("", false);
+}
+
+// Shared EventSource multiplex for Router Web UI live updates
+type SseListener = (payload: unknown) => void;
+const sseListeners = new Map<string, Set<SseListener>>();
+let sharedEventSource: EventSource | null = null;
+let sseBoundToken = "";
+
+function closeWebSse(): void {
+  if (sharedEventSource) {
+    sharedEventSource.close();
+    sharedEventSource = null;
+    sseBoundToken = "";
+  }
+}
+
+function ensureWebSse(): void {
+  if (!isWebRuntime() || typeof EventSource === "undefined") return;
+  let totalListeners = 0;
+  sseListeners.forEach((set) => {
+    totalListeners += set.size;
+  });
+  if (totalListeners === 0) {
+    closeWebSse();
+    return;
+  }
+  const token = getWebToken();
+  if (!token) {
+    closeWebSse();
+    return;
+  }
+  if (sharedEventSource && sseBoundToken === token) return;
+  closeWebSse();
+  sseBoundToken = token;
+  const url = `/api/events?token=${encodeURIComponent(token)}`;
+  const es = new EventSource(url);
+  const dispatch = (eventName: string) => (ev: MessageEvent) => {
+    const set = sseListeners.get(eventName);
+    if (!set || set.size === 0) return;
+    let parsed: unknown = null;
+    try {
+      parsed = ev.data ? JSON.parse(ev.data) : null;
+    } catch {
+      parsed = ev.data;
+    }
+    set.forEach((fn) => fn(parsed));
+  };
+  es.addEventListener("bypax-state-sync", dispatch("bypax-state-sync"));
+  es.addEventListener("bypax-latency-progress", dispatch("bypax-latency-progress"));
+  es.addEventListener("bypax-core-download-progress", dispatch("bypax-core-download-progress"));
+  sharedEventSource = es;
+}
+
+function restartWebSse(): void {
+  closeWebSse();
+  ensureWebSse();
+}
+
+function subscribeWebSse(eventName: string, listener: SseListener): () => void {
+  let set = sseListeners.get(eventName);
+  if (!set) {
+    set = new Set();
+    sseListeners.set(eventName, set);
+  }
+  set.add(listener);
+  ensureWebSse();
+  return () => {
+    const current = sseListeners.get(eventName);
+    if (current) {
+      current.delete(listener);
+      if (current.size === 0) sseListeners.delete(eventName);
+    }
+    ensureWebSse();
+  };
+}
+
+async function webInvoke<T>(command: string, args?: Record<string, unknown>): Promise<T> {
+  const token = getWebToken();
+  if (!token) {
+    throw new WebAuthError("Missing API token");
+  }
+  const resp = await fetch(`/api/rpc/${encodeURIComponent(command)}`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify(args ?? {}),
+  });
+  if (resp.status === 401) {
+    throw new WebAuthError("Invalid or expired API token");
+  }
+  const text = await resp.text();
+  let parsed: unknown = null;
+  if (text) {
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      parsed = text;
+    }
+  }
+  if (!resp.ok) {
+    const errMsg =
+      typeof parsed === "object" && parsed !== null && "error" in parsed
+        ? String((parsed as { error?: unknown }).error)
+        : `HTTP ${resp.status}: ${text || resp.statusText}`;
+    throw new Error(errMsg);
+  }
+  return parsed as T;
+}
+
+async function invokeRpc<T>(
+  command: string,
+  args: Record<string, unknown> | undefined,
+  mockFn: () => T | Promise<T>,
+): Promise<T> {
+  if (isTauriEnv()) {
+    return args ? invoke<T>(command, args) : invoke<T>(command);
+  }
+  if (isWebRuntime()) {
+    return webInvoke<T>(command, args);
+  }
+  return mockFn();
+}
+
 export const api = {
   isDesktop: isTauriEnv,
+  isWeb: isWebRuntime,
+  getWebToken,
+  setWebToken,
+  clearWebToken,
 
-  async getBootstrapState(): Promise<BootstrapPayload> {
-    if (!isTauriEnv()) return mockBackend.getBootstrapState();
-    return invoke<BootstrapPayload>("get_bootstrap_state");
+  async verifyWebAuth(token: string): Promise<boolean> {
+    if (!isWebRuntime()) return true;
+    const trimmed = token.trim();
+    if (!trimmed) return false;
+    const resp = await fetch("/api/auth/verify", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${trimmed}`,
+      },
+    });
+    return resp.ok;
   },
 
+  async getBootstrapState(): Promise<BootstrapPayload> {
+    return invokeRpc<BootstrapPayload>("get_bootstrap_state", undefined, () =>
+      mockBackend.getBootstrapState(),
+    );
+  },
+
+  // --- Router Gateway & Outbound Groups ---
+
+  async getGatewayStatus(): Promise<GatewayStatusDto> {
+    return invokeRpc<GatewayStatusDto>("get_gateway_status", undefined, () =>
+      mockBackend.getGatewayStatus(),
+    );
+  },
+
+  async syncGeoAndRulesets(tags: string[] = []): Promise<GeoSyncReport> {
+    return invokeRpc<GeoSyncReport>("sync_geo_and_rulesets", { tags }, () =>
+      mockBackend.syncGeoAndRulesets(),
+    );
+  },
+
+  async listGroups(): Promise<OutboundGroup[]> {
+    return invokeRpc<OutboundGroup[]>("list_groups", undefined, () => mockBackend.listGroups());
+  },
+
+  async saveGroup(group: OutboundGroup): Promise<GroupMutationResult> {
+    return invokeRpc<GroupMutationResult>("save_group", { group }, () =>
+      mockBackend.saveGroup(group),
+    );
+  },
+
+  async deleteGroup(id: string): Promise<GroupMutationResult> {
+    return invokeRpc<GroupMutationResult>("delete_group", { id }, () =>
+      mockBackend.deleteGroup(id),
+    );
+  },
+
+  async selectGroupMember(
+    groupId: string,
+    member: string,
+  ): Promise<{ groupId: string; outboundTag: string; selected: string }> {
+    return invokeRpc<{ groupId: string; outboundTag: string; selected: string }>(
+      "select_group_member",
+      { groupId, member },
+      () => mockBackend.selectGroupMember(groupId, member),
+    );
+  },
+
+  async exportSubscriptionUrl(
+    host?: string,
+    format = "base64",
+  ): Promise<SubscriptionExportUrlDto> {
+    return invokeRpc<SubscriptionExportUrlDto>(
+      "export_subscription_url",
+      { host: host || null, format },
+      () => mockBackend.exportSubscriptionUrl(host, format),
+    );
+  },
+
+  // --- Nodes & Subscriptions ---
+
   async importNodes(payload: string, groupName?: string): Promise<ImportSummary> {
-    if (!isTauriEnv()) return mockBackend.importNodes(payload, groupName);
-    return invoke<ImportSummary>("import_nodes", { payload, groupName });
+    return invokeRpc<ImportSummary>("import_nodes", { payload, groupName }, () =>
+      mockBackend.importNodes(payload, groupName),
+    );
   },
 
   async importSubscription(
@@ -80,22 +346,22 @@ export const api = {
     autoUpdateHours?: number,
     userAgent?: string,
   ): Promise<SubscriptionGroup> {
-    if (!isTauriEnv()) {
-      return mockBackend.importSubscription(name, url, autoUpdateHours, userAgent);
-    }
-    return invoke<SubscriptionGroup>("import_subscription", {
-      name,
-      url,
-      autoUpdateHours: autoUpdateHours ?? null,
-      userAgent: userAgent?.trim() || null,
-    });
+    return invokeRpc<SubscriptionGroup>(
+      "import_subscription",
+      {
+        name,
+        url,
+        autoUpdateHours: autoUpdateHours ?? null,
+        userAgent: userAgent?.trim() || null,
+      },
+      () => mockBackend.importSubscription(name, url, autoUpdateHours, userAgent),
+    );
   },
 
   async refreshSubscription(id: string): Promise<SubscriptionGroup> {
-    if (!isTauriEnv()) {
-      return mockBackend.refreshSubscription(id);
-    }
-    return invoke<SubscriptionGroup>("refresh_subscription", { id });
+    return invokeRpc<SubscriptionGroup>("refresh_subscription", { id }, () =>
+      mockBackend.refreshSubscription(id),
+    );
   },
 
   async previewSubscriptionRefresh(id: string): Promise<SubscriptionRefreshPreview> {
@@ -150,47 +416,41 @@ export const api = {
     sub: SubscriptionGroup,
     refreshNow = false,
   ): Promise<SubscriptionGroup> {
-    if (!isTauriEnv()) {
-      return mockBackend.updateSubscription(sub, refreshNow);
-    }
-    return invoke<SubscriptionGroup>("update_subscription", { sub, refreshNow });
+    return invokeRpc<SubscriptionGroup>("update_subscription", { sub, refreshNow }, () =>
+      mockBackend.updateSubscription(sub, refreshNow),
+    );
   },
 
   async deleteSubscription(id: string, deleteNodes = false): Promise<void> {
-    if (!isTauriEnv()) {
+    await invokeRpc<void>("delete_subscription", { id, deleteNodes }, () => {
       mockBackend.deleteSubscription(id, deleteNodes);
-      return;
-    }
-    return invoke("delete_subscription", { id, deleteNodes });
+    });
   },
 
   async saveNode(node: NodeIR): Promise<NodeIR> {
-    if (!isTauriEnv()) {
-      return mockBackend.saveNode(node);
-    }
-    return invoke<NodeIR>("save_node", { node });
+    return invokeRpc<NodeIR>("save_node", { node }, () => mockBackend.saveNode(node));
   },
 
   async batchAssignRouting(payload: BatchAssignRoutingPayload): Promise<CompileOutput> {
-    if (!isTauriEnv()) {
-      return mockBackend.batchAssignRouting(payload);
-    }
-    return invoke<CompileOutput>("batch_assign_routing", { payload });
+    return invokeRpc<CompileOutput>("batch_assign_routing", { payload }, () =>
+      mockBackend.batchAssignRouting(payload),
+    );
   },
 
   async deleteNode(id: string): Promise<boolean> {
-    if (!isTauriEnv()) return mockBackend.deleteNode(id);
-    return invoke<boolean>("delete_node", { id });
+    return invokeRpc<boolean>("delete_node", { id }, () => mockBackend.deleteNode(id));
   },
 
   async selectMainNode(id: string): Promise<SelectNodeResult> {
-    if (!isTauriEnv()) return mockBackend.selectMainNode(id);
-    return invoke<SelectNodeResult>("select_main_node", { id });
+    return invokeRpc<SelectNodeResult>("select_main_node", { id }, () =>
+      mockBackend.selectMainNode(id),
+    );
   },
 
   async setRouteMode(mode: RouteMode): Promise<CompileOutput> {
-    if (!isTauriEnv()) return mockBackend.setRouteMode(mode);
-    return invoke<CompileOutput>("set_route_mode", { mode });
+    return invokeRpc<CompileOutput>("set_route_mode", { mode }, () =>
+      mockBackend.setRouteMode(mode),
+    );
   },
 
   async toggleSystemProxy(enabled: boolean): Promise<CoreInfo> {
@@ -214,7 +474,7 @@ export const api = {
     return invoke<SetCaptureModeResult>("set_capture_mode", { mode });
   },
 
-  // --- App Proxy & Privileged Service Commands (#19) ---
+  // --- App Proxy & Privileged Service Commands (Desktop Only) ---
 
   async listAppProxyRules(): Promise<AppProxyRule[]> {
     if (!isTauriEnv()) return mockBackend.getBootstrapState().appRules ?? [];
@@ -340,41 +600,45 @@ export const api = {
   // --- Routing, DNS, Core & Updates ---
 
   async saveRule(rule: SimpleRoutingRule): Promise<CompileOutput> {
-    if (!isTauriEnv()) return mockBackend.saveRule(rule);
-    return invoke<CompileOutput>("save_rule", { rule });
+    return invokeRpc<CompileOutput>("save_rule", { rule }, () => mockBackend.saveRule(rule));
   },
 
   async deleteRule(id: string): Promise<CompileOutput> {
-    if (!isTauriEnv()) return mockBackend.deleteRule(id);
-    return invoke<CompileOutput>("delete_rule", { id });
+    return invokeRpc<CompileOutput>("delete_rule", { id }, () => mockBackend.deleteRule(id));
   },
 
   async listRulePresets(): Promise<RulePresetSpec[]> {
-    if (!isTauriEnv()) return mockBackend.listRulePresets();
-    return invoke<RulePresetSpec[]>("list_rule_presets");
+    return invokeRpc<RulePresetSpec[]>("list_rule_presets", undefined, () =>
+      mockBackend.listRulePresets(),
+    );
   },
 
   async listRuleSets(): Promise<RuleSetStatus[]> {
-    if (!isTauriEnv()) return mockBackend.getBootstrapState().ruleSets;
-    return invoke<RuleSetStatus[]>("list_rule_sets");
+    return invokeRpc<RuleSetStatus[]>(
+      "list_rule_sets",
+      undefined,
+      () => mockBackend.getBootstrapState().ruleSets,
+    );
   },
 
   async applyRoutingStrategy(strategyId: string): Promise<ApplyStrategyResult> {
-    if (!isTauriEnv()) return mockBackend.applyStrategy(strategyId);
-    return invoke<ApplyStrategyResult>("apply_routing_strategy", { strategyId });
+    return invokeRpc<ApplyStrategyResult>("apply_routing_strategy", { strategyId }, () =>
+      mockBackend.applyStrategy(strategyId),
+    );
   },
 
   async syncRuleSets(tags: string[]): Promise<SyncRuleSetsResult> {
-    if (!isTauriEnv()) return mockBackend.syncRuleSets();
-    return invoke<SyncRuleSetsResult>("sync_rule_sets", { tags });
+    return invokeRpc<SyncRuleSetsResult>("sync_rule_sets", { tags }, () =>
+      mockBackend.syncRuleSets(),
+    );
   },
 
   async testRouteTarget(input: string, processName?: string): Promise<RouteTestResult> {
-    if (!isTauriEnv()) return mockBackend.testRouteTarget(input);
-    return invoke<RouteTestResult>("test_route_target", {
-      input,
-      processName: processName || null,
-    });
+    return invokeRpc<RouteTestResult>(
+      "test_route_target",
+      { input, processName: processName || null },
+      () => mockBackend.testRouteTarget(input),
+    );
   },
 
   async listRouteRegressionCases(): Promise<RouteRegressionCase[]> {
@@ -398,48 +662,57 @@ export const api = {
   },
 
   async saveInboundPort(port: InboundPort): Promise<CompileOutput> {
-    if (!isTauriEnv()) return mockBackend.saveInboundPort(port);
-    return invoke<CompileOutput>("save_inbound_port", { port });
+    return invokeRpc<CompileOutput>("save_inbound_port", { port }, () =>
+      mockBackend.saveInboundPort(port),
+    );
   },
 
   async deleteInboundPort(id: string): Promise<CompileOutput> {
-    if (!isTauriEnv()) return mockBackend.deleteInboundPort(id);
-    return invoke<CompileOutput>("delete_inbound_port", { id });
+    return invokeRpc<CompileOutput>("delete_inbound_port", { id }, () =>
+      mockBackend.deleteInboundPort(id),
+    );
   },
 
   async updateSettings(settings: AppSettings): Promise<CompileOutput> {
-    if (!isTauriEnv()) return mockBackend.updateSettings(settings);
-    return invoke<CompileOutput>("update_settings", { settings });
+    return invokeRpc<CompileOutput>("update_settings", { settings }, () =>
+      mockBackend.updateSettings(settings),
+    );
   },
 
   async compilePreview(): Promise<CompileOutput> {
-    if (!isTauriEnv()) return mockBackend.getBootstrapState().compiled;
-    return invoke<CompileOutput>("compile_preview");
+    return invokeRpc<CompileOutput>(
+      "compile_preview",
+      undefined,
+      () => mockBackend.getBootstrapState().compiled,
+    );
   },
 
   async runPreflightCheck(simulateBad: boolean): Promise<PreflightReport> {
-    if (!isTauriEnv()) return mockBackend.runPreflight(simulateBad);
-    return invoke<PreflightReport>("run_preflight_check", { simulateBad });
+    return invokeRpc<PreflightReport>("run_preflight_check", { simulateBad }, () =>
+      mockBackend.runPreflight(simulateBad),
+    );
   },
 
   async startCore(): Promise<[CoreInfo, PreflightReport]> {
-    if (!isTauriEnv()) return mockBackend.startCore();
-    return invoke<[CoreInfo, PreflightReport]>("start_core");
+    return invokeRpc<[CoreInfo, PreflightReport]>("start_core", undefined, () =>
+      mockBackend.startCore(),
+    );
   },
 
   async stopCore(): Promise<CoreInfo> {
-    if (!isTauriEnv()) return mockBackend.stopCore();
-    return invoke<CoreInfo>("stop_core");
+    return invokeRpc<CoreInfo>("stop_core", undefined, () => mockBackend.stopCore());
   },
 
   async checkCoreUpdate(): Promise<CoreUpdateCheckReport> {
-    if (!isTauriEnv()) return mockBackend.checkCoreUpdate();
-    return invoke<CoreUpdateCheckReport>("check_core_update");
+    return invokeRpc<CoreUpdateCheckReport>("check_core_update", undefined, () =>
+      mockBackend.checkCoreUpdate(),
+    );
   },
 
   async downloadOfficialCore(): Promise<CoreInfo> {
-    if (!isTauriEnv()) return mockBackend.downloadOfficialCore();
-    return invoke<CoreInfo>("download_official_core");
+    return invokeRpc<CoreInfo>("download_official_core", undefined, () =>
+      mockBackend.downloadOfficialCore(),
+    );
   },
 
   async importCoreBinary(path: string): Promise<CoreInfo> {
@@ -515,41 +788,51 @@ export const api = {
   },
 
   async saveProxyChain(chain: ProxyChain): Promise<ChainMutationResult> {
-    if (!isTauriEnv()) return mockBackend.saveProxyChain(chain);
-    return invoke<ChainMutationResult>("save_proxy_chain", { chain });
+    return invokeRpc<ChainMutationResult>("save_proxy_chain", { chain }, () =>
+      mockBackend.saveProxyChain(chain),
+    );
   },
 
   async deleteProxyChain(id: string): Promise<ChainMutationResult> {
-    if (!isTauriEnv()) return mockBackend.deleteProxyChain(id);
-    return invoke<ChainMutationResult>("delete_proxy_chain", { id });
+    return invokeRpc<ChainMutationResult>("delete_proxy_chain", { id }, () =>
+      mockBackend.deleteProxyChain(id),
+    );
   },
 
   async testProxyChainDelay(chainId: string): Promise<LatencyResult> {
-    if (!isTauriEnv()) {
+    return invokeRpc<LatencyResult>("test_proxy_chain_delay", { chainId }, async () => {
       await new Promise((r) => setTimeout(r, 220));
       return mockBackend.testProxyChainDelay(chainId);
-    }
-    return invoke<LatencyResult>("test_proxy_chain_delay", { chainId });
+    });
   },
 
   async runBatchRealDelay(nodeIds: string[]): Promise<LatencyResult[]> {
-    if (!isTauriEnv()) {
+    return invokeRpc<LatencyResult[]>("run_batch_real_delay", { nodeIds }, async () => {
       await new Promise((r) => setTimeout(r, 240));
       return mockBackend.runBatchRealDelay(nodeIds);
-    }
-    return invoke<LatencyResult[]>("run_batch_real_delay", { nodeIds });
+    });
   },
 
   async onLatencyProgress(
     cb: (ev: LatencyProgressEvent) => void,
   ): Promise<() => void> {
-    if (!isTauriEnv()) return () => {};
-    return listen<LatencyProgressEvent>("bypax-latency-progress", (e) => cb(e.payload));
+    if (isTauriEnv()) {
+      return listen<LatencyProgressEvent>("bypax-latency-progress", (e) => cb(e.payload));
+    }
+    if (isWebRuntime()) {
+      return subscribeWebSse("bypax-latency-progress", (p) => cb(p as LatencyProgressEvent));
+    }
+    return () => {};
   },
 
   async onStateSync(cb: () => void): Promise<() => void> {
-    if (!isTauriEnv()) return () => {};
-    return listen("bypax-state-sync", () => cb());
+    if (isTauriEnv()) {
+      return listen("bypax-state-sync", () => cb());
+    }
+    if (isWebRuntime()) {
+      return subscribeWebSse("bypax-state-sync", () => cb());
+    }
+    return () => {};
   },
 
   async onInstanceConflict(
@@ -569,15 +852,23 @@ export const api = {
   async onCoreDownloadProgress(
     cb: (ev: CoreDownloadProgressEvent) => void,
   ): Promise<() => void> {
-    if (!isTauriEnv()) return () => {};
-    return listen<CoreDownloadProgressEvent>("bypax-core-download-progress", (e) =>
-      cb(e.payload),
-    );
+    if (isTauriEnv()) {
+      return listen<CoreDownloadProgressEvent>("bypax-core-download-progress", (e) =>
+        cb(e.payload),
+      );
+    }
+    if (isWebRuntime()) {
+      return subscribeWebSse("bypax-core-download-progress", (p) =>
+        cb(p as CoreDownloadProgressEvent),
+      );
+    }
+    return () => {};
   },
 
   async getLiveMonitor(): Promise<LiveMonitorPayload> {
-    if (!isTauriEnv()) return mockBackend.getLiveMonitor();
-    return invoke<LiveMonitorPayload>("get_live_monitor");
+    return invokeRpc<LiveMonitorPayload>("get_live_monitor", undefined, () =>
+      mockBackend.getLiveMonitor(),
+    );
   },
 
   async getConnectionHistory(
@@ -586,48 +877,44 @@ export const api = {
     pageSize: number,
     sortBy?: string,
   ): Promise<ConnectionHistoryPage> {
-    if (!isTauriEnv()) return mockBackend.getConnectionHistory(query, page, pageSize, sortBy);
-    return invoke<ConnectionHistoryPage>("get_connection_history", {
-      query,
-      page,
-      pageSize,
-      sortBy: sortBy ?? null,
-    });
+    return invokeRpc<ConnectionHistoryPage>(
+      "get_connection_history",
+      { query, page, pageSize, sortBy: sortBy ?? null },
+      () => mockBackend.getConnectionHistory(query, page, pageSize, sortBy),
+    );
   },
 
   async getPlatformTraffic(range: string): Promise<PlatformTrafficPayload> {
-    if (!isTauriEnv()) return mockBackend.getPlatformTraffic();
-    return invoke<PlatformTrafficPayload>("get_platform_traffic", { range });
+    return invokeRpc<PlatformTrafficPayload>("get_platform_traffic", { range }, () =>
+      mockBackend.getPlatformTraffic(),
+    );
   },
 
   async clearConnectionHistory(): Promise<void> {
-    if (!isTauriEnv()) return;
-    return invoke("clear_connection_history");
+    if (isTauriEnv()) return invoke("clear_connection_history");
   },
 
   async closeConnection(id: string): Promise<void> {
-    if (!isTauriEnv()) return;
-    return invoke("close_connection", { id });
+    await invokeRpc<void>("close_connection", { id }, () => undefined);
   },
 
   async closeAllConnections(): Promise<void> {
-    if (!isTauriEnv()) return;
-    return invoke("close_all_connections");
+    await invokeRpc<void>("close_all_connections", undefined, () => undefined);
   },
 
   async openLogsDir(): Promise<string> {
-    if (!isTauriEnv()) return "C:\\Tools\\Bypax\\bypax-data\\logs";
+    if (!isTauriEnv()) return "/tmp/bypax/logs";
     return invoke<string>("open_logs_dir");
   },
 
   async clearLogs(): Promise<void> {
-    if (!isTauriEnv()) return;
-    return invoke("clear_logs");
+    await invokeRpc<void>("clear_logs", undefined, () => undefined);
   },
 
   async restoreNetguardNow(): Promise<CoreInfo> {
-    if (!isTauriEnv()) return mockBackend.restoreNetguardNow();
-    return invoke<CoreInfo>("restore_netguard_now");
+    return invokeRpc<CoreInfo>("restore_netguard_now", undefined, () =>
+      mockBackend.restoreNetguardNow(),
+    );
   },
 
   async hideToTray(): Promise<void> {

@@ -15,7 +15,9 @@ export type CaptureMode = "off" | "apps" | "tun";
 export type ServiceMode = "off" | "auto" | "service" | "elevated_worker";
 export type DomainOverrideAction = "proxy" | "direct" | "reject";
 export type PlatformKind = "windows" | "macos" | "linux";
+export type RuntimeKind = "desktop" | "router";
 export type NavTab =
+  | "gateway"
   | "nodes"
   | "chains"
   | "apps"
@@ -24,6 +26,7 @@ export type NavTab =
   | "monitor"
   | "core"
   | "settings";
+export type OutboundGroupKind = "selector" | "urltest" | "auto_selector";
 export type Locale = "zh-CN" | "en";
 export type ThemeMode = "system" | "light" | "dark";
 export type NodeSubGroupMode = "none" | "machine" | "server" | "region" | "protocol" | "custom";
@@ -83,7 +86,28 @@ export interface NodeIR {
   detour?: string;
   realDelayMs?: number | null;
   rawUri?: string;
+  managedBy?: string | null;
   createdAt: string;
+}
+
+export interface OutboundGroup {
+  id: string;
+  name: string;
+  kind: OutboundGroupKind;
+  members: string[];
+  defaultMember?: string | null;
+  machineId?: string | null;
+  lane?: string | null;
+  region?: string | null;
+  urltestUrl?: string | null;
+  interval?: string | null;
+  tolerance?: number | null;
+  managedBy?: string | null;
+}
+
+export interface GroupMutationResult {
+  groups: OutboundGroup[];
+  compiled: CompileOutput;
 }
 
 export interface ProxyChain {
@@ -266,6 +290,15 @@ export interface InboundPort {
   target: string;
   enabled: boolean;
   allowLan: boolean;
+  listenAddr?: string | null;
+  protocol?: string;
+  username?: string | null;
+  password?: string | null;
+  bypassRouteMode?: boolean;
+  exportToClients?: boolean;
+  machineId?: string | null;
+  lane?: string | null;
+  managedBy?: string | null;
 }
 
 export interface SimpleRoutingRule {
@@ -542,6 +575,82 @@ export type ServiceActionKind =
   | "stop_worker"
   | "cleanup_legacy";
 
+export interface RouterSettings {
+  enabled: boolean;
+  transparentMode: string;
+  redirectPort: number;
+  tproxyPort: number;
+  dnsInPort: number;
+  ipv6Enabled: boolean;
+  proxyRouterSelf: boolean;
+  listenInterfaces: string[];
+  routingMark: number;
+  tproxyMark: number;
+  routeTable: number;
+  wanDirectCidrs: string[];
+  directDomainSuffixes: string[];
+  adblockEnabled: boolean;
+  persistConnectionHistory: boolean;
+  exportHost: string;
+  portAuthEnabled: boolean;
+  portAuthUsername?: string | null;
+  portAuthPassword?: string | null;
+  webPort: number;
+}
+
+export interface GatewayBypassStats {
+  tableActive: boolean;
+  chinaV4Packets: number;
+  chinaV4Bytes: number;
+  chinaV6Packets: number;
+  chinaV6Bytes: number;
+  proxiedTcpPackets: number;
+  proxiedTcpBytes: number;
+  proxiedUdpPackets: number;
+  proxiedUdpBytes: number;
+  wanDroppedPackets: number;
+  chinaV4Cidrs: number;
+  chinaV6Cidrs: number;
+}
+
+export interface LiveGroupStatus {
+  groupId: string;
+  outboundTag: string;
+  activeMember?: string | null;
+  autoWinner?: string | null;
+  delayMs?: number | null;
+}
+
+export interface GatewayStatusDto {
+  coreRunning: boolean;
+  coreVersion?: string | null;
+  transparentMode: string;
+  firewallManaged: boolean;
+  ipv6Enabled: boolean;
+  adblockEnabled: boolean;
+  listenInterfaces: string[];
+  exportHost: string;
+  webPort: number;
+  subscriptionUrl: string;
+  exportedPortCount: number;
+  bypassStats: GatewayBypassStats;
+  groupStates: LiveGroupStatus[];
+  lastConfigHash?: string | null;
+  lastError?: string | null;
+}
+
+export interface GeoSyncReport {
+  chinaV4Count: number;
+  chinaV6Count: number;
+  ruleSets: RuleSetStatus[];
+  errors: string[];
+}
+
+export interface SubscriptionExportUrlDto {
+  url: string;
+  format: string;
+}
+
 export interface AppSettings {
   locale: string;
   theme: string;
@@ -596,6 +705,7 @@ export interface AppSettings {
   appProxyWindivertDir?: string | null;
   serviceMode: ServiceMode | string;
   tunRouteExcludeCidrs: string[];
+  router?: RouterSettings;
 }
 
 export interface CoreInfo {
@@ -812,11 +922,13 @@ export interface CoreDownloadProgressEvent {
 export interface BootstrapPayload {
   appVersion: string;
   platform?: PlatformKind | string;
+  runtimeKind?: RuntimeKind | string;
   captureMode?: CaptureMode;
   coreInfo: CoreInfo;
   settings: AppSettings;
   nodes: NodeIR[];
   chains: ProxyChain[];
+  groups?: OutboundGroup[];
   subscriptions: SubscriptionGroup[];
   subscriptionUndos?: SubscriptionUndoInfo[];
   rules: SimpleRoutingRule[];
@@ -825,6 +937,7 @@ export interface BootstrapPayload {
   ruleSets: RuleSetStatus[];
   compiled: CompileOutput;
   logs: LogEntry[];
+  gatewayStatus?: GatewayStatusDto | null;
   appUpdateState: AppUpdateState;
   lastUpdateResult?: UpdateApplyResult | null;
   appRules?: AppProxyRule[];

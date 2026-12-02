@@ -1,12 +1,14 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { api } from "./api/client";
+import { api, isWebAuthError } from "./api/client";
 import { BootstrapScreen } from "./components/BootstrapScreen";
 import { Sidebar } from "./components/Sidebar";
 import { TitleBar } from "./components/TitleBar";
+import { WebAuthModal } from "./components/WebAuthModal";
 import { AppsView } from "./features/apps/AppsView";
 import { ChainsView } from "./features/chains/ChainsView";
 import { CoreView } from "./features/core/CoreView";
 import { DnsView } from "./features/dns/DnsView";
+import { GatewayView } from "./features/gateway/GatewayView";
 import { MonitorView } from "./features/monitor/MonitorView";
 import { NodesView } from "./features/nodes/NodesView";
 import { RoutingView } from "./features/routing/RoutingView";
@@ -37,6 +39,7 @@ import type {
   CoreUpdateCheckReport,
   DriverProbeDto,
   ExternalChildAlert,
+  GatewayStatusDto,
   ImportSummary,
   InboundPort,
   LatencyProgressEvent,
@@ -44,6 +47,7 @@ import type {
   LogEntry,
   NavTab,
   NodeIR,
+  OutboundGroup,
   PlatformKind,
   PreflightReport,
   PrivilegedServiceStatus,
@@ -53,6 +57,7 @@ import type {
   RouteRegressionRunReport,
   RulePresetSpec,
   RuleSetStatus,
+  RuntimeKind,
   ServiceActionKind,
   SimpleRoutingRule,
   SubscriptionCommitResult,
@@ -196,8 +201,10 @@ function readInitialTheme(): ThemeMode {
 
 function readInitialTab(): NavTab {
   if (typeof window !== "undefined") {
-    const raw = new URLSearchParams(window.location.search).get("tab");
+    const params = new URLSearchParams(window.location.search);
+    const raw = params.get("tab");
     if (
+      raw === "gateway" ||
       raw === "nodes" ||
       raw === "chains" ||
       raw === "apps" ||
@@ -208,6 +215,13 @@ function readInitialTab(): NavTab {
       raw === "settings"
     ) {
       return raw;
+    }
+    if (
+      api.isWeb() ||
+      params.get("mode") === "router" ||
+      params.get("scenario") === "router"
+    ) {
+      return "gateway";
     }
   }
   return "nodes";
@@ -242,6 +256,15 @@ export default function App() {
 
   const [appVersion, setAppVersion] = useState<string>("0.1.0");
   const [platform, setPlatform] = useState<PlatformKind | string>(detectInitialPlatform);
+  const [runtimeKind, setRuntimeKind] = useState<RuntimeKind | string>(() =>
+    api.isWeb() ? "router" : "desktop",
+  );
+  const [webAuthRequired, setWebAuthRequired] = useState<boolean>(
+    () => api.isWeb() && !api.getWebToken(),
+  );
+  const [groups, setGroups] = useState<OutboundGroup[]>([]);
+  const [gatewayStatus, setGatewayStatus] = useState<GatewayStatusDto | null>(null);
+  const [syncingGeo, setSyncingGeo] = useState(false);
   const [captureMode, setCaptureMode] = useState<CaptureMode>("off");
   const [captureSwitching, setCaptureSwitching] = useState(false);
   const [capturePendingTarget, setCapturePendingTarget] = useState<CaptureMode | null>(null);
@@ -373,12 +396,25 @@ export default function App() {
   const reloadBootstrap = useCallback(async () => {
     try {
       const data = await api.getBootstrapState();
+      setWebAuthRequired(false);
       setAppVersion(data.appVersion || "0.1.0");
       setPlatform(data.platform ?? "windows");
+      const nextRuntime = data.runtimeKind ?? (api.isWeb() ? "router" : "desktop");
+      setRuntimeKind(nextRuntime);
+      if (nextRuntime === "router" && !bootstrappedRef.current) {
+        const hasTabParam =
+          typeof window !== "undefined" &&
+          Boolean(new URLSearchParams(window.location.search).get("tab"));
+        if (!hasTabParam) {
+          setActiveTab("gateway");
+        }
+      }
       setCoreInfo(data.coreInfo);
       setSettings({ ...DEFAULT_SETTINGS, ...data.settings });
       setNodes(data.nodes);
       setChains(data.chains ?? []);
+      setGroups(data.groups ?? []);
+      setGatewayStatus(data.gatewayStatus ?? null);
       setSubscriptions(data.subscriptions);
       setSubscriptionUndos(data.subscriptionUndos ?? []);
       setRules(data.rules);
@@ -423,6 +459,11 @@ export default function App() {
         }
       }
     } catch (err) {
+      if (isWebAuthError(err)) {
+        setWebAuthRequired(true);
+        setBootstrapError(null);
+        return;
+      }
       const msg = String(err);
       if (!bootstrappedRef.current) {
         setBootstrapError(msg);
@@ -443,14 +484,14 @@ export default function App() {
   }, [reloadBootstrap]);
 
   useEffect(() => {
-    if (readPreviewBootMode() !== null) return;
+    if (readPreviewBootMode() !== null || webAuthRequired) return;
     void reloadBootstrap();
     void api.listRulePresets().then(setRulePresets).catch(() => {});
-  }, [reloadBootstrap]);
+  }, [reloadBootstrap, webAuthRequired]);
 
   // Listen to state sync, instance conflict, app update progress, and core download progress events.
   useEffect(() => {
-    if (!api.isDesktop()) return;
+    if ((!api.isDesktop() && !api.isWeb()) || webAuthRequired) return;
     let active = true;
     let unlistenSync: (() => void) | undefined;
     let unlistenConflict: (() => void) | undefined;
@@ -495,11 +536,11 @@ export default function App() {
       if (unlistenAppUpdate) unlistenAppUpdate();
       if (unlistenCoreProg) unlistenCoreProg();
     };
-  }, [pushToast, reloadBootstrap]);
+  }, [pushToast, reloadBootstrap, webAuthRequired]);
 
   // Listen to incremental latency test progress events.
   useEffect(() => {
-    if (!api.isDesktop()) return;
+    if ((!api.isDesktop() && !api.isWeb()) || webAuthRequired) return;
     let unlistenProg: (() => void) | undefined;
     void api
       .onLatencyProgress((ev) => {
@@ -526,12 +567,14 @@ export default function App() {
     return () => {
       if (unlistenProg) unlistenProg();
     };
-  }, []);
+  }, [webAuthRequired]);
 
   // Periodic live monitor polling (starts only after initial bootstrap completes)
   useEffect(() => {
-    if (!bootstrapped) return;
+    if (!bootstrapped || webAuthRequired) return;
+    let tick = 0;
     const poll = async () => {
+      tick += 1;
       try {
         const snap = await api.getLiveMonitor();
         setCoreInfo((prev) =>
@@ -547,25 +590,38 @@ export default function App() {
         setLocalRejectCount(snap.localRejectCount ?? 0);
         setDownHistory((prev) => [...prev.slice(1), snap.traffic.downBytesPerSec]);
         setUpHistory((prev) => [...prev.slice(1), snap.traffic.upBytesPerSec]);
-      } catch {
-        // ignore transient polling error
+        if (runtimeKind === "router" && tick % 2 === 1) {
+          const gw = await api.getGatewayStatus();
+          setGatewayStatus(gw);
+        }
+      } catch (err) {
+        if (isWebAuthError(err)) {
+          setWebAuthRequired(true);
+        }
       }
     };
     void poll();
-    const timer = window.setInterval(() => void poll(), 1800);
+    const timer = window.setInterval(() => void poll(), 2000);
     return () => window.clearInterval(timer);
-  }, [bootstrapped]);
+  }, [bootstrapped, runtimeKind, webAuthRequired]);
+
+  const mainGroup = useMemo(() => {
+    const id = settings.mainNodeId;
+    if (!id || !id.startsWith("group:")) return null;
+    return groups.find((g) => g.id === id.slice("group:".length)) ?? null;
+  }, [groups, settings.mainNodeId]);
 
   const mainChain = useMemo(() => {
+    if (mainGroup) return null;
     const id = settings.mainNodeId;
     if (!id || !id.startsWith("chain:")) return null;
     return chains.find((c) => c.id === id.slice("chain:".length)) ?? null;
-  }, [chains, settings.mainNodeId]);
+  }, [chains, mainGroup, settings.mainNodeId]);
 
   const mainNode = useMemo(() => {
-    if (mainChain) return null;
+    if (mainGroup || mainChain) return null;
     return nodes.find((n) => n.id === settings.mainNodeId) ?? nodes[0] ?? null;
-  }, [mainChain, nodes, settings.mainNodeId]);
+  }, [mainChain, mainGroup, nodes, settings.mainNodeId]);
 
   const enabledAppCount = useMemo(
     () => appRules.filter((r) => r.enabled).length,
@@ -1282,8 +1338,13 @@ export default function App() {
     try {
       const next = await api.saveInboundPort(port);
       setCompiled(next);
+      if (runtimeKind === "router") {
+        void api.getGatewayStatus().then(setGatewayStatus).catch(() => {});
+        pushToast(dict.toast.portSaved);
+      }
     } catch (err) {
       pushToast(String(err), "err");
+      void reloadBootstrap();
     }
   };
 
@@ -1292,15 +1353,114 @@ export default function App() {
     try {
       const next = await api.deleteInboundPort(id);
       setCompiled(next);
+      if (runtimeKind === "router") {
+        void api.getGatewayStatus().then(setGatewayStatus).catch(() => {});
+        pushToast(dict.toast.portDeleted, "neutral");
+      }
+    } catch (err) {
+      pushToast(String(err), "err");
+      void reloadBootstrap();
+    }
+  };
+
+  const handleSaveGroup = async (group: OutboundGroup) => {
+    try {
+      const res = await api.saveGroup(group);
+      setGroups(res.groups);
+      setCompiled(res.compiled);
+      void api.getGatewayStatus().then(setGatewayStatus).catch(() => {});
+      pushToast(dict.toast.groupSaved);
     } catch (err) {
       pushToast(String(err), "err");
     }
   };
 
-  const handleCopyText = (text: string) => {
-    if (navigator.clipboard) {
-      void navigator.clipboard.writeText(text).catch(() => {});
+  const handleDeleteGroup = async (id: string) => {
+    try {
+      const res = await api.deleteGroup(id);
+      setGroups(res.groups);
+      setCompiled(res.compiled);
+      void api.getGatewayStatus().then(setGatewayStatus).catch(() => {});
+      pushToast(dict.toast.groupDeleted, "neutral");
+    } catch (err) {
+      pushToast(String(err), "err");
     }
+  };
+
+  const handleSelectGroupMember = async (groupId: string, member: string) => {
+    try {
+      await api.selectGroupMember(groupId, member);
+      void api.getGatewayStatus().then(setGatewayStatus).catch(() => {});
+      pushToast(dict.toast.groupSelected);
+    } catch (err) {
+      pushToast(String(err), "err");
+    }
+  };
+
+  const handleSyncGeo = async () => {
+    setSyncingGeo(true);
+    try {
+      const report = await api.syncGeoAndRulesets();
+      setRuleSets(report.ruleSets);
+      const gw = await api.getGatewayStatus().catch(() => null);
+      if (gw) setGatewayStatus(gw);
+      if (report.errors.length > 0) {
+        pushToast(report.errors[0], "warn");
+      } else {
+        pushToast(dict.toast.geoSynced);
+      }
+    } catch (err) {
+      pushToast(String(err), "err");
+    } finally {
+      setSyncingGeo(false);
+    }
+  };
+
+  const writeToClipboard = (text: string) => {
+    if (navigator.clipboard && window.isSecureContext) {
+      void navigator.clipboard.writeText(text).catch(() => {
+        fallbackCopyText(text);
+      });
+    } else {
+      fallbackCopyText(text);
+    }
+  };
+
+  const fallbackCopyText = (text: string) => {
+    try {
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand("copy");
+      document.body.removeChild(ta);
+    } catch {
+      // ignore clipboard restriction
+    }
+  };
+
+  const handleCopySubscriptionUrl = async (format: string) => {
+    try {
+      const res = await api.exportSubscriptionUrl(settings.router?.exportHost, format);
+      writeToClipboard(res.url);
+      pushToast(dict.toast.subUrlCopied);
+    } catch (err) {
+      pushToast(String(err), "err");
+    }
+  };
+
+  const handleLogoutWeb = () => {
+    api.clearWebToken();
+    bootstrappedRef.current = false;
+    setBootstrapped(false);
+    setWebAuthRequired(true);
+    pushToast(dict.toast.signedOut, "neutral");
+  };
+
+  const handleCopyText = (text: string) => {
+    writeToClipboard(text);
     pushToast(dict.toast.copied);
   };
 
@@ -1597,6 +1757,18 @@ export default function App() {
     return { processes, installed };
   };
 
+  if (webAuthRequired) {
+    return (
+      <WebAuthModal
+        dict={dict}
+        onAuthenticated={() => {
+          setWebAuthRequired(false);
+          void reloadBootstrap();
+        }}
+      />
+    );
+  }
+
   if (!bootstrapped) {
     return (
       <BootstrapScreen
@@ -1609,11 +1781,24 @@ export default function App() {
     );
   }
 
+  const exportedPortCount = extraPorts.filter(
+    (p) => p.enabled && p.exportToClients !== false && p.port > 0,
+  ).length;
+  const transparentActive =
+    settings.router?.transparentMode === "redirect_tproxy" &&
+    (gatewayStatus?.firewallManaged ?? true);
+  const routerSummary =
+    runtimeKind === "router"
+      ? `${transparentActive ? dict.titlebar.gatewayTransparent : dict.titlebar.gatewayShadow} \u00b7 ${exportedPortCount}P`
+      : takeoverSummary;
+
   return (
     <div className="flex h-screen w-screen flex-col overflow-hidden bg-[var(--bg-chrome)]">
       <TitleBar
         dict={dict}
         platform={platform}
+        runtimeKind={runtimeKind}
+        gatewayStatus={gatewayStatus}
         locale={locale}
         theme={theme}
         coreInfo={coreInfo}
@@ -1625,7 +1810,7 @@ export default function App() {
         captureError={captureError}
         enabledAppCount={enabledAppCount}
         hasRecoveryFault={hasRecoveryFault}
-        takeoverSummary={takeoverSummary}
+        takeoverSummary={routerSummary}
         authPromptTarget={authPromptTarget}
         authBusyLabel={authBusyLabel}
         traffic={traffic}
@@ -1642,6 +1827,8 @@ export default function App() {
         }}
         onOpenCore={() => setActiveTab("core")}
         onOpenApps={() => setActiveTab("apps")}
+        onOpenGateway={() => setActiveTab("gateway")}
+        onLogoutWeb={handleLogoutWeb}
         onSeeCaptureError={() => {
           setCaptureError(null);
           if (activeTab === "apps") {
@@ -1660,10 +1847,13 @@ export default function App() {
       <div className="flex min-h-0 flex-1 bg-[var(--bg-chrome)]">
         <Sidebar
           dict={dict}
+          runtimeKind={runtimeKind}
           activeTab={activeTab}
           onSelectTab={setActiveTab}
           nodeCount={nodes.length}
           chainCount={chains.length}
+          exportedPortCount={exportedPortCount}
+          transparentActive={transparentActive}
           enabledAppCount={enabledAppCount}
           hasRecoveryFault={hasRecoveryFault}
           activeRuleCount={rules.filter((r) => r.enabled).length}
@@ -1673,9 +1863,10 @@ export default function App() {
             Boolean(appUpdateReport?.updateAvailable) ||
             appUpdateState.stage === "ready_to_restart"
           }
-          takeoverSummary={takeoverSummary}
+          takeoverSummary={routerSummary}
           mainNode={mainNode}
           mainChain={mainChain}
+          mainGroup={mainGroup}
           mainNodeTesting={mainNodeTesting}
           onRetestMainNode={() => void handleProbeMainNode()}
           mixedPort={settings.mixedPort}
@@ -1686,6 +1877,29 @@ export default function App() {
 
         {/* Mandatory 1px hairline border separating L-chrome (#0B1120/#F6F7F9) from inset canvas (#0D1117/#FFFFFF) */}
         <main className="flex min-w-0 flex-1 flex-col overflow-hidden rounded-tl-[14px] border-t border-l border-[var(--border-hairline)] bg-[var(--bg-canvas)]">
+          {activeTab === "gateway" && (
+            <GatewayView
+              dict={dict}
+              locale={locale}
+              coreInfo={coreInfo}
+              settings={settings}
+              gatewayStatus={gatewayStatus}
+              nodes={nodes}
+              chains={chains}
+              groups={groups}
+              extraPorts={extraPorts}
+              syncingGeo={syncingGeo}
+              onSyncGeo={handleSyncGeo}
+              onUpdateSettings={(s) => void handleUpdateSettings(s)}
+              onSavePort={handleSavePort}
+              onDeletePort={handleDeletePort}
+              onSaveGroup={handleSaveGroup}
+              onDeleteGroup={handleDeleteGroup}
+              onSelectGroupMember={handleSelectGroupMember}
+              onCopySubscriptionUrl={handleCopySubscriptionUrl}
+              onCopyText={handleCopyText}
+            />
+          )}
           {activeTab === "nodes" && (
             <NodesView
               dict={dict}
@@ -1803,6 +2017,7 @@ export default function App() {
               routeMode={settings.routeMode}
               nodes={nodes}
               chains={chains}
+              groups={groups}
               rules={rules}
               regressionCases={routeRegressionCases}
               regressionReport={regressionReport}
@@ -1867,14 +2082,14 @@ export default function App() {
               onFetchPlatforms={handleFetchPlatforms}
               onClearHistory={handleClearHistory}
               onCloseConnection={(id) => {
-                if (api.isDesktop()) void api.closeConnection(id).catch(() => {});
+                if (api.isDesktop() || api.isWeb()) void api.closeConnection(id).catch(() => {});
               }}
               onCloseAllConnections={() => {
-                if (api.isDesktop()) void api.closeAllConnections().catch(() => {});
+                if (api.isDesktop() || api.isWeb()) void api.closeAllConnections().catch(() => {});
               }}
               onClearLogs={() => {
                 setLogs([]);
-                if (api.isDesktop()) void api.clearLogs().catch(() => {});
+                if (api.isDesktop() || api.isWeb()) void api.clearLogs().catch(() => {});
               }}
               onOpenLogsDir={() => void handleOpenLogsDir()}
               requestedSubTab={monitorSubTabReq?.tab}
@@ -1908,6 +2123,7 @@ export default function App() {
             <SettingsView
               dict={dict}
               platform={platform}
+              runtimeKind={runtimeKind}
               locale={locale}
               theme={theme}
               appVersion={appVersion}
@@ -1925,6 +2141,7 @@ export default function App() {
               onCleanupLegacy={() => handleServiceAction("cleanup_legacy")}
               onOpenLogsDir={() => void handleOpenLogsDir()}
               onGoToDns={() => setActiveTab("dns")}
+              onLogoutWeb={handleLogoutWeb}
               onCopyText={handleCopyText}
               onCheckAppUpdate={() => handleCheckAppUpdate(false)}
               onDownloadAppUpdate={handleDownloadAppUpdate}

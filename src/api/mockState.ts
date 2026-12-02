@@ -28,14 +28,19 @@ import type {
   CoreUpdateCheckReport,
   DriverProbeDto,
   ExternalChildAlert,
+  GatewayStatusDto,
+  GeoSyncReport,
+  GroupMutationResult,
   ImportSummary,
   InboundPort,
   InstalledAppItem,
   LatencyResult,
+  LiveGroupStatus,
   LiveMonitorPayload,
   LogEntry,
   MissingAppTargetWarning,
   NodeIR,
+  OutboundGroup,
   PlatformKind,
   PlatformTrafficPayload,
   PreflightReport,
@@ -50,12 +55,14 @@ import type {
   RouteTestResult,
   RulePresetSpec,
   RuleSetStatus,
+  RuntimeKind,
   SelectNodeResult,
   ServiceActionKind,
   SetCaptureModeResult,
   SimpleRoutingRule,
   SubscriptionAffectedReference,
   SubscriptionCommitResult,
+  SubscriptionExportUrlDto,
   SubscriptionGroup,
   SubscriptionNodeChange,
   SubscriptionNodeSummary,
@@ -67,6 +74,7 @@ import type {
 
 export type PreviewScenario =
   | "default"
+  | "router"
   | "empty"
   | "hvci"
   | "missing-driver"
@@ -98,8 +106,12 @@ interface MockUndoSnapshot {
 
 function readScenario(): PreviewScenario {
   if (typeof window === "undefined") return "default";
-  const raw = new URLSearchParams(window.location.search).get("scenario");
+  const params = new URLSearchParams(window.location.search);
+  const mode = params.get("mode");
+  if (mode === "router") return "router";
+  const raw = params.get("scenario");
   if (
+    raw === "router" ||
     raw === "empty" ||
     raw === "hvci" ||
     raw === "missing-driver" ||
@@ -119,11 +131,14 @@ interface MockStore {
   initialized: boolean;
   scenario: PreviewScenario;
   platform: PlatformKind;
+  runtimeKind: RuntimeKind;
   captureMode: CaptureMode;
   coreInfo: CoreInfo;
   settings: AppSettings;
   nodes: NodeIR[];
   chains: ProxyChain[];
+  groups: OutboundGroup[];
+  liveGroupStates: LiveGroupStatus[];
   subscriptions: SubscriptionGroup[];
   subscriptionRevisions: Record<string, number>;
   subscriptionPreviews: Record<string, MockStagedPreview>;
@@ -526,6 +541,7 @@ const store: MockStore = {
   initialized: false,
   scenario: "default",
   platform: "windows",
+  runtimeKind: "desktop",
   captureMode: "apps",
   coreInfo: {
     installed: true,
@@ -598,9 +614,33 @@ const store: MockStore = {
       "100.64.0.0/10",
       "198.19.0.0/16",
     ],
+    router: {
+      enabled: false,
+      transparentMode: "redirect_tproxy",
+      redirectPort: 5331,
+      tproxyPort: 5332,
+      dnsInPort: 5333,
+      ipv6Enabled: true,
+      proxyRouterSelf: true,
+      listenInterfaces: ["br-lan", "wt0"],
+      routingMark: 100,
+      tproxyMark: 101,
+      routeTable: 100,
+      wanDirectCidrs: [],
+      directDomainSuffixes: [],
+      adblockEnabled: true,
+      persistConnectionHistory: false,
+      exportHost: "100.64.0.4",
+      portAuthEnabled: true,
+      portAuthUsername: "bypax",
+      portAuthPassword: "demo-preview-password",
+      webPort: 8880,
+    },
   },
   nodes: [],
   chains: [],
+  groups: [],
+  liveGroupStates: [],
   subscriptions: [],
   subscriptionRevisions: {},
   subscriptionPreviews: {},
@@ -756,6 +796,64 @@ function buildPresets(): AppPresetStatus[] {
   });
 }
 
+function buildMockGatewayStatus(): GatewayStatusDto {
+  const router = store.settings.router ?? {
+    enabled: store.runtimeKind === "router",
+    transparentMode: "redirect_tproxy",
+    redirectPort: 5331,
+    tproxyPort: 5332,
+    dnsInPort: 5333,
+    ipv6Enabled: true,
+    proxyRouterSelf: true,
+    listenInterfaces: ["br-lan", "wt0"],
+    routingMark: 100,
+    tproxyMark: 101,
+    routeTable: 100,
+    wanDirectCidrs: [],
+    directDomainSuffixes: [],
+    adblockEnabled: true,
+    persistConnectionHistory: false,
+    exportHost: "100.64.0.4",
+    portAuthEnabled: true,
+    portAuthUsername: "bypax",
+    portAuthPassword: "demo-preview-password",
+    webPort: 8880,
+  };
+  const exportedPortCount = store.extraPorts.filter(
+    (p) => p.enabled && p.exportToClients !== false && p.port > 0,
+  ).length;
+  return {
+    coreRunning: store.coreInfo.running,
+    coreVersion: store.coreInfo.version ?? "1.14.4",
+    transparentMode: router.transparentMode,
+    firewallManaged: true,
+    ipv6Enabled: router.ipv6Enabled,
+    adblockEnabled: router.adblockEnabled,
+    listenInterfaces: router.listenInterfaces,
+    exportHost: router.exportHost,
+    webPort: router.webPort,
+    subscriptionUrl: `http://${router.exportHost}:${router.webPort}/api/v1/export/subscription?token=demo-preview-sub-token&format=base64`,
+    exportedPortCount,
+    bypassStats: {
+      tableActive: router.transparentMode === "redirect_tproxy",
+      chinaV4Packets: 412_890,
+      chinaV4Bytes: 755_400_000,
+      chinaV6Packets: 1_942_110,
+      chinaV6Bytes: 3_020_800_000,
+      proxiedTcpPackets: 845_200,
+      proxiedTcpBytes: 1_240_500_000,
+      proxiedUdpPackets: 92_140,
+      proxiedUdpBytes: 184_200_000,
+      wanDroppedPackets: 428,
+      chinaV4Cidrs: 8240,
+      chinaV6Cidrs: 2910,
+    },
+    groupStates: store.liveGroupStates.map((g) => ({ ...g })),
+    lastConfigHash: "a84c2f91e04b",
+    lastError: null,
+  };
+}
+
 function ensureInit(): void {
   const sc = readScenario();
   if (store.initialized && store.scenario === sc) return;
@@ -763,9 +861,139 @@ function ensureInit(): void {
   store.scenario = sc;
 
   const isMac = sc === "macos";
-  store.platform = isMac ? "macos" : "windows";
+  const isRouter = sc === "router";
+  store.runtimeKind = isRouter ? "router" : "desktop";
+  store.platform = isRouter ? "linux" : isMac ? "macos" : "windows";
   store.nodes = sc === "empty" ? [] : MOCK_NODES.map((n) => ({ ...n }));
   store.chains = sc === "empty" ? [] : MOCK_CHAINS.map((c) => ({ ...c, hops: [...c.hops] }));
+  store.groups = isRouter
+    ? [
+        {
+          id: "g-oracle-arm-direct",
+          name: "SG Oracle-ARM Direct",
+          kind: "auto_selector",
+          members: ["n-sg-01", "n-jp-02"],
+          machineId: "oracle-arm",
+          lane: "direct",
+          region: "SG",
+          interval: "3m",
+          tolerance: 50,
+        },
+        {
+          id: "g-oracle-arm-cf",
+          name: "SG Oracle-ARM CF Edge",
+          kind: "selector",
+          members: ["n-hk-01-wss"],
+          machineId: "oracle-arm",
+          lane: "cfedge",
+          region: "SG",
+        },
+        {
+          id: "g-oracle-amd-direct",
+          name: "JP Oracle-AMD Direct",
+          kind: "auto_selector",
+          members: ["n-jp-02-hy2", "n-jp-02"],
+          machineId: "oracle-amd",
+          lane: "direct",
+          region: "JP",
+          interval: "3m",
+          tolerance: 50,
+        },
+        {
+          id: "g-oracle-amd-cf",
+          name: "JP Oracle-AMD CF Edge",
+          kind: "selector",
+          members: ["n-hk-01-wss"],
+          machineId: "oracle-amd",
+          lane: "cfedge",
+          region: "JP",
+        },
+        {
+          id: "g-vmiss-direct",
+          name: "HK VMISS Direct",
+          kind: "auto_selector",
+          members: ["n-hk-01", "n-hk-01-wss"],
+          machineId: "vmiss",
+          lane: "direct",
+          region: "HK",
+          interval: "3m",
+          tolerance: 50,
+        },
+        {
+          id: "g-vmiss-cf",
+          name: "HK VMISS CF Edge",
+          kind: "selector",
+          members: ["n-hk-01-wss"],
+          machineId: "vmiss",
+          lane: "cfedge",
+          region: "HK",
+        },
+        {
+          id: "g-gcp-tw-direct",
+          name: "US/TW GCP Direct",
+          kind: "auto_selector",
+          members: ["n-us-01"],
+          machineId: "gcp-tw",
+          lane: "direct",
+          region: "US",
+          interval: "3m",
+          tolerance: 50,
+        },
+      ]
+    : [];
+  store.liveGroupStates = isRouter
+    ? [
+        {
+          groupId: "g-oracle-arm-direct",
+          outboundTag: "grp-g-oracle-arm-direct",
+          activeMember: "auto-grp-g-oracle-arm-direct",
+          autoWinner: "n-sg-01",
+          delayMs: 118,
+        },
+        {
+          groupId: "g-oracle-arm-cf",
+          outboundTag: "grp-g-oracle-arm-cf",
+          activeMember: "n-hk-01-wss",
+          autoWinner: null,
+          delayMs: 51,
+        },
+        {
+          groupId: "g-oracle-amd-direct",
+          outboundTag: "grp-g-oracle-amd-direct",
+          activeMember: "auto-grp-g-oracle-amd-direct",
+          autoWinner: "n-jp-02-hy2",
+          delayMs: 58,
+        },
+        {
+          groupId: "g-oracle-amd-cf",
+          outboundTag: "grp-g-oracle-amd-cf",
+          activeMember: "n-hk-01-wss",
+          autoWinner: null,
+          delayMs: 49,
+        },
+        {
+          groupId: "g-vmiss-direct",
+          outboundTag: "grp-g-vmiss-direct",
+          activeMember: "auto-grp-g-vmiss-direct",
+          autoWinner: "n-hk-01",
+          delayMs: 42,
+        },
+        {
+          groupId: "g-vmiss-cf",
+          outboundTag: "grp-g-vmiss-cf",
+          activeMember: "n-hk-01-wss",
+          autoWinner: null,
+          delayMs: 46,
+        },
+        {
+          groupId: "g-gcp-tw-direct",
+          outboundTag: "grp-g-gcp-tw-direct",
+          activeMember: "auto-grp-g-gcp-tw-direct",
+          autoWinner: "n-us-01",
+          delayMs: 214,
+        },
+      ]
+    : [];
   store.subscriptions =
     sc === "empty"
       ? []
@@ -835,7 +1063,140 @@ function ensureInit(): void {
     { tag: "geosite-github", cachedLocally: true, bytes: 14200, fallbackMode: false },
     { tag: "geosite-cn", cachedLocally: true, bytes: 248120, fallbackMode: false },
   ];
-  store.extraPorts = [];
+  store.extraPorts = isRouter
+    ? [
+        {
+          id: "p-7890",
+          port: 7890,
+          note: "Oracle ARM Direct",
+          noteEn: "Oracle ARM Direct",
+          target: "group:g-oracle-arm-direct",
+          enabled: true,
+          allowLan: true,
+          listenAddr: "0.0.0.0",
+          protocol: "mixed",
+          bypassRouteMode: true,
+          exportToClients: true,
+          machineId: "oracle-arm",
+          lane: "direct",
+        },
+        {
+          id: "p-7990",
+          port: 7990,
+          note: "Oracle ARM CF Edge",
+          noteEn: "Oracle ARM CF Edge",
+          target: "group:g-oracle-arm-cf",
+          enabled: true,
+          allowLan: true,
+          listenAddr: "0.0.0.0",
+          protocol: "mixed",
+          bypassRouteMode: true,
+          exportToClients: true,
+          machineId: "oracle-arm",
+          lane: "cfedge",
+        },
+        {
+          id: "p-7891",
+          port: 7891,
+          note: "Oracle AMD Direct",
+          noteEn: "Oracle AMD Direct",
+          target: "group:g-oracle-amd-direct",
+          enabled: true,
+          allowLan: true,
+          listenAddr: "0.0.0.0",
+          protocol: "mixed",
+          bypassRouteMode: true,
+          exportToClients: true,
+          machineId: "oracle-amd",
+          lane: "direct",
+        },
+        {
+          id: "p-7991",
+          port: 7991,
+          note: "Oracle AMD CF Edge",
+          noteEn: "Oracle AMD CF Edge",
+          target: "group:g-oracle-amd-cf",
+          enabled: true,
+          allowLan: true,
+          listenAddr: "0.0.0.0",
+          protocol: "mixed",
+          bypassRouteMode: true,
+          exportToClients: true,
+          machineId: "oracle-amd",
+          lane: "cfedge",
+        },
+        {
+          id: "p-7892",
+          port: 7892,
+          note: "VMISS HK Direct",
+          noteEn: "VMISS HK Direct",
+          target: "group:g-vmiss-direct",
+          enabled: true,
+          allowLan: true,
+          listenAddr: "0.0.0.0",
+          protocol: "mixed",
+          bypassRouteMode: true,
+          exportToClients: true,
+          machineId: "vmiss",
+          lane: "direct",
+        },
+        {
+          id: "p-7992",
+          port: 7992,
+          note: "VMISS HK CF Edge",
+          noteEn: "VMISS HK CF Edge",
+          target: "group:g-vmiss-cf",
+          enabled: true,
+          allowLan: true,
+          listenAddr: "0.0.0.0",
+          protocol: "mixed",
+          bypassRouteMode: true,
+          exportToClients: true,
+          machineId: "vmiss",
+          lane: "cfedge",
+        },
+        {
+          id: "p-7893",
+          port: 7893,
+          note: "GCP Direct",
+          noteEn: "GCP Direct",
+          target: "group:g-gcp-tw-direct",
+          enabled: true,
+          allowLan: true,
+          listenAddr: "0.0.0.0",
+          protocol: "mixed",
+          bypassRouteMode: true,
+          exportToClients: true,
+          machineId: "gcp-tw",
+          lane: "direct",
+        },
+        {
+          id: "p-10808",
+          port: 10808,
+          note: "R3S Home Direct",
+          noteEn: "R3S Home Direct",
+          target: "direct",
+          enabled: true,
+          allowLan: true,
+          listenAddr: "0.0.0.0",
+          protocol: "mixed",
+          bypassRouteMode: true,
+          exportToClients: true,
+          machineId: null,
+          lane: "standalone",
+        },
+      ]
+    : [];
+  if (isRouter && store.settings.router) {
+    store.settings.router = { ...store.settings.router, enabled: true };
+    store.coreInfo = {
+      ...store.coreInfo,
+      binaryPath: "/etc/bypax/core/sing-box",
+      dataDir: "/etc/bypax",
+      portableMode: false,
+      netguardArmed: false,
+    };
+  }
 
   store.appRules =
     sc === "empty"
@@ -1189,11 +1550,16 @@ export const mockBackend = {
     return {
       appVersion: "0.1.0",
       platform: store.platform,
+      runtimeKind: store.runtimeKind,
       captureMode: store.captureMode,
       coreInfo: { ...store.coreInfo },
-      settings: { ...store.settings },
+      settings: {
+        ...store.settings,
+        router: store.settings.router ? { ...store.settings.router } : undefined,
+      },
       nodes: store.nodes.map((n) => ({ ...n })),
       chains: store.chains.map((c) => ({ ...c, hops: [...c.hops] })),
+      groups: store.groups.map((g) => ({ ...g, members: [...g.members] })),
       subscriptions: store.subscriptions.map((s) => ({ ...s })),
       subscriptionUndos: Object.entries(store.subscriptionUndos).map(([subId, snap]) => ({
         subscriptionId: subId,
@@ -1206,6 +1572,7 @@ export const mockBackend = {
       ruleSets: store.ruleSets.map((rs) => ({ ...rs })),
       compiled: buildCompiled(),
       logs: store.logs.map((l) => ({ ...l })),
+      gatewayStatus: store.runtimeKind === "router" ? buildMockGatewayStatus() : null,
       appUpdateState: { ...store.appUpdateState },
       lastUpdateResult: null,
       appRules: store.appRules.map((r) => ({ ...r, domains: r.domains.map((d) => ({ ...d })) })),
@@ -1215,6 +1582,77 @@ export const mockBackend = {
       appProxyStatus: { ...store.appProxyStatus, stats: { ...store.appProxyStatus.stats } },
       externalChildren: store.externalChildren.map((c) => ({ ...c, children: [...c.children] })),
       cliInfo: { ...store.cliInfo },
+    };
+  },
+
+  getGatewayStatus(): GatewayStatusDto {
+    ensureInit();
+    return buildMockGatewayStatus();
+  },
+
+  syncGeoAndRulesets(): GeoSyncReport {
+    ensureInit();
+    return {
+      chinaV4Count: 8240,
+      chinaV6Count: 2910,
+      ruleSets: store.ruleSets.map((r) => ({ ...r })),
+      errors: [],
+    };
+  },
+
+  listGroups(): OutboundGroup[] {
+    ensureInit();
+    return store.groups.map((g) => ({ ...g, members: [...g.members] }));
+  },
+
+  saveGroup(group: OutboundGroup): GroupMutationResult {
+    ensureInit();
+    const idx = store.groups.findIndex((g) => g.id === group.id);
+    if (idx >= 0) store.groups[idx] = { ...group, members: [...group.members] };
+    else store.groups.push({ ...group, members: [...group.members] });
+    return {
+      groups: store.groups.map((g) => ({ ...g, members: [...g.members] })),
+      compiled: buildCompiled(),
+    };
+  },
+
+  deleteGroup(id: string): GroupMutationResult {
+    ensureInit();
+    store.groups = store.groups.filter((g) => g.id !== id);
+    return {
+      groups: store.groups.map((g) => ({ ...g, members: [...g.members] })),
+      compiled: buildCompiled(),
+    };
+  },
+
+  selectGroupMember(
+    groupId: string,
+    member: string,
+  ): { groupId: string; outboundTag: string; selected: string } {
+    ensureInit();
+    const outboundTag = `grp-${groupId}`;
+    const existing = store.liveGroupStates.find((s) => s.groupId === groupId);
+    if (existing) {
+      existing.activeMember = member;
+    } else {
+      store.liveGroupStates.push({
+        groupId,
+        outboundTag,
+        activeMember: member,
+        autoWinner: null,
+        delayMs: 65,
+      });
+    }
+    return { groupId, outboundTag, selected: member };
+  },
+
+  exportSubscriptionUrl(host?: string, format = "base64"): SubscriptionExportUrlDto {
+    ensureInit();
+    const h = host?.trim() || store.settings.router?.exportHost || "100.64.0.4";
+    const p = store.settings.router?.webPort ?? 8880;
+    return {
+      url: `http://${h}:${p}/api/v1/export/subscription?token=demo-preview-sub-token&format=${encodeURIComponent(format)}`,
+      format,
     };
   },
 

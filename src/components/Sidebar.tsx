@@ -5,6 +5,8 @@ import {
   Code2,
   GitBranch,
   Globe,
+  Layers,
+  Network,
   Play,
   Server,
   Settings,
@@ -13,17 +15,27 @@ import {
   Waypoints,
 } from "lucide-react";
 import type { Dict } from "../i18n";
-import type { CoreInfo, NavTab, NodeIR, ProxyChain } from "../types";
+import type {
+  CoreInfo,
+  NavTab,
+  NodeIR,
+  OutboundGroup,
+  ProxyChain,
+  RuntimeKind,
+} from "../types";
 import { delayColorVar, formatLatency, PROTO_BADGES } from "../utils/nodes";
 import { NodeLabel } from "./RegionFlag";
 import { SignalBars } from "./SignalBars";
 
 interface SidebarProps {
   dict: Dict;
+  runtimeKind?: RuntimeKind | string;
   activeTab: NavTab;
   onSelectTab: (tab: NavTab) => void;
   nodeCount: number;
   chainCount: number;
+  exportedPortCount?: number;
+  transparentActive?: boolean;
   enabledAppCount: number;
   hasRecoveryFault: boolean;
   activeRuleCount: number;
@@ -33,6 +45,7 @@ interface SidebarProps {
   takeoverSummary: string;
   mainNode: NodeIR | null;
   mainChain: ProxyChain | null;
+  mainGroup?: OutboundGroup | null;
   mainNodeTesting: boolean;
   onRetestMainNode: () => void;
   mixedPort: number;
@@ -60,10 +73,13 @@ interface NavItemDef {
 
 export function Sidebar({
   dict,
+  runtimeKind = "desktop",
   activeTab,
   onSelectTab,
   nodeCount,
   chainCount,
+  exportedPortCount = 0,
+  transparentActive = false,
   enabledAppCount,
   hasRecoveryFault,
   activeRuleCount,
@@ -73,6 +89,7 @@ export function Sidebar({
   takeoverSummary,
   mainNode,
   mainChain,
+  mainGroup = null,
   mainNodeTesting,
   onRetestMainNode,
   mixedPort,
@@ -81,6 +98,7 @@ export function Sidebar({
   onToggleCore,
 }: SidebarProps) {
   const [mode, setMode] = useState<SidebarMode>(computeSidebarMode);
+  const isRouter = runtimeKind === "router";
 
   useEffect(() => {
     const onResize = () => setMode(computeSidebarMode());
@@ -88,30 +106,56 @@ export function Sidebar({
     return () => window.removeEventListener("resize", onResize);
   }, []);
 
+  const primaryGroup: NavItemDef[] = isRouter
+    ? [
+        {
+          id: "gateway",
+          label: dict.nav.gateway,
+          icon: Network,
+          badge: String(exportedPortCount),
+          dotColor: transparentActive ? "var(--success-dot)" : undefined,
+        },
+        { id: "nodes", label: dict.nav.nodes, icon: Server, badge: String(nodeCount) },
+        { id: "chains", label: dict.nav.chains, icon: Waypoints, badge: String(chainCount) },
+        {
+          id: "routing",
+          label: dict.nav.routing,
+          icon: GitBranch,
+          badge: String(activeRuleCount),
+        },
+        {
+          id: "dns",
+          label: dict.nav.dns,
+          icon: Globe,
+          badge: dnsFakeIp ? "FakeIP" : undefined,
+        },
+      ]
+    : [
+        { id: "nodes", label: dict.nav.nodes, icon: Server, badge: String(nodeCount) },
+        { id: "chains", label: dict.nav.chains, icon: Waypoints, badge: String(chainCount) },
+        {
+          id: "apps",
+          label: dict.nav.apps,
+          icon: AppWindow,
+          badge: String(enabledAppCount),
+          dotColor: hasRecoveryFault ? "var(--warning-dot)" : undefined,
+        },
+        {
+          id: "routing",
+          label: dict.nav.routing,
+          icon: GitBranch,
+          badge: String(activeRuleCount),
+        },
+        {
+          id: "dns",
+          label: dict.nav.dns,
+          icon: Globe,
+          badge: dnsFakeIp ? "FakeIP" : undefined,
+        },
+      ];
+
   const navGroups: NavItemDef[][] = [
-    [
-      { id: "nodes", label: dict.nav.nodes, icon: Server, badge: String(nodeCount) },
-      { id: "chains", label: dict.nav.chains, icon: Waypoints, badge: String(chainCount) },
-      {
-        id: "apps",
-        label: dict.nav.apps,
-        icon: AppWindow,
-        badge: String(enabledAppCount),
-        dotColor: hasRecoveryFault ? "var(--warning-dot)" : undefined,
-      },
-      {
-        id: "routing",
-        label: dict.nav.routing,
-        icon: GitBranch,
-        badge: String(activeRuleCount),
-      },
-      {
-        id: "dns",
-        label: dict.nav.dns,
-        icon: Globe,
-        badge: dnsFakeIp ? "FakeIP" : undefined,
-      },
-    ],
+    primaryGroup,
     [
       {
         id: "monitor",
@@ -135,13 +179,19 @@ export function Sidebar({
         id: "settings",
         label: dict.nav.settings,
         icon: Settings,
-        dotColor: hasAppUpdate ? "var(--accent-focus)" : undefined,
+        dotColor: !isRouter && hasAppUpdate ? "var(--accent-focus)" : undefined,
       },
     ],
   ];
 
-  const hasActiveExit = Boolean(mainChain || mainNode);
-  const activeExitName = mainChain ? mainChain.name : mainNode ? mainNode.remark : "";
+  const hasActiveExit = Boolean(mainGroup || mainChain || mainNode);
+  const activeExitName = mainGroup
+    ? mainGroup.name
+    : mainChain
+      ? mainChain.name
+      : mainNode
+        ? mainNode.remark
+        : "";
   const delay = mainChain
     ? mainChain.realDelayMs ?? null
     : mainNode
@@ -308,7 +358,15 @@ export function Sidebar({
             className="flex min-w-0 text-[12.5px] font-semibold text-[var(--text-primary)]"
             title={hasActiveExit ? activeExitName : dict.nav.noNodeSelected}
           >
-            {mainChain ? (
+            {mainGroup ? (
+              <span className="flex min-w-0 items-center gap-1.5">
+                <Layers
+                  className="h-3.5 w-3.5 shrink-0 text-[var(--accent-focus)]"
+                  strokeWidth={1.6}
+                />
+                <span className="truncate">{mainGroup.name}</span>
+              </span>
+            ) : mainChain ? (
               <span className="flex min-w-0 items-center gap-1.5">
                 <Waypoints
                   className="h-3.5 w-3.5 shrink-0 text-[var(--accent-focus)]"
@@ -333,11 +391,13 @@ export function Sidebar({
           {hasActiveExit && (
             <div className="flex items-center justify-between text-[11px]">
               <span className="rounded-[6px] border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-1.5 py-0.5 font-mono text-[var(--text-secondary)]">
-                {mainChain
-                  ? `${mainChain.hops.length}H`
-                  : mainNode
-                    ? PROTO_BADGES[mainNode.protocol]
-                    : ""}
+                {mainGroup
+                  ? `GRP ${mainGroup.members.length}`
+                  : mainChain
+                    ? `${mainChain.hops.length}H`
+                    : mainNode
+                      ? PROTO_BADGES[mainNode.protocol]
+                      : ""}
               </span>
               <button
                 type="button"
@@ -397,20 +457,22 @@ export function Sidebar({
             )}
           </button>
 
-          <div className="flex items-center justify-between border-t border-[var(--border-hairline)] pt-2 text-[11px] text-[var(--text-secondary)]">
-            <span className="inline-flex items-center gap-1">
-              <ShieldCheck className="h-3.5 w-3.5 text-[var(--text-secondary)]" strokeWidth={1.5} />
-              {dict.nav.netguard}
-            </span>
-            <span
-              className="font-medium"
-              style={{
-                color: coreInfo.netguardArmed ? "var(--success-text)" : "var(--text-secondary)",
-              }}
-            >
-              {coreInfo.netguardArmed ? dict.nav.netguardArmed : dict.nav.netguardReady}
-            </span>
-          </div>
+          {!isRouter && (
+            <div className="flex items-center justify-between border-t border-[var(--border-hairline)] pt-2 text-[11px] text-[var(--text-secondary)]">
+              <span className="inline-flex items-center gap-1">
+                <ShieldCheck className="h-3.5 w-3.5 text-[var(--text-secondary)]" strokeWidth={1.5} />
+                {dict.nav.netguard}
+              </span>
+              <span
+                className="font-medium"
+                style={{
+                  color: coreInfo.netguardArmed ? "var(--success-text)" : "var(--text-secondary)",
+                }}
+              >
+                {coreInfo.netguardArmed ? dict.nav.netguardArmed : dict.nav.netguardReady}
+              </span>
+            </div>
+          )}
         </div>
       )}
     </aside>
