@@ -198,7 +198,10 @@ pub fn run() {
                             .unwrap_or(false);
                     }
 
-                    if resume_sys_proxy_flag && restored_ok {
+                    if resume_sys_proxy_flag
+                        && restored_ok
+                        && st.current_capture_mode() != CaptureMode::Tun
+                    {
                         if let Ok(guard) = st.netguard.lock() {
                             let _ = guard.enable_system_proxy("127.0.0.1", settings.mixed_port);
                         }
@@ -304,7 +307,10 @@ pub fn run() {
                                     StartupRestorePlan::None => {}
                                 }
 
-                                if core_ready && settings.system_proxy_enabled {
+                                if core_ready
+                                    && settings.system_proxy_enabled
+                                    && st.current_capture_mode() != CaptureMode::Tun
+                                {
                                     if let Ok(guard) = st.netguard.lock() {
                                         if !guard.is_armed() {
                                             let _ = guard.enable_system_proxy(
@@ -632,9 +638,15 @@ pub fn run() {
             commands::run_preflight_check,
             commands::start_core,
             commands::stop_core,
+            commands::connect_proxy,
+            commands::disconnect_proxy,
             commands::check_core_update,
             commands::download_official_core,
             commands::import_core_binary,
+            commands::check_xray_update,
+            commands::download_official_xray,
+            commands::import_xray_binary,
+            commands::uninstall_xray_binary,
             commands::check_app_update,
             commands::download_app_update,
             commands::cancel_app_update,
@@ -647,6 +659,8 @@ pub fn run() {
             commands::test_proxy_chain_delay,
             commands::probe_exit_ip,
             commands::run_batch_real_delay,
+            commands::probe_single_exit_ip,
+            commands::test_exit_ip_provider,
             commands::get_live_monitor,
             commands::get_connection_history,
             commands::get_platform_traffic,

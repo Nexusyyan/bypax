@@ -35,6 +35,9 @@ impl CtlHandler for MockLiveGuiCtl {
                     Some(json!({
                         "controlMode": "live",
                         "coreRunning": true,
+                        "xraySidecarInstalled": true,
+                        "xraySidecarVersion": "26.11.9",
+                        "xraySidecarRunning": false,
                         "routeMode": "rule",
                         "captureMode": "apps"
                     })),
@@ -145,6 +148,17 @@ fn spawn_mcp_exchange(
 #[test]
 fn stdio_mcp_e2e_offline_all_20_tools_and_zero_stdout_pollution() {
     let dir = tempdir().unwrap();
+    let secret_token = "super-secret-exit-ip-token-98765";
+    {
+        let paths = bypax_core::storage::DataPaths::from_root(dir.path().to_path_buf(), true)
+            .expect("data paths");
+        let store = bypax_core::storage::Store::open(&paths.db_path).expect("open store");
+        let mut settings = store.load_settings().expect("load settings");
+        settings.exit_ip_provider = "custom".to_string();
+        settings.exit_ip_custom_url = Some("https://ip.example.internal/geo".to_string());
+        settings.exit_ip_custom_auth = Some(format!("Bearer {secret_token}"));
+        store.save_settings(&settings).expect("save settings");
+    }
     let dead_ep = if cfg!(windows) {
         format!(r"\\.\pipe\bypax-e2e-dead-{}", std::process::id())
     } else {
@@ -172,9 +186,19 @@ fn stdio_mcp_e2e_offline_all_20_tools_and_zero_stdout_pollution() {
         r#"{"jsonrpc":"2.0","id":17,"method":"tools/call","params":{"name":"bypax_app_toggle","arguments":{"enabled":false}}}"#,
     ];
 
-    let (frames, _stderr) = spawn_mcp_exchange(dir.path(), &dead_ep, &dead_ep, &requests);
+    let (frames, stderr) = spawn_mcp_exchange(dir.path(), &dead_ep, &dead_ep, &requests);
     // 17 responses (notification produces 0 responses).
     assert_eq!(frames.len(), 17);
+    assert!(
+        !stderr.contains(secret_token),
+        "stderr must never leak exit_ip_custom_auth"
+    );
+    for f in &frames {
+        assert!(
+            !f.to_string().contains(secret_token),
+            "MCP stdout frames must never leak exit_ip_custom_auth"
+        );
+    }
 
     // initialize
     assert_eq!(frames[0]["result"]["protocolVersion"], "2024-11-05");
@@ -184,11 +208,15 @@ fn stdio_mcp_e2e_offline_all_20_tools_and_zero_stdout_pollution() {
     let tools = frames[2]["result"]["tools"].as_array().unwrap();
     assert_eq!(tools.len(), 20);
 
-    // bypax_status -> offline mode
+    // bypax_status -> offline mode + xraySidecar* fields
     assert_eq!(frames[3]["result"]["isError"], false);
-    let st: Value =
-        serde_json::from_str(frames[3]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let st_raw = frames[3]["result"]["content"][0]["text"].as_str().unwrap();
+    let st: Value = serde_json::from_str(st_raw).unwrap();
     assert_eq!(st["controlMode"], "offline");
+    assert!(st["xraySidecarInstalled"].is_boolean());
+    assert!(st.get("xraySidecarVersion").is_some());
+    assert_eq!(st["xraySidecarRunning"], false);
+    assert!(!st_raw.contains("exitIpCustomAuth"));
 
     // bypax_set_mode -> persisted global
     assert_eq!(frames[4]["result"]["isError"], false);
@@ -218,8 +246,14 @@ fn stdio_mcp_e2e_offline_all_20_tools_and_zero_stdout_pollution() {
         serde_json::from_str(frames[10]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(route_rule["target"], "direct");
 
-    // bypax_doctor -> succeeds offline
+    // bypax_doctor -> succeeds offline with xraySidecar* fields
     assert_eq!(frames[11]["result"]["isError"], false);
+    let doc_raw = frames[11]["result"]["content"][0]["text"].as_str().unwrap();
+    let doc: Value = serde_json::from_str(doc_raw).unwrap();
+    assert!(doc["xraySidecarInstalled"].is_boolean());
+    assert!(doc.get("xraySidecarVersion").is_some());
+    assert_eq!(doc["xraySidecarRunning"], false);
+    assert!(!doc_raw.contains("exitIpCustomAuth"));
 
     // bypax_app_delete_rule -> 0 remaining
     let del_res: Value =
@@ -302,6 +336,9 @@ async fn stdio_mcp_e2e_live_plane2_mode_routes_through_gui_server() {
         serde_json::from_str(frames[1]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(status_val["controlMode"], "live");
     assert_eq!(status_val["coreRunning"], true);
+    assert_eq!(status_val["xraySidecarInstalled"], true);
+    assert_eq!(status_val["xraySidecarVersion"], "26.11.9");
+    assert_eq!(status_val["xraySidecarRunning"], false);
 
     let sel_val: Value =
         serde_json::from_str(frames[2]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();

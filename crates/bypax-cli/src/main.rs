@@ -853,6 +853,21 @@ fn format_doctor_human(data: &Value) -> String {
         ));
     }
 
+    if let Some(installed) = data.get("xraySidecarInstalled").and_then(Value::as_bool) {
+        let running = data
+            .get("xraySidecarRunning")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let ver = data
+            .get("xraySidecarVersion")
+            .and_then(Value::as_str)
+            .unwrap_or("-");
+        lines.push(format!(
+            "Xray Plugin  : installed={} running={} version={}",
+            installed, running, ver
+        ));
+    }
+
     if let Some(svc) = data.get("service") {
         let plane1 = svc
             .get("plane1Connected")

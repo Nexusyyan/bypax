@@ -3,13 +3,15 @@ use anyhow::{anyhow, bail, Result};
 use bypax_appproxy::{AppRuleTestQuery, ProcessTracker, RuleEngine, SnapshotProcessTracker};
 use bypax_core::compiler::build_app_proxy_target_bindings;
 use bypax_core::core_manager::CoreManager;
+use bypax_core::exit_ip::ExitIpProbeConfig;
 use bypax_core::model::{AppProxyRule, CaptureMode, NodeIR, RouteMode};
 use bypax_core::netguard::NetGuard;
 use bypax_core::route_eval::evaluate_route_target;
 use bypax_core::rule_cache::RuleCache;
-use bypax_core::storage::{DataPaths, Store};
-use bypax_core::tester::batch_real_delay_with_progress;
+use bypax_core::storage::{redact_settings_for_cli, DataPaths, Store};
+use bypax_core::tester::{batch_real_delay_ext, BatchTestOptions};
 use bypax_core::updater::fetch_text_via_channels;
+use bypax_core::xray_manager::XrayManager;
 use bypax_ipc::{
     default_ctl_endpoint, default_svc_endpoint, load_ipc_token, send_ctl_request,
     send_service_request, AppProxyRuleWire, CtlEnvelope, CtlRequest, CtlResponse, DriverProbeDto,
@@ -308,12 +310,13 @@ impl AgentClient {
 
     async fn offline_status(&self) -> Result<Value> {
         let store = self.open_store()?;
-        let settings = store.load_settings()?;
+        let settings = redact_settings_for_cli(&store.load_settings()?);
         let nodes = store.list_nodes()?;
         let rules = store.list_rules()?;
         let app_rules = store.list_app_proxy_rules()?;
 
         let core_mgr = CoreManager::new(self.paths.core_dir.clone());
+        let xray_mgr = XrayManager::new(self.paths.core_dir.clone());
         let netguard = NetGuard::new(&self.paths.runtime_dir);
         let os_service = query_os_service_status();
 
@@ -360,6 +363,9 @@ impl AgentClient {
             "coreInstalled": core_mgr.is_installed(),
             "coreVersion": core_mgr.detect_version(),
             "coreRunning": core_status.as_ref().map(|c| c.running).unwrap_or(false),
+            "xraySidecarInstalled": xray_mgr.is_installed(),
+            "xraySidecarVersion": xray_mgr.detect_version(),
+            "xraySidecarRunning": false,
             "appProxyRunning": app_status.as_ref().map(|a| a.running).unwrap_or(false),
             "serviceMode": settings.service_mode,
             "serviceInstalled": os_service.installed,
@@ -568,18 +574,36 @@ impl AgentClient {
         };
 
         let core_mgr = CoreManager::new(self.paths.core_dir.clone());
-        let bin = core_mgr
-            .resolve_binary_path()
-            .ok_or_else(|| anyhow!("CORE_NOT_INSTALLED"))?;
-        let results = batch_real_delay_with_progress(
+        let xray_mgr = XrayManager::new(self.paths.core_dir.clone());
+        let xray_path = xray_mgr.resolve_binary_path();
+        let needs_singbox = targets
+            .iter()
+            .any(|n| !n.requires_xray_sidecar() || n.detour.is_some());
+        let bin = if needs_singbox {
+            core_mgr
+                .resolve_binary_path()
+                .ok_or_else(|| anyhow!("CORE_NOT_INSTALLED"))?
+        } else {
+            core_mgr
+                .resolve_binary_path()
+                .unwrap_or_else(|| core_mgr.binary_path())
+        };
+        let exit_ip_cfg = ExitIpProbeConfig::from_settings(&settings);
+        let opts = BatchTestOptions {
+            xray_path: xray_path.as_deref(),
+            exit_ip_cfg: exit_ip_cfg.as_ref(),
+            local_dns_server: Some(&settings.dns_local_server),
+            dns_strategy: Some(&settings.dns_strategy),
+            strip_handshake: settings.latency_strip_handshake,
+            timeout_ms: 4500,
+            concurrency: 12,
+        };
+        let results = batch_real_delay_ext(
             &bin,
             &targets,
             &all,
             &settings.latency_test_url,
-            4500,
-            12,
-            Some(&settings.dns_local_server),
-            settings.latency_strip_handshake,
+            &opts,
             |_| {},
         )
         .await?;
@@ -728,13 +752,15 @@ impl AgentClient {
 
     async fn offline_doctor(&self) -> Result<Value> {
         let store = self.open_store()?;
-        let settings = store.load_settings()?;
+        let settings = redact_settings_for_cli(&store.load_settings()?);
         let nodes = store.list_nodes()?;
         let subs = store.list_subscriptions()?;
         let rules = store.list_rules()?;
         let app_rules = store.list_app_proxy_rules()?;
 
         let core_mgr = CoreManager::new(self.paths.core_dir.clone());
+        let xray_mgr = XrayManager::new(self.paths.core_dir.clone());
+        let xray_info = xray_mgr.info(false, 0);
         let netguard = NetGuard::new(&self.paths.runtime_dir);
         let os_svc = query_os_service_status();
 
@@ -776,6 +802,16 @@ impl AgentClient {
                     .resolve_binary_path()
                     .unwrap_or_else(|| core_mgr.binary_path())
                     .to_string_lossy()
+            },
+            "xraySidecarInstalled": xray_info.installed,
+            "xraySidecarVersion": xray_info.version,
+            "xraySidecarRunning": false,
+            "xray": {
+                "installed": xray_info.installed,
+                "running": false,
+                "version": xray_info.version,
+                "binaryPath": xray_info.binary_path,
+                "activeBridges": 0
             },
             "service": {
                 "name": os_svc.service_name,

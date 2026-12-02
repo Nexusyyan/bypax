@@ -7,15 +7,19 @@ use bypax_core::core_manager::CoreManager;
 use bypax_core::logging::{RotatingLogFile, DEFAULT_MAX_LOG_BYTES};
 use bypax_core::model::{
     AppProxyRule, AppSettings, CaptureMode, CompileOutput, ConnectionHistoryRecord, ConnectionItem,
-    CoreInfo, PreflightReport,
+    CoreInfo, NodeIR, PreflightReport, ProxyChain, XraySidecarInfo,
 };
 use bypax_core::netguard::{NetGuard, OsNetworkAdapter, SystemNetworkAdapter};
 use bypax_core::rule_cache::RuleCache;
 use bypax_core::storage::{classify_platform, extract_host, DataPaths, Store};
-use bypax_core::supervisor::{CoreSupervisor, LogRing, MAX_LOG_RING_ENTRIES};
+use bypax_core::supervisor::{
+    CoreSupervisor, LogRing, XraySidecarSupervisor, MAX_LOG_RING_ENTRIES,
+};
 use bypax_core::updater::{
     take_last_update_result, AppUpdateCheckReport, AppUpdateState, UpdateApplyResult,
 };
+use bypax_core::xray_compiler::preflight_check_xray;
+use bypax_core::xray_manager::XrayManager;
 use bypax_ipc::{
     default_svc_endpoint, generate_session_token, load_ipc_token, resolve_or_create_ipc_token,
     send_service_request, worker_svc_endpoint, AppProxyRuleWire, AppProxyStartConfig,
@@ -59,6 +63,16 @@ pub struct CaptureModeResult {
     pub service_status: PrivilegedServiceStatus,
     pub app_proxy_status: Option<AppProxyStatusDto>,
     pub compiled: CompileOutput,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectProxyResult {
+    pub core_info: CoreInfo,
+    pub settings: AppSettings,
+    pub capture_mode: CaptureMode,
+    pub preflight: PreflightReport,
+    pub needs_auth_for: Option<CaptureMode>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -198,7 +212,9 @@ pub struct AppState {
     pub netguard: Mutex<NetGuard<Arc<dyn SystemNetworkAdapter>>>,
     pub rule_cache: RuleCache,
     pub core_manager: CoreManager,
+    pub xray_manager: XrayManager,
     pub supervisor: Mutex<Box<dyn LocalCoreRuntime>>,
+    pub xray_supervisor: Mutex<XraySidecarSupervisor>,
     pub logs: Arc<Mutex<LogRing>>,
     pub app_log_file: Option<Arc<RotatingLogFile>>,
     pub control_secret: String,
@@ -295,8 +311,11 @@ impl AppState {
 
         let rule_cache = RuleCache::new(paths.rule_sets_dir.clone());
         let core_manager = CoreManager::new(paths.core_dir.clone());
+        let xray_manager = XrayManager::new(paths.core_dir.clone());
         let supervisor: Box<dyn LocalCoreRuntime> =
             Box::new(CoreSupervisor::new(paths.runtime_dir.clone(), Arc::clone(&logs)));
+        let xray_supervisor =
+            XraySidecarSupervisor::new(paths.runtime_dir.clone(), Arc::clone(&logs));
         let control_secret = generate_session_token();
         let (ipc_token, service_endpoint) = if cfg!(target_os = "windows") {
             // Windows uses an ephemeral per-GUI-session named pipe + random token strictly
@@ -320,7 +339,9 @@ impl AppState {
             netguard: Mutex::new(netguard),
             rule_cache,
             core_manager,
+            xray_manager,
             supervisor: Mutex::new(supervisor),
+            xray_supervisor: Mutex::new(xray_supervisor),
             logs,
             app_log_file,
             control_secret,
@@ -428,6 +449,91 @@ impl AppState {
         }
     }
 
+    pub fn is_xray_running(&self) -> bool {
+        self.xray_supervisor
+            .lock()
+            .map(|mut s| s.is_running())
+            .unwrap_or(false)
+    }
+
+    pub fn current_xray_pid(&self) -> Option<u32> {
+        self.xray_supervisor
+            .lock()
+            .ok()
+            .and_then(|mut s| s.pid())
+    }
+
+    pub fn build_xray_info(&self) -> XraySidecarInfo {
+        let (running, active_bridges) = self
+            .xray_supervisor
+            .lock()
+            .map(|mut s| (s.is_running(), s.active_bridge_count()))
+            .unwrap_or((false, 0));
+        self.xray_manager.info(running, active_bridges)
+    }
+
+    pub fn collect_exempt_exe_paths(&self) -> Vec<String> {
+        let mut raw_paths: Vec<PathBuf> = vec![
+            self.core_manager.binary_path(),
+            self.xray_manager.binary_path(),
+        ];
+        if let Some(resolved) = self.core_manager.resolve_binary_path() {
+            raw_paths.push(resolved);
+        }
+        if let Some(resolved) = self.xray_manager.resolve_binary_path() {
+            raw_paths.push(resolved);
+        }
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                let sb_name = if cfg!(target_os = "windows") {
+                    "sing-box.exe"
+                } else {
+                    "sing-box"
+                };
+                let xr_name = if cfg!(target_os = "windows") {
+                    "xray.exe"
+                } else {
+                    "xray"
+                };
+                raw_paths.push(dir.join("core").join(sb_name));
+                raw_paths.push(dir.join("core").join(xr_name));
+            }
+        }
+
+        let mut out: Vec<String> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        for p in raw_paths {
+            let s = p.to_string_lossy().to_string();
+            let clean = s.strip_prefix(r"\\?\").unwrap_or(&s).trim().to_string();
+            if clean.is_empty() {
+                continue;
+            }
+            let key = if cfg!(target_os = "windows") {
+                clean.replace('/', "\\").to_ascii_lowercase()
+            } else {
+                clean.clone()
+            };
+            if seen.insert(key) {
+                out.push(clean);
+            }
+        }
+        out
+    }
+
+    pub fn target_requires_xray(&self, target_id: &str) -> Result<bool, String> {
+        let (nodes, chains) = {
+            let store = self
+                .store
+                .lock()
+                .map_err(|_| "store lock poisoned".to_string())?;
+            (
+                store.list_nodes().map_err(|e| e.to_string())?,
+                store.list_proxy_chains().map_err(|e| e.to_string())?,
+            )
+        };
+        Ok(target_id_requires_xray(target_id, &nodes, &chains))
+    }
+
     pub fn compile_with_settings(&self, settings: &AppSettings) -> Result<CompileOutput, String> {
         let store = self
             .store
@@ -440,20 +546,24 @@ impl AppState {
         let app_rules = store.list_app_proxy_rules().map_err(|e| e.to_string())?;
         let extra_ports = store.list_inbound_ports().map_err(|e| e.to_string())?;
         let cache_db = self.paths.runtime_dir.join("cache.db");
+        let xray_bin = self.xray_manager.resolve_binary_path();
 
-        SingBox114Compiler::compile(&CompileInput {
-            nodes: &nodes,
-            chains: &chains,
-            groups: &groups,
-            rules: &rules,
-            app_rules: &app_rules,
-            extra_ports: &extra_ports,
-            settings,
-            control_secret: &self.control_secret,
-            cache_db_path: Some(&cache_db),
-            rule_cache: Some(&self.rule_cache),
-            platform: CompilePlatform::current(),
-        })
+        SingBox114Compiler::compile_with_xray(
+            &CompileInput {
+                nodes: &nodes,
+                chains: &chains,
+                groups: &groups,
+                rules: &rules,
+                app_rules: &app_rules,
+                extra_ports: &extra_ports,
+                settings,
+                control_secret: &self.control_secret,
+                cache_db_path: Some(&cache_db),
+                rule_cache: Some(&self.rule_cache),
+                platform: CompilePlatform::current(),
+            },
+            xray_bin.as_deref(),
+        )
         .map_err(|e| e.to_string())
     }
 
@@ -1173,6 +1283,12 @@ impl AppState {
         if sing_box_pid != 0 {
             exempt_pids.push(sing_box_pid);
         }
+        if let Some(xray_pid) = self.current_xray_pid() {
+            if xray_pid != 0 && !exempt_pids.contains(&xray_pid) {
+                exempt_pids.push(xray_pid);
+            }
+        }
+        let exempt_exe_paths = self.collect_exempt_exe_paths();
         Ok(AppProxyStartConfig {
             app_proxy_port: settings.app_proxy_port,
             control_secret: self.control_secret.clone(),
@@ -1186,6 +1302,7 @@ impl AppState {
                 None
             },
             exempt_pids,
+            exempt_exe_paths,
             rules: wire_rules,
             target_bindings: bindings,
         })
@@ -1244,7 +1361,316 @@ impl AppState {
         }
     }
 
-    /// Starts ONLY the local non-privileged `sing-box` proxy core (never spawns UAC / WinDivert).
+    pub async fn is_service_connected_now(&self) -> bool {
+        if let Ok(r) = self
+            .service_request(ServiceCommand::Ping, Duration::from_millis(450))
+            .await
+        {
+            if r.ok {
+                if let Some(pid) = r.service_pid {
+                    self.set_service_pid(Some(pid));
+                }
+                return true;
+            }
+        }
+        false
+    }
+
+    fn extract_xray_ports_from_config(cfg: &serde_json::Value) -> Vec<u16> {
+        cfg.get("inbounds")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|inb| inb.get("port").and_then(|p| p.as_u64()))
+                    .filter_map(|p| u16::try_from(p).ok())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn snapshot_xray_state(&self) -> (bool, Option<serde_json::Value>, Vec<u16>) {
+        self.xray_supervisor
+            .lock()
+            .map(|mut xr| {
+                let running = xr.is_running();
+                let cfg = xr.active_config().cloned();
+                let ports = cfg
+                    .as_ref()
+                    .map(Self::extract_xray_ports_from_config)
+                    .unwrap_or_default();
+                (running, cfg, ports)
+            })
+            .unwrap_or((false, None, Vec::new()))
+    }
+
+    fn rollback_xray_state(
+        &self,
+        xray_bin: Option<&std::path::Path>,
+        was_running: bool,
+        prev_cfg: Option<serde_json::Value>,
+        prev_ports: &[u16],
+    ) {
+        if let Ok(mut xr) = self.xray_supervisor.lock() {
+            if was_running {
+                if let (Some(bin), Some(cfg)) = (xray_bin, prev_cfg) {
+                    if let Err(err) = xr.apply_config(bin, cfg, prev_ports) {
+                        drop(xr);
+                        self.push_log(
+                            "WARN",
+                            format!("xray: rollback to previous sidecar config failed: {}", err),
+                        );
+                    }
+                    return;
+                }
+            }
+            xr.stop();
+        }
+    }
+
+    /// Runs dual preflight validation (`xray run -test -c` when Xray sidecar is required,
+    /// followed by `sing-box check -c`). Returns structured `XRAY_NOT_INSTALLED` if Xray
+    /// is required but missing.
+    pub fn run_dual_preflight(
+        &self,
+        sing_box_bin: &std::path::Path,
+        compiled: &CompileOutput,
+    ) -> Result<PreflightReport, String> {
+        let mut xray_warnings: Vec<String> = Vec::new();
+        if compiled.xray_required {
+            let xray_bin = self
+                .xray_manager
+                .resolve_binary_path()
+                .ok_or_else(|| "XRAY_NOT_INSTALLED".to_string())?;
+            if let Some(ref xray_cfg) = compiled.xray_config {
+                let mut xr_report =
+                    preflight_check_xray(&xray_bin, xray_cfg).map_err(|e| e.to_string())?;
+                if !xr_report.ok {
+                    if xr_report.stderr.trim().is_empty() && !xr_report.stdout.trim().is_empty() {
+                        xr_report.stderr = xr_report.stdout.clone();
+                    }
+                    return Ok(xr_report);
+                }
+                xray_warnings = xr_report.deprecated_warnings;
+            }
+        }
+        let mut sb_report = SingBox114Compiler::preflight_check(sing_box_bin, &compiled.config)
+            .map_err(|e| e.to_string())?;
+        for w in xray_warnings {
+            sb_report.deprecated_warnings.push(format!("xray: {}", w));
+        }
+        Ok(sb_report)
+    }
+
+    /// Atomically starts or reloads local `sing-box` alongside the optional non-elevated
+    /// `xray` outbound sidecar:
+    /// - When Xray is required: starts/swaps `xray` BEFORE `sing-box` and rolls `xray` back
+    ///   if `sing-box` preflight or startup fails.
+    /// - When Xray is not required: swaps `sing-box` FIRST and stops idle `xray` SECOND.
+    fn apply_local_dual_core(
+        &self,
+        sing_box_bin: &std::path::Path,
+        compiled: &CompileOutput,
+    ) -> Result<PreflightReport, String> {
+        if compiled.xray_required && !self.xray_manager.is_installed() {
+            return Err("XRAY_NOT_INSTALLED".to_string());
+        }
+
+        if let Some(ref xray_cfg) = compiled.xray_config {
+            let xray_bin = self
+                .xray_manager
+                .resolve_binary_path()
+                .ok_or_else(|| "XRAY_NOT_INSTALLED".to_string())?;
+            let (xray_was_running, prev_xray_cfg, prev_xray_ports) = self.snapshot_xray_state();
+
+            let mut xr_report = {
+                let mut xr = self
+                    .xray_supervisor
+                    .lock()
+                    .map_err(|_| "xray supervisor lock poisoned".to_string())?;
+                xr.apply_config(&xray_bin, xray_cfg.clone(), &compiled.xray_probe_ports)
+                    .map_err(|e| e.to_string())?
+            };
+            if !xr_report.ok {
+                if xr_report.stderr.trim().is_empty() && !xr_report.stdout.trim().is_empty() {
+                    xr_report.stderr = xr_report.stdout.clone();
+                }
+                return Ok(xr_report);
+            }
+
+            let sb_res = {
+                let mut sup = self
+                    .supervisor
+                    .lock()
+                    .map_err(|_| "supervisor lock poisoned".to_string())?;
+                sup.apply_config(sing_box_bin, compiled.config.clone())
+            };
+            match sb_res {
+                Ok(mut report) if report.ok => {
+                    for w in xr_report.deprecated_warnings {
+                        report.deprecated_warnings.push(format!("xray: {}", w));
+                    }
+                    Ok(report)
+                }
+                Ok(report) => {
+                    self.rollback_xray_state(
+                        Some(&xray_bin),
+                        xray_was_running,
+                        prev_xray_cfg,
+                        &prev_xray_ports,
+                    );
+                    Ok(report)
+                }
+                Err(err) => {
+                    self.rollback_xray_state(
+                        Some(&xray_bin),
+                        xray_was_running,
+                        prev_xray_cfg,
+                        &prev_xray_ports,
+                    );
+                    Err(err.to_string())
+                }
+            }
+        } else {
+            let report = {
+                let mut sup = self
+                    .supervisor
+                    .lock()
+                    .map_err(|_| "supervisor lock poisoned".to_string())?;
+                sup.apply_config(sing_box_bin, compiled.config.clone())
+                    .map_err(|e| e.to_string())?
+            };
+            if report.ok {
+                if let Ok(mut xr) = self.xray_supervisor.lock() {
+                    xr.stop();
+                }
+            }
+            Ok(report)
+        }
+    }
+
+    async fn apply_privileged_dual_core_after_preflight(
+        &self,
+        sing_box_bin: &std::path::Path,
+        compiled: &CompileOutput,
+        mut preflight: PreflightReport,
+        tun_mode: bool,
+        timeout: Duration,
+        stop_local_first: bool,
+    ) -> Result<PreflightReport, String> {
+        let (xray_was_running, prev_xray_cfg, prev_xray_ports) = self.snapshot_xray_state();
+        let xray_bin = self.xray_manager.resolve_binary_path();
+
+        if let Some(ref xray_cfg) = compiled.xray_config {
+            let xb = xray_bin
+                .as_deref()
+                .ok_or_else(|| "XRAY_NOT_INSTALLED".to_string())?;
+            let mut xr_report = {
+                let mut xr = self
+                    .xray_supervisor
+                    .lock()
+                    .map_err(|_| "xray supervisor lock poisoned".to_string())?;
+                xr.apply_config(xb, xray_cfg.clone(), &compiled.xray_probe_ports)
+                    .map_err(|e| e.to_string())?
+            };
+            if !xr_report.ok {
+                if xr_report.stderr.trim().is_empty() && !xr_report.stdout.trim().is_empty() {
+                    xr_report.stderr = xr_report.stdout.clone();
+                }
+                return Ok(xr_report);
+            }
+            for w in xr_report.deprecated_warnings {
+                let prefixed = format!("xray: {}", w);
+                if !preflight.deprecated_warnings.contains(&preflight_warning_norm(&prefixed)) {
+                    preflight.deprecated_warnings.push(prefixed);
+                }
+            }
+        }
+
+        if stop_local_first {
+            if let Ok(mut sup) = self.supervisor.lock() {
+                sup.stop();
+            }
+        }
+
+        let config_json = match serde_json::to_string(&compiled.config) {
+            Ok(s) => s,
+            Err(e) => {
+                if compiled.xray_config.is_some() {
+                    self.rollback_xray_state(
+                        xray_bin.as_deref(),
+                        xray_was_running,
+                        prev_xray_cfg,
+                        &prev_xray_ports,
+                    );
+                }
+                return Err(e.to_string());
+            }
+        };
+
+        let resp = match self
+            .service_request(
+                ServiceCommand::StartCore {
+                    sing_box_path: sing_box_bin.to_string_lossy().to_string(),
+                    config_json,
+                    tun_mode,
+                    gui_pid: Some(std::process::id()),
+                },
+                timeout,
+            )
+            .await
+        {
+            Ok(r) => r,
+            Err(err) => {
+                if compiled.xray_config.is_some() {
+                    self.rollback_xray_state(
+                        xray_bin.as_deref(),
+                        xray_was_running,
+                        prev_xray_cfg,
+                        &prev_xray_ports,
+                    );
+                }
+                return Err(err);
+            }
+        };
+
+        if !resp.ok || !resp.core_running.unwrap_or(false) {
+            if compiled.xray_config.is_some() {
+                self.rollback_xray_state(
+                    xray_bin.as_deref(),
+                    xray_was_running,
+                    prev_xray_cfg,
+                    &prev_xray_ports,
+                );
+            }
+            if !stop_local_first && resp.core_running == Some(false) {
+                self.core_via_service.store(false, Ordering::Relaxed);
+                self.tun_active.store(false, Ordering::Relaxed);
+            }
+            let msg = if resp.message.is_empty() {
+                if stop_local_first {
+                    "Privileged service failed to start sing-box".to_string()
+                } else {
+                    "Privileged service failed to reload proxy core".to_string()
+                }
+            } else {
+                resp.message
+            };
+            if !stop_local_first {
+                self.push_log("ERROR", format!("service reload failed: {}", msg));
+            }
+            return Err(msg);
+        }
+
+        if compiled.xray_config.is_none() {
+            if let Ok(mut xr) = self.xray_supervisor.lock() {
+                xr.stop();
+            }
+        }
+        Ok(preflight)
+    }
+
+    /// Starts ONLY the local non-privileged `sing-box` proxy core (and optional `xray`
+    /// sidecar when required; never spawns UAC / WinDivert).
     pub async fn start_local_core_only(&self) -> Result<(CoreInfo, PreflightReport), String> {
         let bin = self.require_core_binary()?;
         let settings = {
@@ -1255,14 +1681,7 @@ impl AppState {
             store.load_settings().map_err(|e| e.to_string())?
         };
         let compiled = self.compile_current()?;
-        let report = {
-            let mut sup = self
-                .supervisor
-                .lock()
-                .map_err(|_| "supervisor lock poisoned".to_string())?;
-            sup.apply_config(&bin, compiled.config)
-                .map_err(|e| e.to_string())?
-        };
+        let report = self.apply_local_dual_core(&bin, &compiled)?;
         if !report.ok {
             return Ok((self.build_core_info(), report));
         }
@@ -1387,62 +1806,47 @@ impl AppState {
             )
         };
         let compiled = self.compile_current()?;
+        if compiled.xray_required && !self.xray_manager.is_installed() {
+            return Err("XRAY_NOT_INSTALLED".to_string());
+        }
 
         // Determine if sing-box itself must run inside privileged bypax-service (TUN or macOS App Proxy utun).
         let needs_privileged_core = settings.tun_enabled
             || (cfg!(target_os = "macos") && settings.app_proxy_enabled);
 
         if needs_privileged_core {
-            let preflight = SingBox114Compiler::preflight_check(&bin, &compiled.config)
-                .map_err(|e| e.to_string())?;
+            let preflight = self.run_dual_preflight(&bin, &compiled)?;
             if !preflight.ok {
                 return Ok((self.build_core_info(), preflight));
             }
             self.ensure_service_connected().await?;
-            if let Ok(mut sup) = self.supervisor.lock() {
-                sup.stop();
-            }
-            let config_json = serde_json::to_string(&compiled.config).map_err(|e| e.to_string())?;
-            let resp = self
-                .service_request(
-                    ServiceCommand::StartCore {
-                        sing_box_path: bin.to_string_lossy().to_string(),
-                        config_json,
-                        tun_mode: settings.tun_enabled,
-                        gui_pid: Some(std::process::id()),
-                    },
+            let applied = self
+                .apply_privileged_dual_core_after_preflight(
+                    &bin,
+                    &compiled,
+                    preflight,
+                    settings.tun_enabled,
                     Duration::from_secs(8),
+                    true,
                 )
                 .await?;
-            if resp.ok && resp.core_running.unwrap_or(false) {
-                self.core_via_service.store(true, Ordering::Relaxed);
-                self.tun_active
-                    .store(settings.tun_enabled, Ordering::Relaxed);
-                self.app_proxy_active.store(
-                    !settings.tun_enabled && settings.app_proxy_enabled,
-                    Ordering::Relaxed,
-                );
-                self.send_service_heartbeat().await;
-            } else {
-                return Err(if resp.message.is_empty() {
-                    "Privileged service failed to start sing-box".to_string()
-                } else {
-                    resp.message
-                });
+            if !applied.ok {
+                return Ok((self.build_core_info(), applied));
             }
+            self.core_via_service.store(true, Ordering::Relaxed);
+            self.tun_active
+                .store(settings.tun_enabled, Ordering::Relaxed);
+            self.app_proxy_active.store(
+                !settings.tun_enabled && settings.app_proxy_enabled,
+                Ordering::Relaxed,
+            );
+            self.send_service_heartbeat().await;
             self.sync_clash_control(&settings).await;
-            return Ok((self.build_core_info(), preflight));
+            return Ok((self.build_core_info(), applied));
         }
 
         // Non-privileged local sing-box startup (also serves Windows App Proxy via app-proxy-in).
-        let report = {
-            let mut sup = self
-                .supervisor
-                .lock()
-                .map_err(|_| "supervisor lock poisoned".to_string())?;
-            sup.apply_config(&bin, compiled.config)
-                .map_err(|e| e.to_string())?
-        };
+        let report = self.apply_local_dual_core(&bin, &compiled)?;
         if !report.ok {
             return Ok((self.build_core_info(), report));
         }
@@ -1569,6 +1973,10 @@ impl AppState {
         if let Ok(mut sup) = self.supervisor.lock() {
             sup.stop();
         }
+        // Stop optional Xray sidecar strictly AFTER sing-box (local & privileged) has stopped.
+        if let Ok(mut xr) = self.xray_supervisor.lock() {
+            xr.stop();
+        }
     }
 
     /// Manual core stop (main UI, tray, or CLI/MCP): restores app-owned system proxy
@@ -1577,6 +1985,164 @@ impl AppState {
         self.restore_owned_system_proxy("stop-core")?;
         self.stop_core_processes_only().await;
         Ok(self.build_core_info())
+    }
+
+    /// Master Proxy Connect flow: starts core (and optional Xray sidecar), then restores
+    /// the last saved takeover combination (defaulting to System Proxy on first run,
+    /// keeping local-only if explicitly saved, or reporting `needs_auth_for` when saved
+    /// Apps/TUN capture requires launching the privileged helper).
+    pub async fn connect_proxy_flow(&self) -> Result<ConnectProxyResult, String> {
+        let (initial_settings, has_nodes) = {
+            let store = self
+                .store
+                .lock()
+                .map_err(|_| "store lock poisoned".to_string())?;
+            (
+                store.load_settings().map_err(|e| e.to_string())?,
+                !store.list_nodes().map_err(|e| e.to_string())?.is_empty(),
+            )
+        };
+        let (want_sys_proxy, want_capture) = resolve_connect_takeover_plan(&initial_settings);
+        let service_connected = if want_capture != CaptureMode::Off {
+            self.is_service_connected_now().await
+        } else {
+            false
+        };
+
+        if want_sys_proxy && !has_nodes {
+            return Err("NO_NODES_CONFIGURED".to_string());
+        }
+
+        let bin = self.require_core_binary()?;
+        let preflight = if !self.is_core_running() {
+            if want_capture == CaptureMode::Tun && service_connected {
+                let compiled = self.compile_current()?;
+                if compiled.xray_required && !self.xray_manager.is_installed() {
+                    return Err("XRAY_NOT_INSTALLED".to_string());
+                }
+                let report = self.run_dual_preflight(&bin, &compiled)?;
+                if !report.ok {
+                    return Ok(ConnectProxyResult {
+                        core_info: self.build_core_info(),
+                        settings: initial_settings,
+                        capture_mode: self.current_capture_mode(),
+                        preflight: report,
+                        needs_auth_for: None,
+                    });
+                }
+                report
+            } else {
+                let (core_info, report) = self.start_local_core_only().await?;
+                if !report.ok {
+                    return Ok(ConnectProxyResult {
+                        core_info,
+                        settings: initial_settings,
+                        capture_mode: self.current_capture_mode(),
+                        preflight: report,
+                        needs_auth_for: None,
+                    });
+                }
+                report
+            }
+        } else {
+            PreflightReport {
+                ok: true,
+                exit_code: 0,
+                stdout: String::new(),
+                stderr: String::new(),
+                deprecated_warnings: Vec::new(),
+            }
+        };
+
+        if want_sys_proxy && want_capture != CaptureMode::Tun {
+            let already_armed = self
+                .netguard
+                .lock()
+                .map(|g| g.is_armed())
+                .unwrap_or(false);
+            if !already_armed || !initial_settings.system_proxy_enabled {
+                self.toggle_system_proxy_safe(true, "connect-proxy").await?;
+            }
+        }
+
+        let mut needs_auth_for: Option<CaptureMode> = None;
+        if want_capture != CaptureMode::Off {
+            if service_connected {
+                if self.current_capture_mode() != want_capture {
+                    self.apply_capture_mode(want_capture).await?;
+                }
+            } else {
+                needs_auth_for = Some(want_capture);
+            }
+        }
+
+        let final_settings = {
+            let store = self
+                .store
+                .lock()
+                .map_err(|_| "store lock poisoned".to_string())?;
+            store.load_settings().map_err(|e| e.to_string())?
+        };
+        let final_capture = self.current_capture_mode();
+        let final_core = self.build_core_info();
+        self.push_log(
+            "INFO",
+            format!(
+                "proxy: connected (sys_proxy={}, capture={}, needs_auth={:?})",
+                final_settings.system_proxy_enabled,
+                final_capture.as_str(),
+                needs_auth_for
+            ),
+        );
+        Ok(ConnectProxyResult {
+            core_info: final_core,
+            settings: final_settings,
+            capture_mode: final_capture,
+            preflight,
+            needs_auth_for,
+        })
+    }
+
+    /// Master Proxy Disconnect flow: snapshots active `(system_proxy_enabled, capture_mode)`
+    /// into `last_takeover_sys_proxy` and `last_takeover_capture_mode` before stopping
+    /// NetGuard, App Proxy/TUN, `sing-box`, and `xray` sidecar cleanly.
+    pub async fn disconnect_proxy_flow(&self) -> Result<CoreInfo, String> {
+        let live_capture = self.current_capture_mode();
+        let netguard_armed = self
+            .netguard
+            .lock()
+            .map(|g| g.is_armed())
+            .unwrap_or(false);
+
+        let (snap_sys, snap_cap) = {
+            let store = self
+                .store
+                .lock()
+                .map_err(|_| "store lock poisoned".to_string())?;
+            let mut settings = store.load_settings().map_err(|e| e.to_string())?;
+            let effective_sys = if live_capture == CaptureMode::Tun {
+                false
+            } else {
+                netguard_armed || settings.system_proxy_enabled
+            };
+            let effective_cap = live_capture.as_str().to_string();
+            settings.last_takeover_sys_proxy = Some(effective_sys);
+            settings.last_takeover_capture_mode = Some(effective_cap.clone());
+            settings.app_proxy_enabled = false;
+            settings.tun_enabled = false;
+            store.save_settings(&settings).map_err(|e| e.to_string())?;
+            (effective_sys, effective_cap)
+        };
+
+        let info = self.stop_core_flow().await?;
+        self.push_log(
+            "INFO",
+            format!(
+                "proxy: disconnected cleanly (saved takeover sys_proxy={}, capture={})",
+                snap_sys, snap_cap
+            ),
+        );
+        Ok(info)
     }
 
     /// Internal core stop used solely during binary swap/restart where the core will be
@@ -1664,6 +2230,10 @@ impl AppState {
                 }
                 CaptureMode::Apps => {
                     let bin = self.require_core_binary()?;
+                    let pre_compiled = self.compile_current()?;
+                    if pre_compiled.xray_required && !self.xray_manager.is_installed() {
+                        return Err("XRAY_NOT_INSTALLED".to_string());
+                    }
                     self.ensure_service_connected().await?;
 
                     if cfg!(target_os = "windows") {
@@ -1686,14 +2256,7 @@ impl AppState {
                             )
                         };
                         let compiled = self.compile_current()?;
-                        let report = {
-                            let mut sup = self
-                                .supervisor
-                                .lock()
-                                .map_err(|_| "supervisor lock poisoned".to_string())?;
-                            sup.apply_config(&bin, compiled.config)
-                                .map_err(|e| e.to_string())?
-                        };
+                        let report = self.apply_local_dual_core(&bin, &compiled)?;
                         if !report.ok {
                             return Err(format!(
                                 "sing-box preflight failed (exit {}): {}",
@@ -1757,6 +2320,10 @@ impl AppState {
                 }
                 CaptureMode::Tun => {
                     let _bin = self.require_core_binary()?;
+                    let pre_compiled = self.compile_current()?;
+                    if pre_compiled.xray_required && !self.xray_manager.is_installed() {
+                        return Err("XRAY_NOT_INSTALLED".to_string());
+                    }
                     self.ensure_service_connected().await?;
 
                     // Mutual exclusion: stop WinDivert App Proxy before starting TUN.
@@ -1771,6 +2338,17 @@ impl AppState {
                             "sing-box TUN preflight failed (exit {}): {}",
                             report.exit_code, report.stderr
                         ));
+                    }
+                    // Smart Takeover Linkage: automatically disarm redundant System Proxy when
+                    // switching to Full TUN so OS traffic is never double-proxied.
+                    if let Err(err) = self.restore_owned_system_proxy("tun-auto-disarm") {
+                        self.push_log(
+                            "WARN",
+                            format!(
+                                "capture: TUN active but failed to disarm redundant system proxy: {}",
+                                err
+                            ),
+                        );
                     }
                     self.push_log("INFO", "capture: Full TUN mode active via bypax-service");
                     Ok(())
@@ -1954,32 +2532,34 @@ impl AppState {
             return Ok(None);
         }
         let compiled = self.compile_current()?;
-        self.apply_local_reload(&bin_path, compiled.config)
+        self.apply_local_reload(&bin_path, &compiled)
     }
 
     fn apply_local_reload(
         &self,
         bin_path: &std::path::Path,
-        config: serde_json::Value,
+        compiled: &CompileOutput,
     ) -> Result<Option<PreflightReport>, String> {
-        let mut sup = self
+        let running = self
             .supervisor
             .lock()
-            .map_err(|_| "supervisor lock poisoned".to_string())?;
-        if !sup.is_running() {
+            .map(|mut s| s.is_running())
+            .unwrap_or(false);
+        if !running {
             return Ok(None);
         }
-        let report = match sup.apply_config(bin_path, config) {
+        let report = match self.apply_local_dual_core(bin_path, compiled) {
             Ok(r) => r,
             Err(e) => {
+                if e == "XRAY_NOT_INSTALLED" {
+                    return Err(e);
+                }
                 let msg = format!("reload failed: {}", e);
-                drop(sup);
                 self.push_log("ERROR", &msg);
                 return Err(msg);
             }
         };
         if !report.ok {
-            drop(sup);
             self.push_log(
                 "ERROR",
                 format!("reload blocked by preflight (exit {})", report.exit_code),
@@ -1998,8 +2578,10 @@ impl AppState {
             let Some(bin_path) = self.core_manager.resolve_binary_path() else {
                 return Ok(None);
             };
-            let preflight = SingBox114Compiler::preflight_check(&bin_path, &compiled.config)
-                .map_err(|e| e.to_string())?;
+            if compiled.xray_required && !self.xray_manager.is_installed() {
+                return Err("XRAY_NOT_INSTALLED".to_string());
+            }
+            let preflight = self.run_dual_preflight(&bin_path, compiled)?;
             if !preflight.ok {
                 self.push_log(
                     "ERROR",
@@ -2010,34 +2592,29 @@ impl AppState {
                 );
                 return Ok(Some(preflight));
             }
-            let config_json = serde_json::to_string(&compiled.config).map_err(|e| e.to_string())?;
             let tun_mode = self.tun_active.load(Ordering::Relaxed);
-            let resp = self
-                .service_request(
-                    ServiceCommand::StartCore {
-                        sing_box_path: bin_path.to_string_lossy().to_string(),
-                        config_json,
-                        tun_mode,
-                        gui_pid: Some(std::process::id()),
-                    },
+            let applied = self
+                .apply_privileged_dual_core_after_preflight(
+                    &bin_path,
+                    compiled,
+                    preflight,
+                    tun_mode,
                     Duration::from_secs(6),
+                    false,
                 )
                 .await?;
-            if !resp.ok || !resp.core_running.unwrap_or(false) {
-                if resp.core_running == Some(false) {
-                    self.core_via_service.store(false, Ordering::Relaxed);
-                    self.tun_active.store(false, Ordering::Relaxed);
-                }
-                let msg = if resp.message.is_empty() {
-                    "Privileged service failed to reload proxy core".to_string()
-                } else {
-                    resp.message
-                };
-                self.push_log("ERROR", format!("service reload failed: {}", msg));
-                return Err(msg);
+            if !applied.ok {
+                self.push_log(
+                    "ERROR",
+                    format!(
+                        "service reload blocked by sidecar preflight (exit {})",
+                        applied.exit_code
+                    ),
+                );
+                return Ok(Some(applied));
             }
             self.sync_clash_control(candidate_settings).await;
-            return Ok(Some(preflight));
+            return Ok(Some(applied));
         }
 
         let running = self
@@ -2051,7 +2628,7 @@ impl AppState {
         let Some(bin_path) = self.core_manager.resolve_binary_path() else {
             return Ok(None);
         };
-        let report = self.apply_local_reload(&bin_path, compiled.config.clone())?;
+        let report = self.apply_local_reload(&bin_path, compiled)?;
         if report.as_ref().is_some_and(|r| r.ok) {
             self.sync_clash_control(candidate_settings).await;
             if sync_app_proxy_after
@@ -2715,6 +3292,90 @@ impl AppState {
         if let Ok(mut sup) = self.supervisor.lock() {
             sup.stop();
         }
+        // Always terminate optional Xray sidecar strictly AFTER sing-box (local & privileged).
+        if let Ok(mut xr) = self.xray_supervisor.lock() {
+            xr.stop();
+        }
+    }
+}
+
+fn preflight_warning_norm(s: &str) -> String {
+    s.trim().to_string()
+}
+
+/// Returns `true` if the target node (including transitive `detour` hops) or `chain:<id>`
+/// requires the optional Xray outbound sidecar.
+pub fn target_id_requires_xray(
+    target_id: &str,
+    nodes: &[NodeIR],
+    chains: &[ProxyChain],
+) -> bool {
+    let node_map: HashMap<&str, &NodeIR> = nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+    fn node_closure_needs_xray(start_id: &str, node_map: &HashMap<&str, &NodeIR>) -> bool {
+        let mut visited: HashSet<&str> = HashSet::new();
+        let mut cur = node_map.get(start_id).copied();
+        while let Some(node) = cur {
+            if !visited.insert(node.id.as_str()) {
+                break;
+            }
+            if node.requires_xray_sidecar() {
+                return true;
+            }
+            cur = node
+                .detour
+                .as_deref()
+                .and_then(|dep_id| node_map.get(dep_id).copied());
+        }
+        false
+    }
+
+    if let Some(chain_id) = target_id.strip_prefix("chain:") {
+        if let Some(chain) = chains.iter().find(|c| c.id == chain_id) {
+            return chain
+                .hops
+                .iter()
+                .any(|hop| node_closure_needs_xray(hop, &node_map));
+        }
+        return false;
+    }
+
+    let clean_id = target_id.strip_prefix("node:").unwrap_or(target_id);
+    node_closure_needs_xray(clean_id, &node_map)
+}
+
+/// Prefers the first native (non-Xray) node when auto-selecting a fallback `main_node_id`
+/// while Xray is not installed; falls back to the first node if all nodes require Xray.
+pub fn pick_fallback_main_node_id(nodes: &[NodeIR], xray_installed: bool) -> Option<String> {
+    if !xray_installed {
+        if let Some(native) = nodes.iter().find(|n| !n.requires_xray_sidecar()) {
+            return Some(native.id.clone());
+        }
+    }
+    nodes.first().map(|n| n.id.clone())
+}
+
+/// Resolves the desired `(system_proxy_enabled, capture_mode)` pair when clicking
+/// Connect (`connect_proxy`) based on the saved takeover memory fields:
+/// - First-time default (`None`, `None`) -> `(true, Off)` (System Proxy)
+/// - Explicit local-only (`Some(false)`, `Some("off")`) -> `(false, Off)`
+/// - Saved `"tun"` -> `(false, Tun)` (TUN always disarms System Proxy)
+/// - Saved `"apps"` -> `(saved_sys.unwrap_or(false), Apps)`
+/// - Saved `sys_proxy == Some(true)` (with capture != `"tun"`) -> `(true, saved_cap)`
+pub fn resolve_connect_takeover_plan(settings: &AppSettings) -> (bool, CaptureMode) {
+    let saved_sys = settings.last_takeover_sys_proxy;
+    let saved_cap = settings
+        .last_takeover_capture_mode
+        .as_deref()
+        .and_then(CaptureMode::parse);
+    match (saved_sys, saved_cap) {
+        (None, None) => (true, CaptureMode::Off),
+        (Some(false), Some(CaptureMode::Off)) => (false, CaptureMode::Off),
+        (_, Some(CaptureMode::Tun)) => (false, CaptureMode::Tun),
+        (Some(sys), Some(CaptureMode::Apps)) => (sys, CaptureMode::Apps),
+        (None, Some(CaptureMode::Apps)) => (false, CaptureMode::Apps),
+        (Some(sys), None) => (sys, CaptureMode::Off),
+        (Some(true), Some(CaptureMode::Off)) => (true, CaptureMode::Off),
+        (None, Some(CaptureMode::Off)) => (false, CaptureMode::Off),
     }
 }
 
@@ -3001,6 +3662,9 @@ mod tests {
         let logs = Arc::new(Mutex::new(LogRing::new(MAX_LOG_RING_ENTRIES)));
         let rule_cache = RuleCache::new(paths.rule_sets_dir.clone());
         let core_manager = CoreManager::new(paths.core_dir.clone());
+        let xray_manager = XrayManager::new(paths.core_dir.clone());
+        let xray_supervisor =
+            XraySidecarSupervisor::new(paths.runtime_dir.clone(), Arc::clone(&logs));
         let process_tracker = Arc::new(SnapshotProcessTracker::new(Duration::from_millis(800)));
 
         AppState {
@@ -3011,7 +3675,9 @@ mod tests {
             netguard: Mutex::new(netguard),
             rule_cache,
             core_manager,
+            xray_manager,
             supervisor: Mutex::new(runtime),
+            xray_supervisor: Mutex::new(xray_supervisor),
             logs,
             app_log_file: None,
             control_secret: "test-secret".to_string(),
@@ -3654,5 +4320,265 @@ mod tests {
             ],
             "failed reload that leaves core stopped must restore OS proxy snapshot"
         );
+    }
+
+    #[test]
+    fn fallback_main_node_and_target_xray_detection_work_for_nodes_detours_and_chains() {
+        let mut xhttp_node = NodeIR::new(
+            "n-xray",
+            bypax_core::model::Protocol::Vless,
+            "US XHTTP",
+            "x.example.com",
+            443,
+            "Test",
+        );
+        xhttp_node.transport = Some(bypax_core::model::TransportConfig {
+            transport_type: "xhttp".to_string(),
+            path: Some("/".to_string()),
+            ..Default::default()
+        });
+        let native_node = NodeIR::new(
+            "n-native",
+            bypax_core::model::Protocol::Socks,
+            "JP Native",
+            "jp.example.com",
+            1080,
+            "Test",
+        );
+        let mut detour_to_xray = NodeIR::new(
+            "n-detour",
+            bypax_core::model::Protocol::Socks,
+            "Front Detour",
+            "front.example.com",
+            1080,
+            "Test",
+        );
+        detour_to_xray.detour = Some("n-xray".to_string());
+
+        let nodes = vec![xhttp_node, native_node, detour_to_xray];
+        let chains = vec![ProxyChain {
+            id: "c-mix".to_string(),
+            name: "Mixed Chain".to_string(),
+            hops: vec!["n-native".to_string(), "n-xray".to_string()],
+            enabled: true,
+            real_delay_ms: None,
+            exit_ip: None,
+            description: None,
+            created_at: "2026-12-01T00:00:00Z".to_string(),
+        }];
+
+        // When Xray is uninstalled, fallback prefers first native node over leading Xray node.
+        assert_eq!(
+            pick_fallback_main_node_id(&nodes, false).as_deref(),
+            Some("n-native")
+        );
+        assert_eq!(
+            pick_fallback_main_node_id(&nodes, true).as_deref(),
+            Some("n-xray")
+        );
+
+        assert!(target_id_requires_xray("n-xray", &nodes, &chains));
+        assert!(target_id_requires_xray("n-detour", &nodes, &chains));
+        assert!(target_id_requires_xray("chain:c-mix", &nodes, &chains));
+        assert!(!target_id_requires_xray("n-native", &nodes, &chains));
+    }
+
+    #[test]
+    fn app_proxy_start_config_exempts_sing_box_and_xray_exe_paths() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let state = build_isolated_test_state(tmp.path());
+        let settings = state.store.lock().unwrap().load_settings().unwrap();
+        let cfg = state
+            .build_app_proxy_start_config(&settings, &[], 5555)
+            .expect("build app proxy start config");
+        assert!(cfg.exempt_pids.contains(&std::process::id()));
+        assert!(cfg.exempt_pids.contains(&5555));
+        let lower_paths: Vec<String> = cfg
+            .exempt_exe_paths
+            .iter()
+            .map(|p| p.to_ascii_lowercase())
+            .collect();
+        assert!(
+            lower_paths.iter().any(|p| p.contains("sing-box")),
+            "exempt_exe_paths must include sing-box: {:?}",
+            cfg.exempt_exe_paths
+        );
+        assert!(
+            lower_paths.iter().any(|p| p.contains("xray")),
+            "exempt_exe_paths must include xray: {:?}",
+            cfg.exempt_exe_paths
+        );
+    }
+
+    #[tokio::test]
+    async fn connect_and_disconnect_proxy_honor_takeover_memory_and_needs_auth() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let os = Arc::new(Mutex::new(TestOsProxyState::default()));
+        let core_st = Arc::new(Mutex::new(MockCoreState {
+            running: false,
+            active_port: None,
+            next_preflight_ok: true,
+            next_apply_err: None,
+            next_apply_err_stops_core: false,
+            events: Arc::clone(&os),
+        }));
+        let state = build_isolated_test_state_with(
+            tmp.path(),
+            Arc::new(TestMockNetAdapter {
+                state: Arc::clone(&os),
+            }),
+            Box::new(MockLocalCoreRuntime {
+                state: Arc::clone(&core_st),
+            }),
+        );
+        std::fs::write(state.core_manager.binary_path(), b"mock-bin").unwrap();
+
+        let node = NodeIR::new(
+            "n-1",
+            bypax_core::model::Protocol::Socks,
+            "Native Node",
+            "127.0.0.1",
+            22808,
+            "Test",
+        );
+        {
+            let mut store = state.store.lock().unwrap();
+            store.upsert_nodes(&[node]).unwrap();
+            let mut s = store.load_settings().unwrap();
+            s.mixed_port = 22808;
+            s.main_node_id = Some("n-1".to_string());
+            store.save_settings(&s).unwrap();
+        }
+
+        // 1. First-time Connect (both last_takeover_* None) -> enables System Proxy.
+        let r1 = state.connect_proxy_flow().await.expect("first connect");
+        assert!(r1.preflight.ok);
+        assert!(r1.core_info.running);
+        assert!(r1.settings.system_proxy_enabled);
+        assert_eq!(r1.capture_mode, CaptureMode::Off);
+        assert_eq!(r1.needs_auth_for, None);
+
+        // 2. Disconnect -> snapshots (Some(true), Some("off")) and restores OS proxy.
+        let d1 = state.disconnect_proxy_flow().await.expect("disconnect");
+        assert!(!d1.running);
+        assert!(!d1.netguard_armed);
+        let saved = state.store.lock().unwrap().load_settings().unwrap();
+        assert_eq!(saved.last_takeover_sys_proxy, Some(true));
+        assert_eq!(saved.last_takeover_capture_mode.as_deref(), Some("off"));
+        assert!(!saved.system_proxy_enabled);
+
+        // 3. Explicit local-only (Some(false), Some("off")) -> leaves OS proxy off.
+        {
+            let store = state.store.lock().unwrap();
+            let mut s = store.load_settings().unwrap();
+            s.last_takeover_sys_proxy = Some(false);
+            s.last_takeover_capture_mode = Some("off".to_string());
+            store.save_settings(&s).unwrap();
+        }
+        let r2 = state.connect_proxy_flow().await.expect("local-only connect");
+        assert!(r2.core_info.running);
+        assert!(!r2.settings.system_proxy_enabled);
+        assert!(!r2.core_info.netguard_armed);
+        assert_eq!(r2.needs_auth_for, None);
+        let _ = state.disconnect_proxy_flow().await.unwrap();
+
+        // 4. Saved Apps + SysProxy without connected helper -> enables SysProxy & sets needs_auth_for=Apps.
+        {
+            let store = state.store.lock().unwrap();
+            let mut s = store.load_settings().unwrap();
+            s.last_takeover_sys_proxy = Some(true);
+            s.last_takeover_capture_mode = Some("apps".to_string());
+            store.save_settings(&s).unwrap();
+        }
+        let r3 = state.connect_proxy_flow().await.expect("apps connect");
+        assert!(r3.core_info.running);
+        assert!(r3.settings.system_proxy_enabled);
+        assert_eq!(r3.needs_auth_for, Some(CaptureMode::Apps));
+        let _ = state.disconnect_proxy_flow().await.unwrap();
+
+        // 5. Saved TUN without connected helper -> keeps SysProxy OFF & sets needs_auth_for=Tun.
+        {
+            let store = state.store.lock().unwrap();
+            let mut s = store.load_settings().unwrap();
+            s.last_takeover_sys_proxy = Some(true);
+            s.last_takeover_capture_mode = Some("tun".to_string());
+            store.save_settings(&s).unwrap();
+        }
+        let r4 = state.connect_proxy_flow().await.expect("tun connect");
+        assert!(r4.core_info.running);
+        assert!(!r4.settings.system_proxy_enabled);
+        assert_eq!(r4.needs_auth_for, Some(CaptureMode::Tun));
+        let _ = state.disconnect_proxy_flow().await.unwrap();
+
+        // 6. Preflight failure returns clean ConnectProxyResult with preflight.ok == false.
+        core_st.lock().unwrap().next_preflight_ok = false;
+        let r5 = state
+            .connect_proxy_flow()
+            .await
+            .expect("preflight failure must return clean ConnectProxyResult");
+        assert!(!r5.preflight.ok);
+        assert!(!r5.core_info.running);
+        assert_eq!(r5.needs_auth_for, None);
+    }
+
+    #[tokio::test]
+    async fn start_local_core_returns_xray_not_installed_when_active_node_requires_xray() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let os = Arc::new(Mutex::new(TestOsProxyState::default()));
+        let core_st = Arc::new(Mutex::new(MockCoreState {
+            running: false,
+            active_port: None,
+            next_preflight_ok: true,
+            next_apply_err: None,
+            next_apply_err_stops_core: false,
+            events: Arc::clone(&os),
+        }));
+        let state = build_isolated_test_state_with(
+            tmp.path(),
+            Arc::new(TestMockNetAdapter {
+                state: Arc::clone(&os),
+            }),
+            Box::new(MockLocalCoreRuntime {
+                state: Arc::clone(&core_st),
+            }),
+        );
+        std::fs::write(state.core_manager.binary_path(), b"mock-bin").unwrap();
+
+        let mut xhttp_node = NodeIR::new(
+            "n-xray-only",
+            bypax_core::model::Protocol::Vless,
+            "US XHTTP",
+            "x.example.com",
+            443,
+            "Test",
+        );
+        xhttp_node.uuid = Some("11111111-1111-1111-1111-111111111111".to_string());
+        xhttp_node.transport = Some(bypax_core::model::TransportConfig {
+            transport_type: "xhttp".to_string(),
+            path: Some("/".to_string()),
+            ..Default::default()
+        });
+        {
+            let mut store = state.store.lock().unwrap();
+            store.upsert_nodes(&[xhttp_node]).unwrap();
+            let mut s = store.load_settings().unwrap();
+            s.main_node_id = Some("n-xray-only".to_string());
+            store.save_settings(&s).unwrap();
+        }
+
+        if !state.xray_manager.is_installed() {
+            let err = state
+                .start_local_core_only()
+                .await
+                .expect_err("must return XRAY_NOT_INSTALLED");
+            assert_eq!(err, "XRAY_NOT_INSTALLED");
+
+            let err_proxy = state
+                .toggle_system_proxy_safe(true, "test")
+                .await
+                .expect_err("toggle system proxy must preserve XRAY_NOT_INSTALLED");
+            assert_eq!(err_proxy, "XRAY_NOT_INSTALLED");
+            assert!(!state.netguard.lock().unwrap().is_armed());
+        }
     }
 }
