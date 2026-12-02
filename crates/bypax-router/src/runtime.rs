@@ -1486,6 +1486,15 @@ impl RouterRuntime {
                         store.list_inbound_ports()?,
                     )
                 };
+                let default_port_auth = if settings.router.port_auth_enabled {
+                    settings
+                        .router
+                        .port_auth_username
+                        .as_deref()
+                        .zip(settings.router.port_auth_password.as_deref())
+                } else {
+                    None
+                };
                 let report = probe_exit_ip_for_target(
                     bin.as_deref(),
                     core_running,
@@ -1495,6 +1504,7 @@ impl RouterRuntime {
                     &chains,
                     &groups,
                     &extra_ports,
+                    default_port_auth,
                     Some(&settings.dns_local_server),
                     target.as_deref(),
                     provider.as_deref(),
