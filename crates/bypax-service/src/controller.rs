@@ -576,6 +576,7 @@ impl ServiceController {
                     r.last_config.bypass_lan,
                     &r.last_config.exempt_pids,
                 )
+                .map(|engine| engine.with_exempt_exe_paths(r.last_config.exempt_exe_paths.clone()))
                 .ok()
             })
         });
@@ -993,6 +994,7 @@ mod tests {
             gui_pid: Some(live_pid),
             sing_box_pid: Some(999_991), // Deliberately dead/old PID
             exempt_pids: vec![],
+            exempt_exe_paths: vec![],
             rules: vec![],
             target_bindings: vec![],
         };
@@ -1045,5 +1047,99 @@ mod tests {
         // 3. Sustained hang (3rd consecutive missed tick) DOES tear down safely.
         assert!(ctrl.check_heartbeat_timeout(Duration::from_secs(15)).await);
         assert!(ctrl.inner.lock().unwrap().app_proxy.is_none());
+    }
+
+    #[tokio::test]
+    async fn reload_app_proxy_propagates_exempt_exe_paths() {
+        use bypax_appproxy::capture::{CaptureEngine, CapturedPacket, FiveTuple, PacketMeta};
+        use bypax_appproxy::engine::AppProxyEngine;
+        use tokio::sync::mpsc;
+
+        struct NoopCapture;
+
+        impl CaptureEngine for NoopCapture {
+            fn start(&self, _tx: mpsc::Sender<CapturedPacket>) -> anyhow::Result<()> {
+                Ok(())
+            }
+            fn inject(&self, _packet: &[u8], _meta: &PacketMeta) -> anyhow::Result<()> {
+                Ok(())
+            }
+            fn lookup_pid(&self, _tuple: &FiveTuple) -> Option<u32> {
+                None
+            }
+            fn find_local_tcp_listener_pid(&self, _port: u16) -> Option<u32> {
+                None
+            }
+            fn shutdown(&self) -> anyhow::Result<()> {
+                Ok(())
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = DataPaths::from_root(tmp.path().to_path_buf(), true).unwrap();
+        let ctrl = ServiceController::new(&paths, generate_session_token());
+        let live_pid = std::process::id();
+        ctrl.set_gui_pid(live_pid);
+
+        let initial_exe = if cfg!(windows) {
+            r"C:\Bypax\core\sing-box.exe"
+        } else {
+            "/opt/bypax/core/sing-box"
+        };
+        let xray_exe = if cfg!(windows) {
+            r"C:\Bypax\core\xray.exe"
+        } else {
+            "/opt/bypax/core/xray"
+        };
+
+        let mut cfg = AppProxyStartConfig {
+            app_proxy_port: 10818,
+            control_secret: "secret".into(),
+            bypass_lan: true,
+            block_quic_when_needed: true,
+            windivert_dir: None,
+            gui_pid: Some(live_pid),
+            sing_box_pid: Some(live_pid),
+            exempt_pids: vec![live_pid],
+            exempt_exe_paths: vec![initial_exe.to_string()],
+            rules: vec![],
+            target_bindings: vec![],
+        };
+        let engine = AppProxyEngine::new(
+            &cfg,
+            Arc::new(NoopCapture),
+            Arc::clone(&ctrl.tracker) as Arc<dyn ProcessTracker>,
+        )
+        .unwrap();
+        let handle = engine.handle();
+        assert_eq!(handle.exempt_exe_paths().len(), 1);
+        let (sd_tx, sd_rx) = oneshot::channel();
+        let engine_task = tokio::spawn(async move {
+            let _ = engine.run(sd_rx).await;
+        });
+
+        {
+            let mut st = ctrl.inner.lock().unwrap();
+            st.app_proxy = Some(RunningAppProxy {
+                handle: handle.clone(),
+                shutdown_tx: Some(sd_tx),
+                task: engine_task,
+                last_config: cfg.clone(),
+                sing_box_pid: Some(live_pid),
+                dead_core_ticks: 0,
+            });
+        }
+
+        cfg.exempt_exe_paths.push(xray_exe.to_string());
+        let resp = ctrl.reload_app_proxy("r1".into(), cfg).await;
+        assert!(resp.ok, "reload_app_proxy failed: {}", resp.message);
+        assert_eq!(handle.exempt_exe_paths().len(), 2);
+        {
+            let st = ctrl.inner.lock().unwrap();
+            let running = st.app_proxy.as_ref().expect("app_proxy running");
+            assert_eq!(running.last_config.exempt_exe_paths.len(), 2);
+        }
+
+        ctrl.stop_all_and_restore().await;
     }
 }

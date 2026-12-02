@@ -86,6 +86,8 @@ pub struct AppProxyStartConfig {
     #[serde(default)]
     pub exempt_pids: Vec<u32>,
     #[serde(default)]
+    pub exempt_exe_paths: Vec<String>,
+    #[serde(default)]
     pub rules: Vec<AppProxyRuleWire>,
     #[serde(default)]
     pub target_bindings: Vec<AppProxyTargetBinding>,
@@ -332,5 +334,54 @@ impl ServiceResponse {
             driver: None,
             processes: None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn app_proxy_start_config_deserializes_without_exempt_exe_paths() {
+        let legacy_json = r#"{
+            "appProxyPort": 10818,
+            "controlSecret": "secret-token",
+            "bypassLan": true,
+            "blockQuicWhenNeeded": true,
+            "exemptPids": [1234],
+            "rules": [],
+            "targetBindings": []
+        }"#;
+        let cfg: AppProxyStartConfig =
+            serde_json::from_str(legacy_json).expect("legacy AppProxyStartConfig must deserialize");
+        assert_eq!(cfg.app_proxy_port, 10818);
+        assert_eq!(cfg.control_secret, "secret-token");
+        assert_eq!(cfg.exempt_pids, vec![1234]);
+        assert!(cfg.exempt_exe_paths.is_empty());
+    }
+
+    #[test]
+    fn app_proxy_start_config_roundtrips_exempt_exe_paths() {
+        let cfg = AppProxyStartConfig {
+            app_proxy_port: 10818,
+            control_secret: "secret-token".to_string(),
+            bypass_lan: true,
+            block_quic_when_needed: true,
+            windivert_dir: None,
+            gui_pid: Some(42),
+            sing_box_pid: Some(84),
+            exempt_pids: vec![42, 84],
+            exempt_exe_paths: vec![
+                r"C:\Bypax\core\sing-box.exe".to_string(),
+                r"C:\Bypax\core\xray.exe".to_string(),
+            ],
+            rules: vec![],
+            target_bindings: vec![],
+        };
+        let encoded = serde_json::to_string(&cfg).expect("serialize AppProxyStartConfig");
+        assert!(encoded.contains("\"exemptExePaths\""));
+        let decoded: AppProxyStartConfig =
+            serde_json::from_str(&encoded).expect("deserialize AppProxyStartConfig");
+        assert_eq!(decoded, cfg);
     }
 }

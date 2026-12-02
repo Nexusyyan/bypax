@@ -227,6 +227,7 @@ impl CompiledAppRule {
 pub struct RuleEngine {
     bypass_lan: bool,
     exempt_pids: RwLock<HashSet<u32>>,
+    exempt_exe_paths: Vec<String>,
     rules: Vec<CompiledAppRule>,
     lan_nets: Vec<IpNet>,
 }
@@ -270,6 +271,7 @@ impl RuleEngine {
         Ok(Self {
             bypass_lan,
             exempt_pids: RwLock::new(exempt),
+            exempt_exe_paths: Vec::new(),
             rules: compiled,
             lan_nets,
         })
@@ -284,6 +286,39 @@ impl RuleEngine {
         let domain_rules: Vec<AppProxyRule> =
             wire_rules.iter().cloned().map(AppProxyRule::from).collect();
         Self::from_rules(&domain_rules, bindings, bypass_lan, exempt_pids)
+    }
+
+    /// Configures highest-priority executable-path exemptions checked directly against the
+    /// originating process executable (`chain.first()`) before evaluating user rules.
+    pub fn with_exempt_exe_paths(mut self, paths: Vec<String>) -> Self {
+        let mut seen = HashSet::new();
+        let mut normalized = Vec::new();
+        for raw in paths {
+            let norm = normalize_exempt_exe_path(&raw);
+            if !norm.is_empty() && seen.insert(norm.clone()) {
+                normalized.push(norm);
+            }
+        }
+        self.exempt_exe_paths = normalized;
+        self
+    }
+
+    pub fn exempt_exe_paths(&self) -> &[String] {
+        &self.exempt_exe_paths
+    }
+
+    fn is_exempt_exe_path(&self, chain: &[ProcessInfo]) -> bool {
+        if self.exempt_exe_paths.is_empty() {
+            return false;
+        }
+        let Some(exe) = chain.first().and_then(|p| p.exe_path.as_deref()) else {
+            return false;
+        };
+        let norm = normalize_exempt_exe_path(exe);
+        if norm.is_empty() {
+            return false;
+        }
+        self.exempt_exe_paths.iter().any(|exempt| exempt == &norm)
     }
 
     pub fn add_exempt_pid(&self, pid: u32) -> bool {
@@ -317,6 +352,9 @@ impl RuleEngine {
         tracker: &dyn ProcessTracker,
     ) -> Option<(String, String)> {
         let chain = tracker.ancestor_chain(pid);
+        if self.is_exempt_exe_path(&chain) {
+            return None;
+        }
         for rule in &self.rules {
             if !rule.has_proc_criteria() {
                 continue;
@@ -357,6 +395,11 @@ impl RuleEngine {
             Some(p) if p != 0 => tracker.ancestor_chain(p),
             _ => Vec::new(),
         };
+        if self.is_exempt_exe_path(&chain) {
+            return L4RouteDecision::Direct {
+                reason: "exempt_exe_path",
+            };
+        }
 
         for rule in &self.rules {
             let Some(matched_ancestor) = rule_matches_l4_and_proc(rule, tuple, &chain) else {
@@ -419,6 +462,9 @@ impl RuleEngine {
             Some(p) if p != 0 => tracker.ancestor_chain(p),
             _ => Vec::new(),
         };
+        if self.is_exempt_exe_path(&chain) {
+            return None;
+        }
 
         for rule in &self.rules {
             if rule_matches_l4_and_proc(rule, tuple, &chain).is_none() {
@@ -470,6 +516,9 @@ impl RuleEngine {
             Some(p) if p != 0 => tracker.ancestor_chain(p),
             _ => Vec::new(),
         };
+        if self.is_exempt_exe_path(&chain) {
+            return false;
+        }
         for rule in &self.rules {
             if rule_matches_proc_and_target(rule, tuple, &chain).is_some() {
                 return rule
@@ -911,6 +960,30 @@ fn compile_app_rule(
 /// identically regardless of which slash style the user or preset supplied.
 pub fn normalize_path(p: &str) -> String {
     p.trim().replace('\\', "/").to_ascii_lowercase()
+}
+
+/// Normalizes an executable path for exact anti-loop exemption matching.
+/// On Windows, normalizes path separators, strips verbatim `\\?\` prefixes, and lowercases
+/// via `normalize_path`. On Unix, trims and normalizes slashes while preserving case.
+fn normalize_exempt_exe_path(p: &str) -> String {
+    let trimmed = p.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    #[cfg(windows)]
+    {
+        let mut norm = normalize_path(trimmed);
+        if let Some(unc) = norm.strip_prefix("//?/unc/") {
+            norm = format!("//{unc}");
+        } else if let Some(rest) = norm.strip_prefix("//?/") {
+            norm = rest.to_string();
+        }
+        norm
+    }
+    #[cfg(not(windows))]
+    {
+        trimmed.replace('\\', "/")
+    }
 }
 
 fn is_always_direct_ip(ip: IpAddr) -> bool {
@@ -2341,5 +2414,310 @@ mod tests {
         );
         assert_eq!(res_srs.status, RouteCaseStatus::Unknown);
         assert!(res_srs.matched_by.starts_with("uncached_rule_set:"));
+    }
+
+    #[test]
+    fn exempt_exe_path_overrides_ancestor_include_children_rule() {
+        let mut rule = preset_to_rule("antigravity", "auto:US", 1).unwrap();
+        rule.include_children = true;
+        rule.domains.push(DomainOverride {
+            pattern: "*.blocked.example".to_string(),
+            action: DomainOverrideAction::Reject,
+        });
+        let nodes = vec![NodeIR::new(
+            "n-us",
+            Protocol::Vless,
+            "US-01",
+            "us.example.com",
+            443,
+            "Sub",
+        )];
+        let bindings = build_app_proxy_target_bindings(std::slice::from_ref(&rule), &nodes, &[]);
+        let xray_path = if cfg!(windows) {
+            r"C:\Bypax\core\xray.exe"
+        } else {
+            "/opt/bypax/core/xray"
+        };
+        let engine = RuleEngine::from_rules(
+            std::slice::from_ref(&rule),
+            &bindings,
+            true,
+            &[9999],
+        )
+        .unwrap()
+        .with_exempt_exe_paths(vec![
+            "".to_string(),
+            "   ".to_string(),
+            xray_path.to_string(),
+            xray_path.to_string(),
+        ]);
+
+        assert_eq!(engine.exempt_exe_paths().len(), 1);
+
+        let tracker = MockProcessTracker::with_processes([
+            ProcessInfo {
+                pid: 1000,
+                parent_pid: 4,
+                name: "Antigravity.exe".into(),
+                exe_path: Some("C:/Programs/Antigravity/Antigravity.exe".into()),
+            },
+            ProcessInfo {
+                pid: 1001,
+                parent_pid: 1000,
+                name: "pwsh.exe".into(),
+                exe_path: Some("C:/Program Files/PowerShell/7/pwsh.exe".into()),
+            },
+            ProcessInfo {
+                pid: 1002,
+                parent_pid: 1001,
+                name: "xray.exe".into(),
+                exe_path: Some(xray_path.into()),
+            },
+            ProcessInfo {
+                pid: 9999,
+                parent_pid: 1001,
+                name: "xray.exe".into(),
+                exe_path: Some(xray_path.into()),
+            },
+        ]);
+
+        let dst = tcp_tuple([142, 250, 190, 78], 443);
+
+        // Exempted executable spawned under Antigravity.exe (include_children: true) goes direct.
+        assert_eq!(
+            engine.evaluate_l4(Some(1002), &dst, &tracker),
+            L4RouteDecision::Direct {
+                reason: "exempt_exe_path",
+            }
+        );
+        assert_eq!(engine.match_process_rule(1002, &tracker), None);
+        assert_eq!(
+            engine.evaluate_l7(Some(1002), &dst, "api.blocked.example", &tracker),
+            None
+        );
+        assert!(!engine.has_domain_block_rules_for_flow(Some(1002), &dst, &tracker));
+
+        // Fast-path exempt_pids still takes precedence before ancestor/path resolution.
+        assert_eq!(
+            engine.evaluate_l4(Some(9999), &dst, &tracker),
+            L4RouteDecision::Direct {
+                reason: "exempt_pid",
+            }
+        );
+
+        // Non-exempt parent shell under Antigravity.exe still proxies via the ancestor rule.
+        assert!(matches!(
+            engine.evaluate_l4(Some(1001), &dst, &tracker),
+            L4RouteDecision::Proxy {
+                ref auth_user,
+                matched_ancestor: Some(ref anc),
+                ..
+            } if auth_user == "bx_auto_us" && anc == "Antigravity.exe"
+        ));
+    }
+
+    #[test]
+    fn exempt_exe_path_normalizes_slashes_and_platform_casing() {
+        let mut rule = preset_to_rule("antigravity", "auto:US", 1).unwrap();
+        rule.include_children = true;
+        let nodes = vec![NodeIR::new(
+            "n-us",
+            Protocol::Vless,
+            "US-01",
+            "us.example.com",
+            443,
+            "Sub",
+        )];
+        let bindings = build_app_proxy_target_bindings(std::slice::from_ref(&rule), &nodes, &[]);
+        let dst = tcp_tuple([142, 250, 190, 78], 443);
+
+        #[cfg(windows)]
+        {
+            let engine = RuleEngine::from_rules(
+                std::slice::from_ref(&rule),
+                &bindings,
+                true,
+                &[],
+            )
+            .unwrap()
+            .with_exempt_exe_paths(vec![
+                "C:/Tools/xray.exe".to_string(),
+                r"  c:\tools\Xray.EXE  ".to_string(),
+                r"\\?\C:\Tools\XRAY.exe".to_string(),
+            ]);
+            assert_eq!(engine.exempt_exe_paths(), &["c:/tools/xray.exe"]);
+
+            let tracker = MockProcessTracker::with_processes([
+                ProcessInfo {
+                    pid: 1000,
+                    parent_pid: 4,
+                    name: "Antigravity.exe".into(),
+                    exe_path: Some(r"C:\Programs\Antigravity\Antigravity.exe".into()),
+                },
+                ProcessInfo {
+                    pid: 1001,
+                    parent_pid: 1000,
+                    name: "Xray.EXE".into(),
+                    exe_path: Some(r"c:\tools\Xray.EXE".into()),
+                },
+                ProcessInfo {
+                    pid: 1002,
+                    parent_pid: 1000,
+                    name: "xray.exe".into(),
+                    exe_path: Some(r"\\?\C:\Tools\xray.exe".into()),
+                },
+            ]);
+
+            assert_eq!(
+                engine.evaluate_l4(Some(1001), &dst, &tracker),
+                L4RouteDecision::Direct {
+                    reason: "exempt_exe_path",
+                }
+            );
+            assert_eq!(
+                engine.evaluate_l4(Some(1002), &dst, &tracker),
+                L4RouteDecision::Direct {
+                    reason: "exempt_exe_path",
+                }
+            );
+        }
+
+        #[cfg(not(windows))]
+        {
+            let engine = RuleEngine::from_rules(
+                std::slice::from_ref(&rule),
+                &bindings,
+                true,
+                &[],
+            )
+            .unwrap()
+            .with_exempt_exe_paths(vec![
+                "/opt/Tools/xray".to_string(),
+                r"  \opt\Tools\xray  ".to_string(),
+            ]);
+            assert_eq!(engine.exempt_exe_paths(), &["/opt/Tools/xray"]);
+
+            let tracker = MockProcessTracker::with_processes([
+                ProcessInfo {
+                    pid: 1000,
+                    parent_pid: 1,
+                    name: "Antigravity.exe".into(),
+                    exe_path: Some("/Applications/Antigravity.app/Contents/MacOS/Antigravity".into()),
+                },
+                ProcessInfo {
+                    pid: 1001,
+                    parent_pid: 1000,
+                    name: "xray".into(),
+                    exe_path: Some("/opt/Tools/xray".into()),
+                },
+                ProcessInfo {
+                    pid: 1002,
+                    parent_pid: 1000,
+                    name: "xray".into(),
+                    exe_path: Some("/opt/tools/xray".into()),
+                },
+            ]);
+
+            assert_eq!(
+                engine.evaluate_l4(Some(1001), &dst, &tracker),
+                L4RouteDecision::Direct {
+                    reason: "exempt_exe_path",
+                }
+            );
+            // Case mismatch on Unix must NOT match exempt_exe_paths.
+            assert!(matches!(
+                engine.evaluate_l4(Some(1002), &dst, &tracker),
+                L4RouteDecision::Proxy { .. }
+            ));
+        }
+    }
+
+    #[test]
+    fn exempt_exe_path_does_not_exempt_child_processes() {
+        let mut rule = preset_to_rule("antigravity", "auto:US", 1).unwrap();
+        rule.include_children = true;
+        let nodes = vec![NodeIR::new(
+            "n-us",
+            Protocol::Vless,
+            "US-01",
+            "us.example.com",
+            443,
+            "Sub",
+        )];
+        let bindings = build_app_proxy_target_bindings(std::slice::from_ref(&rule), &nodes, &[]);
+        let exempt_exe = "/opt/bypax/core/xray";
+        let engine = RuleEngine::from_rules(
+            std::slice::from_ref(&rule),
+            &bindings,
+            true,
+            &[],
+        )
+        .unwrap()
+        .with_exempt_exe_paths(vec![exempt_exe.to_string()]);
+
+        let tracker = MockProcessTracker::with_processes([
+            ProcessInfo {
+                pid: 1000,
+                parent_pid: 4,
+                name: "Antigravity.exe".into(),
+                exe_path: Some("/opt/apps/Antigravity.exe".into()),
+            },
+            ProcessInfo {
+                pid: 1001,
+                parent_pid: 1000,
+                name: "xray".into(),
+                exe_path: Some(exempt_exe.into()),
+            },
+            ProcessInfo {
+                pid: 1002,
+                parent_pid: 1001,
+                name: "curl".into(),
+                exe_path: Some("/usr/bin/curl".into()),
+            },
+        ]);
+
+        let dst = tcp_tuple([142, 250, 190, 78], 443);
+
+        // The exempted binary itself goes direct.
+        assert_eq!(
+            engine.evaluate_l4(Some(1001), &dst, &tracker),
+            L4RouteDecision::Direct {
+                reason: "exempt_exe_path",
+            }
+        );
+
+        // A child process spawned by the exempted binary is NOT exempted via ancestors
+        // and still inherits the Antigravity.exe proxy rule.
+        assert!(matches!(
+            engine.evaluate_l4(Some(1002), &dst, &tracker),
+            L4RouteDecision::Proxy {
+                ref auth_user,
+                matched_ancestor: Some(ref anc),
+                ..
+            } if auth_user == "bx_auto_us" && anc == "Antigravity.exe"
+        ));
+    }
+
+    #[test]
+    fn app_proxy_start_config_json_without_exempt_exe_paths_defaults_empty() {
+        let json = r#"{
+            "appProxyPort": 10818,
+            "controlSecret": "s3cr3t",
+            "exemptPids": [42],
+            "rules": [],
+            "targetBindings": []
+        }"#;
+        let cfg: bypax_ipc::AppProxyStartConfig =
+            serde_json::from_str(json).expect("deserialize legacy AppProxyStartConfig");
+        assert!(cfg.exempt_exe_paths.is_empty());
+        let engine = RuleEngine::from_wire(
+            &cfg.rules,
+            &cfg.target_bindings,
+            cfg.bypass_lan,
+            &cfg.exempt_pids,
+        )
+        .unwrap()
+        .with_exempt_exe_paths(cfg.exempt_exe_paths);
+        assert!(engine.exempt_exe_paths().is_empty());
     }
 }
