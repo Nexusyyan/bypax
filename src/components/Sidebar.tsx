@@ -48,6 +48,7 @@ interface SidebarProps {
   mainGroup?: OutboundGroup | null;
   mainNodeTesting: boolean;
   onRetestMainNode: () => void;
+  onCheckExitIp?: (target: string, label?: string) => void;
   mixedPort: number;
   coreInfo: CoreInfo;
   coreBusy: boolean;
@@ -92,6 +93,7 @@ export function Sidebar({
   mainGroup = null,
   mainNodeTesting,
   onRetestMainNode,
+  onCheckExitIp,
   mixedPort,
   coreInfo,
   coreBusy,
@@ -324,6 +326,17 @@ export function Sidebar({
               }}
             />
           )}
+          {onCheckExitIp && (
+            <button
+              type="button"
+              onClick={() => onCheckExitIp("active", activeExitName || undefined)}
+              title={dict.exitIp.btnCheckMain}
+              aria-label={dict.exitIp.btnCheckMain}
+              className="ui-btn-ghost h-7 w-7 p-0 text-[var(--text-secondary)] hover:text-[var(--accent-focus)]"
+            >
+              <Globe className="h-3.5 w-3.5" strokeWidth={1.6} />
+            </button>
+          )}
           <button
             type="button"
             disabled={coreBusy}
@@ -349,9 +362,22 @@ export function Sidebar({
               />
               {dict.nav.mainNodeLabel}
             </span>
-            <span className="font-mono num-tabular text-[var(--text-secondary)]">
-              :{mixedPort}
-            </span>
+            <div className="flex items-center gap-1">
+              {onCheckExitIp && (
+                <button
+                  type="button"
+                  onClick={() => onCheckExitIp("active", activeExitName || undefined)}
+                  title={dict.exitIp.btnCheckMain}
+                  aria-label={dict.exitIp.btnCheckMain}
+                  className="ui-btn-ghost h-5 w-5 p-0 text-[var(--text-secondary)] hover:text-[var(--accent-focus)]"
+                >
+                  <Globe className="h-3 w-3" strokeWidth={1.6} />
+                </button>
+              )}
+              <span className="font-mono num-tabular text-[var(--text-secondary)]">
+                :{mixedPort}
+              </span>
+            </div>
           </div>
 
           <div

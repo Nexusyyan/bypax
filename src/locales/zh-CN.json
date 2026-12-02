@@ -1202,5 +1202,28 @@
     "portDeleted": "网关端口已删除",
     "subUrlCopied": "订阅链接已复制到剪贴板",
     "signedOut": "已退出路由控制台"
+  },
+  "exitIp": {
+    "title": "出口 IP 检测",
+    "subtitle": "通过公网 IP 测试网站实时查询当前出站 IP、归属地与运营商信息",
+    "btnCheck": "查出口 IP",
+    "btnCheckMain": "查看出口 IP",
+    "btnRecheck": "重新检测",
+    "btnCopyIp": "复制 IP",
+    "providerLabel": "IP 测试网站",
+    "providerAuto": "自动优选（ip.sb -> ipwho.is -> ipinfo -> CF）",
+    "checking": "正在通过 IP 测试网站查询出口 IP...",
+    "failedTitle": "出口 IP 查询失败",
+    "retry": "重试",
+    "fieldLocation": "归属地",
+    "fieldIsp": "运营商",
+    "fieldAsn": "自治系统 (ASN)",
+    "fieldOrg": "所属机构",
+    "fieldTimezone": "时区",
+    "fieldSource": "查询来源",
+    "openSiteTitle": "在 IP 测试网站中打开",
+    "openSiteHint": "跳转到外部 IP 检测网站核验出口 IP、风控纯净度与 DNS/WebRTC",
+    "targetActive": "当前主出口",
+    "targetDirect": "直连（无代理）"
   }
 }

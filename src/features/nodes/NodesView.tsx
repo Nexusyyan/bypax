@@ -14,6 +14,7 @@ import {
   Download,
   FolderOpen,
   Gauge,
+  Globe,
   GripVertical,
   Layers,
   Link2,
@@ -197,6 +198,7 @@ interface NodesViewProps {
   ) => Promise<void>;
   onDeleteSubscription: (id: string, deleteNodes?: boolean) => Promise<void>;
   onBatchAssignRouting: (payload: BatchAssignRoutingPayload) => Promise<void>;
+  onCheckExitIp?: (target: string, label?: string) => void;
 }
 
 type VirtualRowItem =
@@ -246,6 +248,7 @@ export function NodesView({
   onUpdateSubscription,
   onDeleteSubscription,
   onBatchAssignRouting,
+  onCheckExitIp,
 }: NodesViewProps) {
   const [activeGroup, setActiveGroup] = useState<string>("ALL");
   const [query, setQuery] = useState<string>("");
@@ -1016,6 +1019,18 @@ export function NodesView({
             {dict.nodes.realDelay}
           </button>
 
+          {onCheckExitIp && (
+            <button
+              type="button"
+              onClick={() => onCheckExitIp("active")}
+              className="ui-btn-secondary h-8"
+              title={dict.exitIp.btnCheckMain}
+            >
+              <Globe className="h-3.5 w-3.5 text-[var(--text-secondary)]" strokeWidth={1.5} />
+              <span>{dict.exitIp.btnCheck}</span>
+            </button>
+          )}
+
           <button
             type="button"
             onClick={() => setShowSubs(true)}
@@ -1414,13 +1429,13 @@ export function NodesView({
       ) : (
         <div className="nodes-table-container flex min-h-0 flex-1 flex-col overflow-hidden">
           {/* Header */}
-          <div className="nodes-grid shrink-0 border-b border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-4 py-2 text-[11.5px] font-medium text-[var(--text-secondary)] lg:px-5">
-            <div>{dict.nodes.colName}</div>
-            <div className="nodes-col-proto">{dict.nodes.colProto}</div>
-            <div className="nodes-col-server">{dict.nodes.colServer}</div>
-            <div className="nodes-col-rules">{dict.nodes.colRules}</div>
-            <div className="text-right">{dict.nodes.colReal}</div>
-            <div className="nodes-col-actions text-right">{dict.nodes.colAction}</div>
+          <div className="nodes-grid shrink-0 border-b border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-4 py-2 text-center text-[11.5px] font-medium text-[var(--text-secondary)] lg:px-5">
+            <div className="text-center">{dict.nodes.colName}</div>
+            <div className="nodes-col-proto text-center">{dict.nodes.colProto}</div>
+            <div className="nodes-col-server text-center">{dict.nodes.colServer}</div>
+            <div className="nodes-col-rules text-center">{dict.nodes.colRules}</div>
+            <div className="text-center">{dict.nodes.colReal}</div>
+            <div className="nodes-col-actions text-center">{dict.nodes.colAction}</div>
           </div>
 
           {/* Virtualized Rows */}
@@ -2119,6 +2134,24 @@ export function NodesView({
                     <span>{dict.nodes.ctxRealDelay}</span>
                   </button>
 
+                  {onCheckExitIp && (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        onCheckExitIp(`chain:${chain.id}`, chain.name);
+                        setContextMenu(null);
+                      }}
+                      className="flex w-full items-center gap-2 whitespace-nowrap rounded-[8px] px-2.5 py-1.5 text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)] cursor-pointer"
+                    >
+                      <Globe
+                        className="h-3.5 w-3.5 shrink-0 text-[var(--accent-focus)]"
+                        strokeWidth={1.5}
+                      />
+                      <span>{dict.exitIp.btnCheck}</span>
+                    </button>
+                  )}
+
                   <button
                     type="button"
                     role="menuitem"
@@ -2265,6 +2298,24 @@ export function NodesView({
                     />
                     <span>{dict.nodes.ctxRealDelay}</span>
                   </button>
+
+                  {onCheckExitIp && (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        onCheckExitIp(`node:${node.id}`, node.remark);
+                        setContextMenu(null);
+                      }}
+                      className="flex w-full items-center gap-2 whitespace-nowrap rounded-[8px] px-2.5 py-1.5 text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)] cursor-pointer"
+                    >
+                      <Globe
+                        className="h-3.5 w-3.5 shrink-0 text-[var(--accent-focus)]"
+                        strokeWidth={1.5}
+                      />
+                      <span>{dict.exitIp.btnCheck}</span>
+                    </button>
+                  )}
 
                   <div className="my-1 border-t border-[var(--border-hairline)]" />
 

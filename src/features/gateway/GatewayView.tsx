@@ -62,6 +62,7 @@ interface GatewayViewProps {
   onSelectMainNode: (id: string) => Promise<void>;
   onCopySubscriptionUrl: (format: string) => Promise<void>;
   onCopyText: (text: string) => void;
+  onCheckExitIp?: (target: string, label?: string) => void;
 }
 
 interface MachineRow {
@@ -143,6 +144,7 @@ export function GatewayView({
   onSelectMainNode,
   onCopySubscriptionUrl,
   onCopyText,
+  onCheckExitIp,
 }: GatewayViewProps) {
   const [subFormat, setSubFormat] = useState<"base64" | "uri" | "singbox">("base64");
   const [subCopied, setSubCopied] = useState(false);
@@ -600,6 +602,18 @@ export function GatewayView({
           </div>
 
           <div className="flex shrink-0 items-center gap-1">
+            {onCheckExitIp && (
+              <button
+                type="button"
+                disabled={!coreInfo.running || !port.enabled}
+                onClick={() => onCheckExitIp(`port:${port.port}`, `:${port.port} ${port.note}`)}
+                title={dict.exitIp.btnCheck}
+                aria-label={`${dict.exitIp.btnCheck} :${port.port}`}
+                className="ui-btn-ghost h-6 w-6 p-0 text-[var(--text-secondary)] hover:text-[var(--accent-focus)] disabled:opacity-40"
+              >
+                <Globe className="h-3 w-3" strokeWidth={1.6} />
+              </button>
+            )}
             <button
               type="button"
               onClick={() => handleCopySinglePort(port)}
@@ -715,6 +729,17 @@ export function GatewayView({
         </div>
 
         <div className="flex min-w-0 max-w-full flex-wrap items-center gap-1.5">
+          {onCheckExitIp && (
+            <button
+              type="button"
+              onClick={() => onCheckExitIp("active")}
+              className="ui-btn-secondary h-8 text-[12px]"
+              title={dict.exitIp.btnCheckMain}
+            >
+              <Globe className="h-3.5 w-3.5 text-[var(--text-secondary)]" strokeWidth={1.6} />
+              {dict.exitIp.btnCheck}
+            </button>
+          )}
           <button
             type="button"
             disabled={syncingGeo}
@@ -748,7 +773,7 @@ export function GatewayView({
 
       {/* Main Scrollable Content */}
       <div className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden">
-        <div className="@container mx-auto w-full max-w-6xl space-y-4 px-4 py-4 lg:px-6 lg:py-5">
+        <div className="@container w-full space-y-4 px-4 py-4 lg:px-5">
           {/* Section 1: Transparent Gateway & Subscription Hero */}
           <div className="grid grid-cols-1 gap-4 @3xl:grid-cols-12">
             {/* Transparent Gateway Status Card */}
@@ -1034,10 +1059,10 @@ export function GatewayView({
             ) : (
               <div className="divide-y divide-[var(--border-hairline)]">
                 {/* Desktop Column Header */}
-                <div className="hidden grid-cols-12 gap-3 bg-[var(--bg-subtle)]/50 px-4 py-2 text-[11px] font-medium text-[var(--text-secondary)] @2xl:grid">
-                  <div className="col-span-3">{dict.gateway.colMachine}</div>
-                  <div className="col-span-5">{dict.gateway.colDirectLane}</div>
-                  <div className="col-span-4">{dict.gateway.colCfEdgeLane}</div>
+                <div className="hidden grid-cols-12 gap-3 bg-[var(--bg-subtle)]/50 px-4 py-2 text-center text-[11px] font-medium text-[var(--text-secondary)] @2xl:grid">
+                  <div className="col-span-3 text-center">{dict.gateway.colMachine}</div>
+                  <div className="col-span-5 text-center">{dict.gateway.colDirectLane}</div>
+                  <div className="col-span-4 text-center">{dict.gateway.colCfEdgeLane}</div>
                 </div>
 
                 {machineRows.map((row) => (

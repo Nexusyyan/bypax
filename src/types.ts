@@ -981,3 +981,24 @@ export interface ToastMessage {
   text: string;
   tone: "ok" | "warn" | "err" | "neutral";
 }
+
+export type ExitIpProviderId = "auto" | "ip.sb" | "ipwho.is" | "ipinfo.io" | "cloudflare";
+
+export interface ExitIpReport {
+  target: string;
+  targetLabel: string;
+  ip: string;
+  ipVersion: string;
+  country?: string | null;
+  countryCode?: string | null;
+  region?: string | null;
+  city?: string | null;
+  isp?: string | null;
+  asn?: string | null;
+  organization?: string | null;
+  timezone?: string | null;
+  provider: string;
+  providerUrl: string;
+  latencyMs: number;
+  checkedAt: string;
+}

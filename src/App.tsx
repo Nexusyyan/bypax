@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, isWebAuthError } from "./api/client";
 import { BootstrapScreen } from "./components/BootstrapScreen";
+import { ExitIpModal, type ExitIpModalRequest } from "./components/ExitIpModal";
 import { Sidebar } from "./components/Sidebar";
 import { TitleBar } from "./components/TitleBar";
 import { WebAuthModal } from "./components/WebAuthModal";
@@ -249,6 +250,10 @@ export default function App() {
   const [activeTab, setActiveTab] = useState<NavTab>(readInitialTab);
   const [selectedChainEditId, setSelectedChainEditId] = useState<string | null>(null);
   const [routingTestHost, setRoutingTestHost] = useState<string | null>(null);
+  const [exitIpReq, setExitIpReq] = useState<ExitIpModalRequest | null>(null);
+  const handleOpenExitIp = useCallback((target: string, label?: string) => {
+    setExitIpReq({ target, label });
+  }, []);
   const [monitorSubTabReq, setMonitorSubTabReq] = useState<{
     tab: "conns" | "history" | "platforms" | "logs";
     nonce: number;
@@ -1869,6 +1874,7 @@ export default function App() {
           mainGroup={mainGroup}
           mainNodeTesting={mainNodeTesting}
           onRetestMainNode={() => void handleProbeMainNode()}
+          onCheckExitIp={handleOpenExitIp}
           mixedPort={settings.mixedPort}
           coreInfo={coreInfo}
           coreBusy={coreBusy}
@@ -1899,6 +1905,7 @@ export default function App() {
               onSelectMainNode={handleSelectMainNode}
               onCopySubscriptionUrl={handleCopySubscriptionUrl}
               onCopyText={handleCopyText}
+              onCheckExitIp={handleOpenExitIp}
             />
           )}
           {activeTab === "nodes" && (
@@ -1948,6 +1955,7 @@ export default function App() {
               onUpdateSubscription={handleUpdateSubscription}
               onDeleteSubscription={handleDeleteSubscription}
               onBatchAssignRouting={handleBatchAssignRouting}
+              onCheckExitIp={handleOpenExitIp}
             />
           )}
 
@@ -2154,6 +2162,16 @@ export default function App() {
           )}
         </main>
       </div>
+
+      {/* Exit IP Checker Modal */}
+      <ExitIpModal
+        open={Boolean(exitIpReq)}
+        request={exitIpReq}
+        dict={dict}
+        onClose={() => setExitIpReq(null)}
+        onCopyText={handleCopyText}
+        onOpenExternalUrl={(url) => void handleOpenExternalUrl(url)}
+      />
 
       {/* Floating Toasts */}
       <div
