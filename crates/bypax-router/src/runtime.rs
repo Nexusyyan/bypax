@@ -1,6 +1,7 @@
 use crate::export::{build_subscription_url, render_client_subscription};
 use crate::firewall::{
-    apply_firewall, read_gateway_stats, teardown_fail_open, FirewallConfig, GatewayBypassStats,
+    apply_rendered_firewall, is_firewall_table_active, read_gateway_stats,
+    render_firewall_from_disk, teardown_fail_open, FirewallConfig, GatewayBypassStats,
 };
 use crate::scheduler::{sync_all_router_geo, GeoSyncReport};
 use anyhow::{anyhow, Context, Result};
@@ -31,7 +32,7 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::broadcast;
 use tracing::{error, info, warn};
 
@@ -88,6 +89,14 @@ impl Default for TrafficCursor {
     }
 }
 
+struct CachedCoreBinaryMeta {
+    path: PathBuf,
+    len: u64,
+    modified: Option<SystemTime>,
+    version: Option<String>,
+    sha256: Option<String>,
+}
+
 pub struct RouterRuntime {
     pub paths: DataPaths,
     pub geo_dir: PathBuf,
@@ -104,6 +113,8 @@ pub struct RouterRuntime {
     pub events_tx: broadcast::Sender<RouterSseEvent>,
     traffic_cursor: Mutex<TrafficCursor>,
     last_config_hash: Mutex<Option<String>>,
+    last_firewall_hash: Mutex<Option<String>>,
+    core_binary_cache: Mutex<Option<CachedCoreBinaryMeta>>,
     last_error: Mutex<Option<String>>,
     reload_lock: tokio::sync::Mutex<()>,
 }
@@ -187,6 +198,8 @@ impl RouterRuntime {
             events_tx,
             traffic_cursor: Mutex::new(TrafficCursor::default()),
             last_config_hash: Mutex::new(None),
+            last_firewall_hash: Mutex::new(None),
+            core_binary_cache: Mutex::new(None),
             last_error: Mutex::new(None),
             reload_lock: tokio::sync::Mutex::new(()),
         });
@@ -223,26 +236,55 @@ impl RouterRuntime {
         })
     }
 
-    pub fn build_core_info(&self) -> CoreInfo {
-        let installed = self.core_manager.is_installed();
+    fn cached_core_binary_meta(&self) -> (bool, PathBuf, Option<String>, Option<String>) {
+        let Some(resolved) = self.core_manager.resolve_binary_path() else {
+            if let Ok(mut guard) = self.core_binary_cache.lock() {
+                *guard = None;
+            }
+            return (false, self.core_manager.binary_path(), None, None);
+        };
+        let meta = std::fs::metadata(&resolved).ok();
+        let len = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+        let modified = meta.and_then(|m| m.modified().ok());
+        if let Ok(guard) = self.core_binary_cache.lock() {
+            if let Some(cached) = guard.as_ref() {
+                if cached.path == resolved && cached.len == len && cached.modified == modified {
+                    return (
+                        true,
+                        resolved,
+                        cached.version.clone(),
+                        cached.sha256.clone(),
+                    );
+                }
+            }
+        }
         let version = self.core_manager.detect_version();
         let sha256 = self.core_manager.sha256_of_binary().ok().flatten();
+        if let Ok(mut guard) = self.core_binary_cache.lock() {
+            *guard = Some(CachedCoreBinaryMeta {
+                path: resolved.clone(),
+                len,
+                modified,
+                version: version.clone(),
+                sha256: sha256.clone(),
+            });
+        }
+        (true, resolved, version, sha256)
+    }
+
+    pub fn build_core_info(&self) -> CoreInfo {
+        let (installed, binary_path, version, sha256) = self.cached_core_binary_meta();
         let running = self.is_core_running();
-        let fw_stats = read_gateway_stats(&self.geo_dir);
+        let table_active = is_firewall_table_active(&self.nft_path);
         CoreInfo {
             installed,
             running,
             version,
-            binary_path: self
-                .core_manager
-                .resolve_binary_path()
-                .unwrap_or_else(|| self.core_manager.binary_path())
-                .to_string_lossy()
-                .to_string(),
+            binary_path: binary_path.to_string_lossy().to_string(),
             sha256,
             portable_mode: false,
             data_dir: self.paths.root_dir.to_string_lossy().to_string(),
-            netguard_armed: fw_stats.table_active,
+            netguard_armed: table_active,
             netguard_recovered_from_crash: false,
         }
     }
@@ -359,11 +401,34 @@ impl RouterRuntime {
                 )
             };
             let fw_cfg = FirewallConfig::from_state(&router_cfg, &nodes, &ports, mixed_port);
-            if let Err(err) = apply_firewall(&fw_cfg, &self.nft_path, &self.geo_dir) {
-                let msg = format!("firewall apply failed: {}", err);
-                self.set_last_error(Some(msg.clone()));
-                self.push_log("error", &msg);
-                return Err(err);
+            let rendered = render_firewall_from_disk(&fw_cfg, &self.geo_dir);
+            let prev_fw_hash = self
+                .last_firewall_hash
+                .lock()
+                .ok()
+                .and_then(|h| h.clone());
+            // Only probe kernel table existence when hashes match to avoid extra nft forks on normal changes.
+            let table_active = !force_restart
+                && prev_fw_hash.as_deref() == Some(rendered.hash.as_str())
+                && is_firewall_table_active(&self.nft_path);
+            if should_apply_firewall(
+                force_restart,
+                prev_fw_hash.as_deref(),
+                &rendered.hash,
+                table_active,
+            ) {
+                if let Err(err) = apply_rendered_firewall(&fw_cfg, &rendered, &self.nft_path) {
+                    if let Ok(mut h) = self.last_firewall_hash.lock() {
+                        *h = None;
+                    }
+                    let msg = format!("firewall apply failed: {}", err);
+                    self.set_last_error(Some(msg.clone()));
+                    self.push_log("error", &msg);
+                    return Err(err);
+                }
+                if let Ok(mut h) = self.last_firewall_hash.lock() {
+                    *h = Some(rendered.hash);
+                }
             }
         }
 
@@ -395,6 +460,9 @@ impl RouterRuntime {
             sup.stop();
         }
         if let Ok(mut h) = self.last_config_hash.lock() {
+            *h = None;
+        }
+        if let Ok(mut h) = self.last_firewall_hash.lock() {
             *h = None;
         }
         self.push_log("info", "Stopped proxy core and tore down Fail-Open firewall");
@@ -594,9 +662,10 @@ impl RouterRuntime {
         );
         let group_states = self.query_live_group_states().await;
         let bypass_stats = read_gateway_stats(&self.geo_dir);
+        let (_, _, core_version, _) = self.cached_core_binary_meta();
         Ok(GatewayStatusDto {
             core_running: self.is_core_running(),
-            core_version: self.core_manager.detect_version(),
+            core_version,
             transparent_mode: settings.router.transparent_mode,
             firewall_managed: self.manage_firewall,
             ipv6_enabled: settings.router.ipv6_enabled,
@@ -1334,6 +1403,9 @@ impl RouterRuntime {
                     self.stop_core_fail_open().await;
                 }
                 let _ = self.core_manager.commit_staged_binary(&staged)?;
+                if let Ok(mut guard) = self.core_binary_cache.lock() {
+                    *guard = None;
+                }
                 if was_running {
                     let _ = self.start_or_reload_transactional(true).await;
                 }
@@ -1607,5 +1679,33 @@ pub fn constant_time_eq(a: &str, b: &str) -> bool {
     diff == 0
 }
 
+pub fn should_apply_firewall(
+    force_restart: bool,
+    last_hash: Option<&str>,
+    new_hash: &str,
+    table_active: bool,
+) -> bool {
+    force_restart || !table_active || last_hash != Some(new_hash)
+}
+
 #[allow(dead_code)]
 fn _keep_hashmap_import(_: HashMap<String, String>) {}
+
+#[cfg(test)]
+mod tests {
+    use super::should_apply_firewall;
+
+    #[test]
+    fn firewall_skip_guard_handles_all_invalidation_cases() {
+        // First apply (no cached hash) must apply.
+        assert!(should_apply_firewall(false, None, "abc", true));
+        // Matching hash + active table + non-forced reload skips redundant nft apply.
+        assert!(!should_apply_firewall(false, Some("abc"), "abc", true));
+        // Hash changed (port/settings/geo/direct IP diff) must re-apply.
+        assert!(should_apply_firewall(false, Some("abc"), "def", true));
+        // External teardown (table missing from kernel) must re-apply even when hash matches.
+        assert!(should_apply_firewall(false, Some("abc"), "abc", false));
+        // Forced restart (start_core / watchdog recovery) always re-applies.
+        assert!(should_apply_firewall(true, Some("abc"), "abc", true));
+    }
+}

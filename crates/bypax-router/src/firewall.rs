@@ -1,10 +1,12 @@
 use anyhow::{anyhow, Context, Result};
 use bypax_core::model::{InboundPort, NodeIR, RouterSettings};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeSet, HashMap};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Arc, Mutex, OnceLock};
 use tracing::info;
 #[cfg(target_os = "linux")]
 use tracing::warn;
@@ -231,30 +233,72 @@ pub fn collect_proxy_server_ips(
     (v4.into_iter().collect(), v6.into_iter().collect())
 }
 
-pub fn load_cidr_file_v4(path: &Path) -> Vec<String> {
-    let Ok(raw) = std::fs::read_to_string(path) else {
-        return Vec::new();
+struct CachedCidrEntry {
+    raw_hash: [u8; 32],
+    cidrs: Arc<Vec<String>>,
+}
+
+fn cidr_cache() -> &'static Mutex<HashMap<(PathBuf, bool), CachedCidrEntry>> {
+    static CACHE: OnceLock<Mutex<HashMap<(PathBuf, bool), CachedCidrEntry>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn load_cidr_file_cached<F>(path: &Path, is_v6: bool, normalizer: F) -> Arc<Vec<String>>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let key = (path.to_path_buf(), is_v6);
+    let Ok(bytes) = std::fs::read(path) else {
+        if let Ok(mut guard) = cidr_cache().lock() {
+            guard.remove(&key);
+        }
+        return Arc::new(Vec::new());
     };
+    let raw_hash: [u8; 32] = Sha256::digest(&bytes).into();
+    if let Ok(guard) = cidr_cache().lock() {
+        if let Some(entry) = guard.get(&key) {
+            if entry.raw_hash == raw_hash {
+                return Arc::clone(&entry.cidrs);
+            }
+        }
+    }
+    let text = String::from_utf8_lossy(&bytes);
     let mut set: BTreeSet<String> = BTreeSet::new();
-    for line in raw.lines() {
-        if let Some(c) = normalize_cidr_v4(line) {
+    for line in text.lines() {
+        if let Some(c) = normalizer(line) {
             set.insert(c);
         }
     }
-    set.into_iter().collect()
+    let cidrs = Arc::new(set.into_iter().collect());
+    if let Ok(mut guard) = cidr_cache().lock() {
+        if guard.len() > 64 {
+            guard.clear();
+        }
+        guard.insert(
+            key,
+            CachedCidrEntry {
+                raw_hash,
+                cidrs: Arc::clone(&cidrs),
+            },
+        );
+    }
+    cidrs
+}
+
+pub fn load_cidr_file_v4_cached(path: &Path) -> Arc<Vec<String>> {
+    load_cidr_file_cached(path, false, normalize_cidr_v4)
+}
+
+pub fn load_cidr_file_v6_cached(path: &Path) -> Arc<Vec<String>> {
+    load_cidr_file_cached(path, true, normalize_cidr_v6)
+}
+
+pub fn load_cidr_file_v4(path: &Path) -> Vec<String> {
+    (*load_cidr_file_v4_cached(path)).clone()
 }
 
 pub fn load_cidr_file_v6(path: &Path) -> Vec<String> {
-    let Ok(raw) = std::fs::read_to_string(path) else {
-        return Vec::new();
-    };
-    let mut set: BTreeSet<String> = BTreeSet::new();
-    for line in raw.lines() {
-        if let Some(c) = normalize_cidr_v6(line) {
-            set.insert(c);
-        }
-    }
-    set.into_iter().collect()
+    (*load_cidr_file_v6_cached(path)).clone()
 }
 
 fn format_quoted_set(items: &[String]) -> String {
@@ -516,29 +560,68 @@ pub fn validate_nft_file(path: &Path) -> Result<()> {
     Ok(())
 }
 
-pub fn apply_firewall(
-    cfg: &FirewallConfig,
-    nft_path: &Path,
-    geo_dir: &Path,
-) -> Result<(usize, usize)> {
-    let china_v4 = load_cidr_file_v4(&geo_dir.join("china_ip4.txt"));
-    let china_v6 = load_cidr_file_v6(&geo_dir.join("china_ip6.txt"));
-    let script = render_nft_ruleset(cfg, &china_v4, &china_v6);
+#[derive(Debug, Clone)]
+pub struct RenderedFirewall {
+    pub script: String,
+    pub hash: String,
+    pub china_v4_count: usize,
+    pub china_v6_count: usize,
+}
 
+pub fn render_firewall_from_disk(cfg: &FirewallConfig, geo_dir: &Path) -> RenderedFirewall {
+    let china_v4 = load_cidr_file_v4_cached(&geo_dir.join("china_ip4.txt"));
+    let china_v6 = load_cidr_file_v6_cached(&geo_dir.join("china_ip6.txt"));
+    let script = render_nft_ruleset(cfg, &china_v4, &china_v6);
+    let hash = hex::encode(Sha256::digest(script.as_bytes()));
+    RenderedFirewall {
+        script,
+        hash,
+        china_v4_count: china_v4.len(),
+        china_v6_count: china_v6.len(),
+    }
+}
+
+pub fn is_firewall_table_active(nft_path: &Path) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let _ = nft_path;
+        let Ok(out) = Command::new("nft").args(["list", "tables"]).output() else {
+            return false;
+        };
+        if !out.status.success() {
+            return false;
+        }
+        let expected = format!("table inet {}", NFT_TABLE_NAME);
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .any(|line| line.trim() == expected)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        nft_path.exists()
+    }
+}
+
+pub fn apply_rendered_firewall(
+    cfg: &FirewallConfig,
+    rendered: &RenderedFirewall,
+    nft_path: &Path,
+) -> Result<(usize, usize)> {
     if let Some(parent) = nft_path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::write(nft_path, &script)?;
+    std::fs::write(nft_path, &rendered.script)?;
 
     #[cfg(not(target_os = "linux"))]
     {
+        let _ = cfg;
         info!(
             path = %nft_path.display(),
-            china_v4 = china_v4.len(),
-            china_v6 = china_v6.len(),
+            china_v4 = rendered.china_v4_count,
+            china_v6 = rendered.china_v6_count,
             "non-Linux host: wrote nftables script preview without kernel apply"
         );
-        Ok((china_v4.len(), china_v6.len()))
+        Ok((rendered.china_v4_count, rendered.china_v6_count))
     }
 
     #[cfg(target_os = "linux")]
@@ -562,12 +645,21 @@ pub fn apply_firewall(
         info!(
             transparent = cfg.transparent_enabled,
             ipv6 = cfg.ipv6_enabled,
-            china_v4 = china_v4.len(),
-            china_v6 = china_v6.len(),
+            china_v4 = rendered.china_v4_count,
+            china_v6 = rendered.china_v6_count,
             "applied atomic table inet bypax"
         );
-        Ok((china_v4.len(), china_v6.len()))
+        Ok((rendered.china_v4_count, rendered.china_v6_count))
     }
+}
+
+pub fn apply_firewall(
+    cfg: &FirewallConfig,
+    nft_path: &Path,
+    geo_dir: &Path,
+) -> Result<(usize, usize)> {
+    let rendered = render_firewall_from_disk(cfg, geo_dir);
+    apply_rendered_firewall(cfg, &rendered, nft_path)
 }
 
 #[cfg(target_os = "linux")]
@@ -640,18 +732,67 @@ pub fn teardown_fail_open(_tproxy_mark: u32, _route_table: u32) {
     }
 }
 
+pub fn parse_nft_counters(json_bytes: &[u8], stats: &mut GatewayBypassStats) {
+    let Ok(val) = serde_json::from_slice::<serde_json::Value>(json_bytes) else {
+        return;
+    };
+    let Some(entries) = val.get("nftables").and_then(|v| v.as_array()) else {
+        return;
+    };
+    for item in entries {
+        let Some(rule) = item.get("rule") else {
+            continue;
+        };
+        let comment = rule.get("comment").and_then(|c| c.as_str()).unwrap_or("");
+        let Some(exprs) = rule.get("expr").and_then(|e| e.as_array()) else {
+            continue;
+        };
+        let mut pkts = 0u64;
+        let mut bytes = 0u64;
+        for expr in exprs {
+            if let Some(cnt) = expr.get("counter") {
+                pkts = cnt.get("packets").and_then(|v| v.as_u64()).unwrap_or(0);
+                bytes = cnt.get("bytes").and_then(|v| v.as_u64()).unwrap_or(0);
+            }
+        }
+        match comment {
+            "bypax-china-v4" => {
+                stats.china_v4_packets += pkts;
+                stats.china_v4_bytes += bytes;
+            }
+            "bypax-china-v6" => {
+                stats.china_v6_packets += pkts;
+                stats.china_v6_bytes += bytes;
+            }
+            "bypax-proxied-tcp" => {
+                stats.proxied_tcp_packets += pkts;
+                stats.proxied_tcp_bytes += bytes;
+            }
+            "bypax-proxied-udp" => {
+                stats.proxied_udp_packets += pkts;
+                stats.proxied_udp_bytes += bytes;
+            }
+            "bypax-wan-drop" => {
+                stats.wan_dropped_packets += pkts;
+            }
+            _ => {}
+        }
+    }
+}
+
 pub fn read_gateway_stats(geo_dir: &Path) -> GatewayBypassStats {
     #[allow(unused_mut)]
     let mut stats = GatewayBypassStats {
-        china_v4_cidrs: load_cidr_file_v4(&geo_dir.join("china_ip4.txt")).len(),
-        china_v6_cidrs: load_cidr_file_v6(&geo_dir.join("china_ip6.txt")).len(),
+        china_v4_cidrs: load_cidr_file_v4_cached(&geo_dir.join("china_ip4.txt")).len(),
+        china_v6_cidrs: load_cidr_file_v6_cached(&geo_dir.join("china_ip6.txt")).len(),
         ..Default::default()
     };
 
     #[cfg(target_os = "linux")]
     {
+        // `-t` (terse) omits set elements (thousands of China CIDRs) while preserving all rule counters.
         let Ok(out) = Command::new("nft")
-            .args(["-j", "list", "table", "inet", NFT_TABLE_NAME])
+            .args(["-j", "-t", "list", "table", "inet", NFT_TABLE_NAME])
             .output()
         else {
             return stats;
@@ -660,51 +801,7 @@ pub fn read_gateway_stats(geo_dir: &Path) -> GatewayBypassStats {
             return stats;
         }
         stats.table_active = true;
-        let Ok(val) = serde_json::from_slice::<serde_json::Value>(&out.stdout) else {
-            return stats;
-        };
-        let Some(entries) = val.get("nftables").and_then(|v| v.as_array()) else {
-            return stats;
-        };
-        for item in entries {
-            let Some(rule) = item.get("rule") else {
-                continue;
-            };
-            let comment = rule.get("comment").and_then(|c| c.as_str()).unwrap_or("");
-            let Some(exprs) = rule.get("expr").and_then(|e| e.as_array()) else {
-                continue;
-            };
-            let mut pkts = 0u64;
-            let mut bytes = 0u64;
-            for expr in exprs {
-                if let Some(cnt) = expr.get("counter") {
-                    pkts = cnt.get("packets").and_then(|v| v.as_u64()).unwrap_or(0);
-                    bytes = cnt.get("bytes").and_then(|v| v.as_u64()).unwrap_or(0);
-                }
-            }
-            match comment {
-                "bypax-china-v4" => {
-                    stats.china_v4_packets += pkts;
-                    stats.china_v4_bytes += bytes;
-                }
-                "bypax-china-v6" => {
-                    stats.china_v6_packets += pkts;
-                    stats.china_v6_bytes += bytes;
-                }
-                "bypax-proxied-tcp" => {
-                    stats.proxied_tcp_packets += pkts;
-                    stats.proxied_tcp_bytes += bytes;
-                }
-                "bypax-proxied-udp" => {
-                    stats.proxied_udp_packets += pkts;
-                    stats.proxied_udp_bytes += bytes;
-                }
-                "bypax-wan-drop" => {
-                    stats.wan_dropped_packets += pkts;
-                }
-                _ => {}
-            }
-        }
+        parse_nft_counters(&out.stdout, &mut stats);
     }
 
     stats
@@ -758,5 +855,94 @@ mod tests {
         let (v4, v6) = collect_proxy_server_ips(&nodes, &["203.0.113.5".to_string()]);
         assert_eq!(v4, vec!["198.51.100.11/32".to_string(), "203.0.113.5/32".to_string()]);
         assert_eq!(v6, vec!["2001:db8::1/128".to_string()]);
+    }
+
+    #[test]
+    fn cidr_cache_reuses_arc_and_invalidates_on_content_change_or_delete() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let v4_path = tmp.path().join("china_ip4.txt");
+        std::fs::write(&v4_path, "1.0.1.0/24\n223.5.5.0/24\n").expect("write v4");
+
+        let first = load_cidr_file_v4_cached(&v4_path);
+        let second = load_cidr_file_v4_cached(&v4_path);
+        assert!(Arc::ptr_eq(&first, &second), "unchanged file must reuse cached Arc");
+        assert_eq!(first.len(), 2);
+
+        // Overwrite with same byte length and different content: content-addressed hash must invalidate immediately.
+        std::fs::write(&v4_path, "1.0.2.0/24\n223.5.5.0/24\n").expect("rewrite v4");
+        let third = load_cidr_file_v4_cached(&v4_path);
+        assert!(!Arc::ptr_eq(&first, &third), "modified file must invalidate cache");
+        assert_eq!(third.as_slice(), &["1.0.2.0/24".to_string(), "223.5.5.0/24".to_string()]);
+
+        std::fs::remove_file(&v4_path).expect("remove v4");
+        let fourth = load_cidr_file_v4_cached(&v4_path);
+        assert!(fourth.is_empty(), "removed file must clear cache entry");
+    }
+
+    #[test]
+    fn render_firewall_from_disk_hash_changes_only_when_effective_ruleset_changes() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        std::fs::write(tmp.path().join("china_ip4.txt"), "223.5.5.0/24\n").expect("write v4");
+        let mut cfg = FirewallConfig {
+            transparent_enabled: true,
+            ipv6_enabled: true,
+            proxy_router_self: true,
+            listen_interfaces: vec!["br-lan".to_string(), "wt0".to_string()],
+            redirect_port: 5331,
+            tproxy_port: 5332,
+            dns_in_port: 5333,
+            routing_mark: 100,
+            tproxy_mark: 101,
+            route_table: 100,
+            web_port: 8880,
+            service_ports: vec![7890, 8880],
+            direct_v4: vec!["198.51.100.10/32".to_string()],
+            direct_v6: Vec::new(),
+        };
+
+        let r1 = render_firewall_from_disk(&cfg, tmp.path());
+        let r2 = render_firewall_from_disk(&cfg, tmp.path());
+        assert_eq!(r1.hash, r2.hash);
+        assert_eq!(r1.china_v4_count, 1);
+
+        // Adding a service port must change the hash.
+        cfg.service_ports.push(7894);
+        let r3 = render_firewall_from_disk(&cfg, tmp.path());
+        assert_ne!(r1.hash, r3.hash);
+
+        // Updating geo CIDR file must also change the hash.
+        std::fs::write(
+            tmp.path().join("china_ip4.txt"),
+            "223.5.5.0/24\n114.114.114.0/24\n",
+        )
+        .expect("update v4");
+        let r4 = render_firewall_from_disk(&cfg, tmp.path());
+        assert_ne!(r3.hash, r4.hash);
+        assert_eq!(r4.china_v4_count, 2);
+    }
+
+    #[test]
+    fn parses_terse_nft_json_counters() {
+        let sample = br#"{
+            "nftables": [
+                {"rule": {"comment": "bypax-china-v4", "expr": [{"counter": {"packets": 100, "bytes": 12000}}]}},
+                {"rule": {"comment": "bypax-china-v4", "expr": [{"counter": {"packets": 50, "bytes": 3000}}]}},
+                {"rule": {"comment": "bypax-china-v6", "expr": [{"counter": {"packets": 12, "bytes": 960}}]}},
+                {"rule": {"comment": "bypax-proxied-tcp", "expr": [{"counter": {"packets": 44, "bytes": 8800}}]}},
+                {"rule": {"comment": "bypax-proxied-udp", "expr": [{"counter": {"packets": 9, "bytes": 1440}}]}},
+                {"rule": {"comment": "bypax-wan-drop", "expr": [{"counter": {"packets": 3, "bytes": 180}}]}}
+            ]
+        }"#;
+        let mut stats = GatewayBypassStats::default();
+        parse_nft_counters(sample, &mut stats);
+        assert_eq!(stats.china_v4_packets, 150);
+        assert_eq!(stats.china_v4_bytes, 15000);
+        assert_eq!(stats.china_v6_packets, 12);
+        assert_eq!(stats.china_v6_bytes, 960);
+        assert_eq!(stats.proxied_tcp_packets, 44);
+        assert_eq!(stats.proxied_tcp_bytes, 8800);
+        assert_eq!(stats.proxied_udp_packets, 9);
+        assert_eq!(stats.proxied_udp_bytes, 1440);
+        assert_eq!(stats.wan_dropped_packets, 3);
     }
 }
