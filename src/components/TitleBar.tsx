@@ -7,11 +7,13 @@ import {
   ChevronDown,
   Globe,
   Languages,
+  LogOut,
   Maximize2,
   Minimize2,
   Minus,
   Monitor,
   Moon,
+  Network,
   RotateCw,
   Shield,
   SlidersHorizontal,
@@ -25,9 +27,11 @@ import type {
   AppUpdateState,
   CaptureMode,
   CoreInfo,
+  GatewayStatusDto,
   Locale,
   PlatformKind,
   RouteMode,
+  RuntimeKind,
   ThemeMode,
   TrafficSample,
 } from "../types";
@@ -39,6 +43,8 @@ import { SegmentedControl } from "./SegmentedControl";
 interface TitleBarProps {
   dict: Dict;
   platform: PlatformKind | string;
+  runtimeKind?: RuntimeKind | string;
+  gatewayStatus?: GatewayStatusDto | null;
   locale: Locale;
   theme: ThemeMode;
   coreInfo: CoreInfo;
@@ -64,6 +70,8 @@ interface TitleBarProps {
   onAuthCancel: () => void;
   onOpenCore: () => void;
   onOpenApps: () => void;
+  onOpenGateway?: () => void;
+  onLogoutWeb?: () => void;
   onSeeCaptureError: () => void;
   onDismissCaptureError: () => void;
   onOpenUpdates: () => void;
@@ -84,6 +92,8 @@ function computeTier(): WidthTier {
 export function TitleBar({
   dict,
   platform,
+  runtimeKind = "desktop",
+  gatewayStatus = null,
   locale,
   theme,
   coreInfo,
@@ -109,6 +119,8 @@ export function TitleBar({
   onAuthCancel,
   onOpenCore,
   onOpenApps,
+  onOpenGateway,
+  onLogoutWeb,
   onSeeCaptureError,
   onDismissCaptureError,
   onOpenUpdates,
@@ -123,7 +135,9 @@ export function TitleBar({
 
   const takeoverRef = useRef<HTMLDivElement | null>(null);
   const appearanceRef = useRef<HTMLDivElement | null>(null);
-  const isMac = platform === "macos";
+  const isRouter = runtimeKind === "router";
+  const isMac = platform === "macos" && !isRouter && !api.isWeb();
+  const showWindowControls = !isMac && !isRouter && !api.isWeb();
 
   useEffect(() => {
     const syncMax = () => {
@@ -203,10 +217,10 @@ export function TitleBar({
     <header
       data-tauri-drag-region
       className={`relative z-30 flex h-11 shrink-0 items-center justify-between gap-2 bg-[var(--bg-chrome)] select-none ${
-        isMac ? "pr-3 pl-[82px]" : "pr-0 pl-3"
+        isMac ? "pr-3 pl-[82px]" : showWindowControls ? "pr-0 pl-3" : "px-3"
       }`}
     >
-      {/* Left: Brand Mark (non-macOS) + Core Status Pill + Update Pill */}
+      {/* Left: Brand Mark (non-macOS or Router Web) + Router Badge + Core Status Pill */}
       <div data-tauri-drag-region className="flex min-w-0 items-center gap-2">
         {!isMac && (
           <>
@@ -214,12 +228,18 @@ export function TitleBar({
               <BrandLogo variant="monochrome" className="h-[18px] w-[18px]" />
             </span>
 
-            {tier === "wide" && (
+            {(tier === "wide" || (isRouter && tier !== "compact")) && (
               <span
                 data-tauri-drag-region
                 className="text-[13px] font-semibold tracking-[-0.015em] text-[var(--text-primary)]"
               >
                 {dict.appTitle}
+              </span>
+            )}
+
+            {isRouter && tier !== "compact" && (
+              <span className="rounded-full border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 py-0.5 font-mono text-[10.5px] font-medium text-[var(--text-secondary)]">
+                {dict.titlebar.routerBadge}
               </span>
             )}
           </>
@@ -230,7 +250,7 @@ export function TitleBar({
             type="button"
             onClick={onOpenCore}
             title={`${dict.core.binaryTitle}: ${dict.titlebar.coreMissing}`}
-            className="inline-flex h-7 items-center gap-1.5 rounded-full border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 text-[11.5px] font-medium text-[var(--text-secondary)] shadow-[var(--shadow-sm)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--text-primary)] cursor-pointer"
+            className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-full border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 text-[11.5px] font-medium text-[var(--text-secondary)] shadow-[var(--shadow-sm)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--text-primary)] cursor-pointer"
           >
             <span
               className="h-2 w-2 shrink-0 rounded-full"
@@ -301,7 +321,38 @@ export function TitleBar({
           surface="chrome"
         />
 
-        {tier !== "compact" ? (
+        {isRouter ? (
+          tier !== "compact" && (
+            <button
+              type="button"
+              onClick={onOpenGateway}
+              className="inline-flex h-[30px] items-center gap-1.5 rounded-[9px] border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 text-[11.5px] font-medium text-[var(--text-primary)] shadow-[var(--shadow-sm)] transition-colors hover:bg-[var(--bg-subtle)] cursor-pointer"
+            >
+              <Network className="h-3.5 w-3.5 text-[var(--text-secondary)]" strokeWidth={1.6} />
+              <span
+                className="h-1.5 w-1.5 rounded-full"
+                style={{
+                  backgroundColor:
+                    gatewayStatus?.transparentMode === "redirect_tproxy" &&
+                    gatewayStatus?.firewallManaged
+                      ? "var(--success-dot)"
+                      : "var(--warning-dot)",
+                }}
+              />
+              <span>
+                {gatewayStatus?.transparentMode === "redirect_tproxy" &&
+                gatewayStatus?.firewallManaged
+                  ? dict.titlebar.gatewayTransparent
+                  : dict.titlebar.gatewayShadow}
+              </span>
+              {gatewayStatus && (
+                <span className="font-mono text-[11px] num-tabular text-[var(--text-secondary)]">
+                  {"\u00b7"} {gatewayStatus.exportedPortCount}P
+                </span>
+              )}
+            </button>
+          )
+        ) : tier !== "compact" ? (
           <div className="relative flex items-center gap-2">
             <div className="h-4 w-px bg-[var(--border-hairline)]" />
 
@@ -494,7 +545,7 @@ export function TitleBar({
 
       {/* Right: Throughput (Down + Up) + Locale/Theme (or merged Appearance) + Native Window Controls */}
       <div className="flex shrink-0 items-center gap-0.5">
-        <div className="mr-2 flex items-center gap-2.5 whitespace-nowrap font-mono text-[11.5px] num-tabular text-[var(--text-secondary)]">
+        <div className="mr-2 hidden items-center gap-2.5 whitespace-nowrap font-mono text-[11.5px] num-tabular text-[var(--text-secondary)] sm:flex">
           <span
             className="inline-flex items-center gap-0.5"
             title={dict.monitor.downloadShort}
@@ -608,7 +659,19 @@ export function TitleBar({
           </div>
         )}
 
-        {!isMac && (
+        {api.isWeb() && onLogoutWeb && (
+          <button
+            type="button"
+            onClick={onLogoutWeb}
+            title={dict.titlebar.signOut}
+            aria-label={dict.titlebar.signOut}
+            className="ui-btn-ghost ml-0.5 h-7 w-7 rounded-full p-0 text-[var(--text-secondary)]"
+          >
+            <LogOut className="h-3.5 w-3.5" strokeWidth={1.5} />
+          </button>
+        )}
+
+        {showWindowControls && (
           <>
             <div className="mx-1 h-3.5 w-px bg-[var(--border-hairline)]" />
             <button

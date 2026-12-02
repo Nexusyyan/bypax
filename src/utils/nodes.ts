@@ -4,6 +4,7 @@ import type {
   DriverProbeDto,
   InboundPort,
   NodeIR,
+  OutboundGroup,
   PrivilegedServiceStatus,
   Protocol,
   ProxyChain,
@@ -310,10 +311,11 @@ export function filterAndSortNodesAndChains(
 }
 
 export interface TargetResolution {
-  kind: "direct" | "reject" | "auto" | "node" | "chain";
+  kind: "direct" | "reject" | "auto" | "node" | "chain" | "group";
   label: string;
   node: NodeIR | null;
   chain?: ProxyChain | null;
+  group?: OutboundGroup | null;
 }
 
 export interface TargetLabels {
@@ -328,6 +330,7 @@ export function resolveTargetExit(
   mainNodeId: string | null | undefined,
   labels: TargetLabels,
   chains: ProxyChain[] = [],
+  groups: OutboundGroup[] = [],
 ): TargetResolution {
   if (target === "direct") {
     return { kind: "direct", label: labels.direct, node: null };
@@ -336,15 +339,23 @@ export function resolveTargetExit(
     return { kind: "reject", label: labels.reject, node: null };
   }
 
+  const mainGroup =
+    mainNodeId && mainNodeId.startsWith("group:")
+      ? groups.find((g) => g.id === mainNodeId.slice("group:".length)) ?? null
+      : null;
   const mainChain =
-    mainNodeId && mainNodeId.startsWith("chain:")
+    !mainGroup && mainNodeId && mainNodeId.startsWith("chain:")
       ? chains.find((c) => c.id === mainNodeId.slice("chain:".length)) ?? null
       : null;
-  const mainNode = mainChain
-    ? null
-    : nodes.find((n) => n.id === mainNodeId) ?? nodes[0] ?? null;
+  const mainNode =
+    mainGroup || mainChain
+      ? null
+      : nodes.find((n) => n.id === mainNodeId) ?? nodes[0] ?? null;
 
   if (target === "main") {
+    if (mainGroup) {
+      return { kind: "group", label: mainGroup.name, node: null, group: mainGroup };
+    }
     if (mainChain) {
       return { kind: "chain", label: mainChain.name, node: null, chain: mainChain };
     }
@@ -352,6 +363,19 @@ export function resolveTargetExit(
       kind: "node",
       label: mainNode ? mainNode.remark : labels.noNode,
       node: mainNode,
+    };
+  }
+  if (target.startsWith("group:")) {
+    const gid = target.slice("group:".length);
+    const group = groups.find((g) => g.id === gid) ?? null;
+    if (group) {
+      return { kind: "group", label: group.name, node: null, group };
+    }
+    return {
+      kind: "group",
+      label: gid,
+      node: null,
+      group: null,
     };
   }
   if (target.startsWith("chain:")) {
@@ -424,6 +448,7 @@ export function evaluateRouteSimulation(
   useEnglishTitle: boolean,
   presetTitles?: Record<string, string>,
   chains: ProxyChain[] = [],
+  groups: OutboundGroup[] = [],
 ): SimResult {
   const host = rawHost.trim().toLowerCase();
   if (routeMode === "direct") {
@@ -437,7 +462,7 @@ export function evaluateRouteSimulation(
     return {
       matchedRuleId: null,
       ruleLabel: labels.globalMode,
-      exit: resolveTargetExit("main", nodes, mainNodeId, labels, chains),
+      exit: resolveTargetExit("main", nodes, mainNodeId, labels, chains, groups),
     };
   }
 
@@ -454,7 +479,7 @@ export function evaluateRouteSimulation(
       return {
         matchedRuleId: rule.id,
         ruleLabel: `${labels.matchedPrefix} ${title}`,
-        exit: resolveTargetExit(rule.target, nodes, mainNodeId, labels, chains),
+        exit: resolveTargetExit(rule.target, nodes, mainNodeId, labels, chains, groups),
       };
     }
   }
@@ -462,7 +487,7 @@ export function evaluateRouteSimulation(
   return {
     matchedRuleId: null,
     ruleLabel: labels.defaultFallback,
-    exit: resolveTargetExit("main", nodes, mainNodeId, labels, chains),
+    exit: resolveTargetExit("main", nodes, mainNodeId, labels, chains, groups),
   };
 }
 
