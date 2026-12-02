@@ -59,6 +59,8 @@
     "badgeAdblock": "Adblock",
     "badgeFirewallOn": "nftables Active",
     "badgeFirewallOff": "Firewall Off",
+    "mainExitLabel": "Transparent Main Exit",
+    "mainExitPlaceholder": "Select default group or node",
     "interfacesLabel": "Interfaces:",
     "subCardTitle": "Mac / Client Subscription Sync",
     "subCardDesc": "{count} active ports exported with unified credentials",

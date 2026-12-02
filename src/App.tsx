@@ -1896,6 +1896,7 @@ export default function App() {
               onSaveGroup={handleSaveGroup}
               onDeleteGroup={handleDeleteGroup}
               onSelectGroupMember={handleSelectGroupMember}
+              onSelectMainNode={handleSelectMainNode}
               onCopySubscriptionUrl={handleCopySubscriptionUrl}
               onCopyText={handleCopyText}
             />
@@ -1906,6 +1907,7 @@ export default function App() {
               coreInfo={coreInfo}
               nodes={nodes}
               chains={chains}
+              outboundGroups={groups}
               subscriptions={subscriptions}
               subscriptionUndos={subscriptionUndos}
               rules={rules}

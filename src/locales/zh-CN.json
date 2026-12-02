@@ -59,6 +59,8 @@
     "badgeAdblock": "去广告",
     "badgeFirewallOn": "nftables 已生效",
     "badgeFirewallOff": "未接管防火墙",
+    "mainExitLabel": "透明代理主出口",
+    "mainExitPlaceholder": "选择默认机房组或节点",
     "interfacesLabel": "监听接口：",
     "subCardTitle": "Mac / 客户端订阅一键同步",
     "subCardDesc": "已导出 {count} 个启用端口（自动附带统一鉴权凭据）",
