@@ -496,8 +496,11 @@ pub fn render_nft_ruleset(
         ));
         out.push_str("    }\n\n");
 
+        // Run at `mangle + 5` (-145), strictly AFTER mesh VPN hooks such as NetBird (`priority mangle`, -150)
+        // which stamp `ct state new meta mark` on `wt0` and LAN traffic. Local/China/direct UDP returns early
+        // preserving mesh VPN marks for masquerade, while proxied overseas UDP cleanly overrides to `tproxy_mark`.
         out.push_str("    chain mangle_prerouting {\n");
-        out.push_str("        type filter hook prerouting priority mangle - 5; policy accept;\n");
+        out.push_str("        type filter hook prerouting priority mangle + 5; policy accept;\n");
         out.push_str(&format!(
             "        iifname != {} counter return\n",
             trusted_set
@@ -839,6 +842,7 @@ mod tests {
         assert!(script.contains("iifname \"wt0\" meta l4proto { udp, tcp } th dport 53 counter redirect to :5333"));
         assert!(script.contains("iifname \"br-lan\" meta nfproto { ipv4, ipv6 } udp dport 53 counter redirect to :53"));
         assert!(script.contains("tproxy ip6 to [::1]:5332"));
+        assert!(script.contains("priority mangle + 5"));
         assert!(script.contains("7890, 7891, 10810, 8880, 10808"));
         // Empty direct_v6 set must NOT emit empty `elements = { }` or reference `@direct_v6`.
         assert!(!script.contains("ip6 daddr @direct_v6"));

@@ -12,8 +12,9 @@ use bypax_core::control::ControlClient;
 use bypax_core::core_manager::CoreManager;
 use bypax_core::logging::{RotatingLogFile, DEFAULT_MAX_LOG_BYTES};
 use bypax_core::model::{
-    AppSettings, CompileOutput, CoreInfo, InboundPort, LatencyProgressEvent, LatencyResult,
-    NodeIR, OutboundGroup, PreflightReport, ProxyChain, RouteMode, RouteTestResult,
+    AppProxyRule, AppSettings, CompileOutput, CoreInfo, InboundPort, LatencyProgressEvent,
+    LatencyResult, NodeIR, OutboundGroup, PreflightReport, ProxyChain, RouteCaseStatus, RouteMode,
+    RouteRegressionCase, RouteRegressionCaseResult, RouteRegressionRunReport, RouteTestResult,
     SimpleRoutingRule, SubscriptionGroup, TrafficSample,
 };
 use bypax_core::parser::parse_payload;
@@ -87,6 +88,22 @@ impl Default for TrafficCursor {
             last_at: Instant::now(),
         }
     }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BatchAssignRoutingPayload {
+    #[serde(default)]
+    main_node_id: Option<String>,
+    #[serde(default)]
+    dns_remote_detour: Option<String>,
+    #[serde(default)]
+    routing_rules: Vec<SimpleRoutingRule>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    app_rules: Vec<AppProxyRule>,
+    #[serde(default)]
+    inbound_ports: Vec<InboundPort>,
 }
 
 struct CachedCoreBinaryMeta {
@@ -521,8 +538,31 @@ impl RouterRuntime {
     pub fn spawn_geo_scheduler(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
         let rt = Arc::clone(self);
         tokio::spawn(async move {
-            // Wait briefly after startup, then refresh every 24h.
-            tokio::time::sleep(Duration::from_secs(30)).await;
+            let missing_rule_srs = rt
+                .store
+                .lock()
+                .ok()
+                .and_then(|s| s.list_rules().ok())
+                .map(|rules| {
+                    rules.into_iter().filter(|r| r.enabled).any(|r| {
+                        r.rule_set
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|t| !t.is_empty())
+                            .map(|t| rt.rule_cache.local_srs_path(t).is_none())
+                            .unwrap_or(false)
+                    })
+                })
+                .unwrap_or(false);
+            let initial_delay = if missing_rule_srs
+                || !rt.geo_dir.join("china_ip4.txt").exists()
+                || rt.rule_cache.list_cached().is_empty()
+            {
+                5
+            } else {
+                30
+            };
+            tokio::time::sleep(Duration::from_secs(initial_delay)).await;
             let mut interval = tokio::time::interval(Duration::from_secs(24 * 60 * 60));
             loop {
                 interval.tick().await;
@@ -539,6 +579,50 @@ impl RouterRuntime {
                 }
             }
         })
+    }
+
+    /// Downloads any missing `.srs` rule-set files in parallel so newly added or strategy-applied
+    /// rules compile with real binary rule-sets immediately rather than waiting for the 24h cron.
+    pub async fn ensure_rule_sets_cached(&self, tags: &[String]) -> usize {
+        let mut missing: Vec<String> = Vec::new();
+        for raw in tags {
+            let clean = raw.trim();
+            if !clean.is_empty()
+                && !missing.iter().any(|x| x == clean)
+                && self.rule_cache.local_srs_path(clean).is_none()
+            {
+                missing.push(clean.to_string());
+            }
+        }
+        if missing.is_empty() {
+            return 0;
+        }
+        let proxy_port = if self.is_core_running() {
+            self.store
+                .lock()
+                .ok()
+                .and_then(|s| s.load_settings().ok())
+                .map(|s| s.mixed_port)
+                .filter(|&p| p > 0)
+        } else {
+            None
+        };
+        let futs = missing
+            .iter()
+            .map(|tag| self.rule_cache.refresh_rule_set_auto(tag, proxy_port));
+        let statuses = futures::future::join_all(futs).await;
+        let cached = statuses.iter().filter(|st| st.cached_locally).count();
+        if cached > 0 {
+            self.push_log(
+                "info",
+                format!(
+                    "rule-sets: auto-cached {}/{} missing .srs files",
+                    cached,
+                    missing.len()
+                ),
+            );
+        }
+        cached
     }
 
     pub async fn sync_geo_and_rulesets(&self, extra_tags: Vec<String>) -> GeoSyncReport {
@@ -683,7 +767,17 @@ impl RouterRuntime {
     }
 
     pub async fn build_bootstrap_payload(&self) -> Result<Value> {
-        let (settings, nodes, chains, groups, subscriptions, rules, extra_ports) = {
+        let (
+            settings,
+            nodes,
+            chains,
+            groups,
+            subscriptions,
+            subscription_undos,
+            rules,
+            route_regression_cases,
+            extra_ports,
+        ) = {
             let store = self
                 .store
                 .lock()
@@ -694,7 +788,9 @@ impl RouterRuntime {
                 store.list_proxy_chains()?,
                 store.list_groups()?,
                 store.list_subscriptions()?,
+                store.list_subscription_undos().unwrap_or_default(),
                 store.list_rules()?,
+                store.list_route_regression_cases().unwrap_or_default(),
                 store.list_inbound_ports()?,
             )
         };
@@ -718,7 +814,9 @@ impl RouterRuntime {
             "chains": chains,
             "groups": groups,
             "subscriptions": subscriptions,
+            "subscriptionUndos": subscription_undos,
             "rules": rules,
+            "routeRegressionCases": route_regression_cases,
             "extraPorts": extra_ports,
             "ruleSets": self.rule_cache.list_cached(),
             "compiled": compiled,
@@ -1006,6 +1104,11 @@ impl RouterRuntime {
             }
             "save_rule" => {
                 let rule: SimpleRoutingRule = serde_json::from_value(params["rule"].clone())?;
+                let srs_tag = if rule.enabled {
+                    rule.rule_set.clone()
+                } else {
+                    None
+                };
                 {
                     let store = self
                         .store
@@ -1013,6 +1116,63 @@ impl RouterRuntime {
                         .map_err(|_| anyhow!("store lock poisoned"))?;
                     store.upsert_rule(&rule)?;
                 }
+                if let Some(tag) = srs_tag {
+                    let _ = self.ensure_rule_sets_cached(&[tag]).await;
+                }
+                let _ = self.reload_if_running().await;
+                self.emit_state_sync();
+                Ok(serde_json::to_value(self.compile_current()?)?)
+            }
+            "batch_assign_routing" => {
+                let payload_val = params.get("payload").cloned().unwrap_or(params.clone());
+                let payload: BatchAssignRoutingPayload = serde_json::from_value(payload_val)?;
+                let mut srs_tags: Vec<String> = Vec::new();
+                {
+                    let store = self
+                        .store
+                        .lock()
+                        .map_err(|_| anyhow!("store lock poisoned"))?;
+                    if payload.main_node_id.is_some() || payload.dns_remote_detour.is_some() {
+                        let mut settings = store.load_settings()?;
+                        if let Some(ref main_id) = payload.main_node_id {
+                            let clean = main_id.trim();
+                            if !clean.is_empty() {
+                                settings.main_node_id = Some(clean.to_string());
+                            }
+                        }
+                        if let Some(ref dns_detour) = payload.dns_remote_detour {
+                            let clean = dns_detour.trim();
+                            if !clean.is_empty() {
+                                settings.dns_remote_detour = clean.to_string();
+                            }
+                        }
+                        store.save_settings(&settings)?;
+                    }
+                    for rule in &payload.routing_rules {
+                        store.upsert_rule(rule)?;
+                        if rule.enabled {
+                            if let Some(ref tag) = rule.rule_set {
+                                srs_tags.push(tag.clone());
+                            }
+                        }
+                    }
+                    for port in &payload.inbound_ports {
+                        store.upsert_inbound_port(port)?;
+                    }
+                }
+                if !srs_tags.is_empty() {
+                    let _ = self.ensure_rule_sets_cached(&srs_tags).await;
+                }
+                self.push_log(
+                    "info",
+                    format!(
+                        "routing: batch-assigned (main={}, dns={}, rules={}, ports={})",
+                        payload.main_node_id.is_some(),
+                        payload.dns_remote_detour.is_some(),
+                        payload.routing_rules.len(),
+                        payload.inbound_ports.len()
+                    ),
+                );
                 let _ = self.reload_if_running().await;
                 self.emit_state_sync();
                 Ok(serde_json::to_value(self.compile_current()?)?)
@@ -1043,6 +1203,14 @@ impl RouterRuntime {
                         .map_err(|_| anyhow!("store lock poisoned"))?;
                     store.apply_routing_strategy(strategy_id)?
                 };
+                let srs_tags: Vec<String> = rules
+                    .iter()
+                    .filter(|r| r.enabled)
+                    .filter_map(|r| r.rule_set.clone())
+                    .collect();
+                if !srs_tags.is_empty() {
+                    let _ = self.ensure_rule_sets_cached(&srs_tags).await;
+                }
                 let _ = self.reload_if_running().await;
                 let compiled = self.compile_current()?;
                 self.emit_state_sync();
@@ -1051,6 +1219,138 @@ impl RouterRuntime {
                     "ruleSets": self.rule_cache.list_cached(),
                     "compiled": compiled,
                 }))
+            }
+            "list_route_regression_cases" => {
+                let cases = self
+                    .store
+                    .lock()
+                    .map_err(|_| anyhow!("store lock poisoned"))?
+                    .list_route_regression_cases()?;
+                Ok(serde_json::to_value(cases)?)
+            }
+            "save_route_regression_case" => {
+                let case: RouteRegressionCase = serde_json::from_value(params["case"].clone())?;
+                let saved = {
+                    let mut store = self
+                        .store
+                        .lock()
+                        .map_err(|_| anyhow!("store lock poisoned"))?;
+                    store.upsert_route_regression_case(&case)?
+                };
+                self.emit_state_sync();
+                Ok(serde_json::to_value(saved)?)
+            }
+            "delete_route_regression_case" => {
+                let id = params["id"].as_str().ok_or_else(|| anyhow!("missing id"))?;
+                let removed = {
+                    let store = self
+                        .store
+                        .lock()
+                        .map_err(|_| anyhow!("store lock poisoned"))?;
+                    store.delete_route_regression_case(id)?
+                };
+                if removed {
+                    self.emit_state_sync();
+                }
+                Ok(json!(removed))
+            }
+            "run_route_regression_cases" => {
+                let (cases, routing_rules, settings, nodes, chains) = {
+                    let store = self
+                        .store
+                        .lock()
+                        .map_err(|_| anyhow!("store lock poisoned"))?;
+                    (
+                        store.list_route_regression_cases()?,
+                        store.list_rules()?,
+                        store.load_settings()?,
+                        store.list_nodes()?,
+                        store.list_proxy_chains()?,
+                    )
+                };
+                let sb = self.core_manager.resolve_binary_path();
+                let ran_at = chrono::Utc::now().to_rfc3339();
+                let mut passed = 0usize;
+                let mut failed = 0usize;
+                let mut changed_count = 0usize;
+                let mut results = Vec::with_capacity(cases.len());
+
+                for case in &cases {
+                    let eval = evaluate_route_target(
+                        &case.target_host,
+                        case.process_name.as_deref(),
+                        &settings,
+                        &routing_rules,
+                        &nodes,
+                        &chains,
+                        Some(&self.rule_cache),
+                        sb.as_deref(),
+                    );
+                    let actual_target = eval.target.clone();
+                    let expected_norm = case.expected_target.trim();
+                    let matches = actual_target == expected_norm
+                        || expected_norm
+                            .strip_prefix("group:")
+                            .map(|gid| actual_target == group_outbound_tag(gid))
+                            .unwrap_or(false)
+                        || (expected_norm == "main" && actual_target == "main-exit");
+                    let status = if matches {
+                        passed += 1;
+                        RouteCaseStatus::Pass
+                    } else {
+                        failed += 1;
+                        RouteCaseStatus::Fail
+                    };
+                    let changed = case.last_status.map(|prev| prev != status).unwrap_or(false)
+                        || case
+                            .last_actual_target
+                            .as_deref()
+                            .map(|prev| prev != actual_target)
+                            .unwrap_or(false);
+                    if changed {
+                        changed_count += 1;
+                    }
+                    results.push(RouteRegressionCaseResult {
+                        case_id: case.id.clone(),
+                        case_name: case.name.clone(),
+                        status,
+                        changed,
+                        previous_status: case.last_status,
+                        previous_actual_target: case.last_actual_target.clone(),
+                        previous_matched_rule_name: case.last_matched_rule_name.clone(),
+                        expected_target: case.expected_target.clone(),
+                        expected_label: case.expected_target.clone(),
+                        actual_target: Some(actual_target.clone()),
+                        actual_label: eval.resolved_exit_label.clone(),
+                        matched_layer: "routing".to_string(),
+                        matched_rule_id: eval.matched_rule_id.clone(),
+                        matched_rule_name: eval.matched_rule_title.clone(),
+                        matched_by: eval.matched_by.clone(),
+                        unknown_reason: None,
+                        trace_steps: vec![format!(
+                            "{} -> {} (DNS: {})",
+                            eval.matched_by, eval.resolved_exit_label, eval.dns_server
+                        )],
+                    });
+                }
+                let report = RouteRegressionRunReport {
+                    ran_at: ran_at.clone(),
+                    total: results.len(),
+                    passed,
+                    failed,
+                    unknown: 0,
+                    changed: changed_count,
+                    results,
+                };
+                {
+                    let mut store = self
+                        .store
+                        .lock()
+                        .map_err(|_| anyhow!("store lock poisoned"))?;
+                    store.record_route_regression_results(&ran_at, &report.results)?;
+                }
+                self.emit_state_sync();
+                Ok(serde_json::to_value(report)?)
             }
             "sync_rule_sets" => {
                 let tags: Vec<String> = params
@@ -1229,6 +1529,91 @@ impl RouterRuntime {
                 self.emit_state_sync();
                 Ok(serde_json::to_value(sub)?)
             }
+            "preview_subscription_refresh" => {
+                let id = params["id"].as_str().ok_or_else(|| anyhow!("missing id"))?;
+                let existing = {
+                    let store = self
+                        .store
+                        .lock()
+                        .map_err(|_| anyhow!("store lock poisoned"))?;
+                    store
+                        .list_subscriptions()?
+                        .into_iter()
+                        .find(|s| s.id == id)
+                        .ok_or_else(|| anyhow!("subscription not found: {}", id))?
+                };
+                let body =
+                    fetch_subscription_text(&existing.url, existing.user_agent.as_deref()).await?;
+                let preview = {
+                    let mut store = self
+                        .store
+                        .lock()
+                        .map_err(|_| anyhow!("store lock poisoned"))?;
+                    store.preview_subscription_payload(&existing.id, &body, Some("direct"))?
+                };
+                Ok(serde_json::to_value(preview)?)
+            }
+            "commit_subscription_refresh" => {
+                let id = params["id"].as_str().ok_or_else(|| anyhow!("missing id"))?;
+                let preview_token = params["previewToken"]
+                    .as_str()
+                    .ok_or_else(|| anyhow!("missing previewToken"))?;
+                let result = {
+                    let mut store = self
+                        .store
+                        .lock()
+                        .map_err(|_| anyhow!("store lock poisoned"))?;
+                    store.commit_subscription_preview(id, preview_token)?
+                };
+                let _ = self.reload_if_running().await;
+                self.emit_state_sync();
+                Ok(serde_json::to_value(result)?)
+            }
+            "cancel_subscription_preview" => {
+                let preview_token = params["previewToken"]
+                    .as_str()
+                    .ok_or_else(|| anyhow!("missing previewToken"))?;
+                let cancelled = self
+                    .store
+                    .lock()
+                    .map_err(|_| anyhow!("store lock poisoned"))?
+                    .cancel_subscription_preview(preview_token)?;
+                Ok(json!(cancelled))
+            }
+            "undo_subscription_refresh" => {
+                let id = params["id"].as_str().ok_or_else(|| anyhow!("missing id"))?;
+                let result = {
+                    let mut store = self
+                        .store
+                        .lock()
+                        .map_err(|_| anyhow!("store lock poisoned"))?;
+                    store.undo_subscription_refresh(id)?
+                };
+                let _ = self.reload_if_running().await;
+                self.emit_state_sync();
+                Ok(serde_json::to_value(result)?)
+            }
+            "resolve_legacy_subscription_ownership" => {
+                let id = params["id"].as_str().ok_or_else(|| anyhow!("missing id"))?;
+                let claim_unowned = params["claimUnowned"].as_bool().unwrap_or(false);
+                let updated = {
+                    let mut store = self
+                        .store
+                        .lock()
+                        .map_err(|_| anyhow!("store lock poisoned"))?;
+                    store.resolve_legacy_subscription_ownership(id, claim_unowned)?
+                };
+                self.emit_state_sync();
+                Ok(json!(updated))
+            }
+            "list_subscription_undos" => {
+                let undos = self
+                    .store
+                    .lock()
+                    .map_err(|_| anyhow!("store lock poisoned"))?
+                    .list_subscription_undos()?;
+                Ok(serde_json::to_value(undos)?)
+            }
             "update_subscription" => {
                 let sub: SubscriptionGroup = serde_json::from_value(params["sub"].clone())?;
                 {
@@ -1364,6 +1749,7 @@ impl RouterRuntime {
                 "totalDownload": 0,
                 "totalConnections": 0
             })),
+            "clear_connection_history" => Ok(json!(0)),
             "close_connection" => {
                 let id = params["id"].as_str().ok_or_else(|| anyhow!("missing id"))?;
                 if let Ok(client) = self.control_client() {

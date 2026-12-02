@@ -214,6 +214,82 @@ async fn router_http_rpc_auth_groups_ports_and_subscription_export_e2e() -> anyh
     assert_eq!(boot["extraPorts"].as_array().unwrap().len(), 4);
     assert_eq!(boot["gatewayStatus"]["exportedPortCount"], 4);
 
+    // 8. Verify batch_assign_routing updates mainNodeId + routing rules without error.
+    let batch_resp: Value = http
+        .post(format!("{}/api/rpc/batch_assign_routing", base))
+        .header("Authorization", &auth_header)
+        .json(&json!({
+            "payload": {
+                "mainNodeId": "group:edge-au-01-cdn",
+                "routingRules": [
+                    {
+                        "id": "r-ai-test",
+                        "title": "AI Test",
+                        "titleEn": "AI Test",
+                        "description": "gemini.google.com",
+                        "patterns": ["gemini.google.com"],
+                        "domainKeywords": [],
+                        "ipCidrs": [],
+                        "processNames": [],
+                        "ruleSet": null,
+                        "target": "group:edge-au-01-cdn",
+                        "enabled": true,
+                        "priority": 15
+                    }
+                ]
+            }
+        }))
+        .send()
+        .await?
+        .json()
+        .await?;
+    let r_rules = batch_resp["config"]["route"]["rules"].as_array().expect("route.rules");
+    assert!(
+        r_rules.iter().any(|r| {
+            r.get("domain_suffix") == Some(&json!(["gemini.google.com"]))
+                && r.get("outbound") == Some(&json!("grp-edge-au-01-cdn"))
+        }),
+        "batch_assign_routing must compile updated routing rule"
+    );
+
+    // 9. Verify route regression case CRUD + run and list_subscription_undos work over Router HTTP RPC.
+    let saved_case: Value = http
+        .post(format!("{}/api/rpc/save_route_regression_case", base))
+        .header("Authorization", &auth_header)
+        .json(&json!({
+            "case": {
+                "id": "",
+                "name": "Gemini via AU CDN Edge",
+                "targetHost": "gemini.google.com",
+                "expectedTarget": "group:edge-au-01-cdn"
+            }
+        }))
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert!(saved_case["id"].as_str().unwrap_or("").starts_with("rc-"));
+    let reg_report: Value = http
+        .post(format!("{}/api/rpc/run_route_regression_cases", base))
+        .header("Authorization", &auth_header)
+        .json(&json!({}))
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(reg_report["total"], 1);
+    assert_eq!(reg_report["passed"], 1);
+
+    let undos: Value = http
+        .post(format!("{}/api/rpc/list_subscription_undos", base))
+        .header("Authorization", &auth_header)
+        .json(&json!({}))
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert!(undos.is_array());
+
     srv.abort();
     Ok(())
 }
