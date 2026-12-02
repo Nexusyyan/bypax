@@ -19,10 +19,12 @@ import type {
   CliIntegrationInfo,
   CompileOutput,
   ConnectionHistoryPage,
+  ConnectProxyResult,
   CoreDownloadProgressEvent,
   CoreInfo,
   CoreUpdateCheckReport,
   DriverProbeDto,
+  ExitIpInfo,
   ExitIpProviderId,
   ExitIpReport,
   ExternalChildAlert,
@@ -61,6 +63,7 @@ import type {
   SubscriptionUndoResult,
   SyncRuleSetsResult,
   UpdateApplyResult,
+  XraySidecarInfo,
 } from "../types";
 import { mockBackend } from "./mockState";
 
@@ -181,6 +184,7 @@ function ensureWebSse(): void {
   es.addEventListener("bypax-state-sync", dispatch("bypax-state-sync"));
   es.addEventListener("bypax-latency-progress", dispatch("bypax-latency-progress"));
   es.addEventListener("bypax-core-download-progress", dispatch("bypax-core-download-progress"));
+  es.addEventListener("bypax-xray-download-progress", dispatch("bypax-xray-download-progress"));
   sharedEventSource = es;
 }
 
@@ -723,6 +727,22 @@ export const api = {
     return invokeRpc<CoreInfo>("stop_core", undefined, () => mockBackend.stopCore());
   },
 
+  async connectProxy(): Promise<ConnectProxyResult> {
+    if (!isTauriEnv()) {
+      await new Promise((r) => setTimeout(r, 120));
+      return mockBackend.connectProxy();
+    }
+    return invoke<ConnectProxyResult>("connect_proxy");
+  },
+
+  async disconnectProxy(): Promise<CoreInfo> {
+    if (!isTauriEnv()) {
+      await new Promise((r) => setTimeout(r, 100));
+      return mockBackend.disconnectProxy();
+    }
+    return invoke<CoreInfo>("disconnect_proxy");
+  },
+
   async checkCoreUpdate(): Promise<CoreUpdateCheckReport> {
     return invokeRpc<CoreUpdateCheckReport>("check_core_update", undefined, () =>
       mockBackend.checkCoreUpdate(),
@@ -738,6 +758,72 @@ export const api = {
   async importCoreBinary(path: string): Promise<CoreInfo> {
     if (!isTauriEnv()) return mockBackend.downloadOfficialCore();
     return invoke<CoreInfo>("import_core_binary", { path });
+  },
+
+  async checkXrayUpdate(): Promise<CoreUpdateCheckReport> {
+    return invokeRpc<CoreUpdateCheckReport>("check_xray_update", undefined, () =>
+      mockBackend.checkXrayUpdate(),
+    );
+  },
+
+  async downloadOfficialXray(): Promise<XraySidecarInfo> {
+    return invokeRpc<XraySidecarInfo>("download_official_xray", undefined, async () => {
+      await new Promise((r) => setTimeout(r, 180));
+      return mockBackend.downloadOfficialXray();
+    });
+  },
+
+  async onXrayDownloadProgress(
+    cb: (ev: CoreDownloadProgressEvent) => void,
+  ): Promise<() => void> {
+    if (isTauriEnv()) {
+      return listen<CoreDownloadProgressEvent>("bypax-xray-download-progress", (e) =>
+        cb(e.payload),
+      );
+    }
+    if (isWebRuntime()) {
+      return subscribeWebSse("bypax-xray-download-progress", (p) =>
+        cb(p as CoreDownloadProgressEvent),
+      );
+    }
+    return () => {};
+  },
+
+  async importXrayBinary(path: string): Promise<XraySidecarInfo> {
+    if (!isTauriEnv()) return mockBackend.importXrayBinary(path);
+    return invoke<XraySidecarInfo>("import_xray_binary", { path });
+  },
+
+  async uninstallXrayBinary(): Promise<XraySidecarInfo> {
+    return invokeRpc<XraySidecarInfo>("uninstall_xray_binary", undefined, () =>
+      mockBackend.uninstallXrayBinary(),
+    );
+  },
+
+  async probeSingleExitIp(targetId: string): Promise<ExitIpInfo> {
+    return invokeRpc<ExitIpInfo>("probe_single_exit_ip", { targetId }, async () => {
+      await new Promise((r) => setTimeout(r, 180));
+      return mockBackend.probeSingleExitIp(targetId);
+    });
+  },
+
+  async testExitIpProvider(
+    provider: string,
+    customUrl?: string | null,
+    customAuth?: string | null,
+  ): Promise<ExitIpInfo> {
+    return invokeRpc<ExitIpInfo>(
+      "test_exit_ip_provider",
+      {
+        provider,
+        customUrl: customUrl?.trim() || null,
+        customAuth: customAuth?.trim() || null,
+      },
+      async () => {
+        await new Promise((r) => setTimeout(r, 180));
+        return mockBackend.testExitIpProvider(provider, customUrl, customAuth);
+      },
+    );
   },
 
   async checkAppUpdate(): Promise<AppUpdateCheckReport> {

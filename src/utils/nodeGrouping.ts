@@ -125,6 +125,9 @@ const PROTOCOL_TRANSPORT_TOKENS = new Set([
   "websocket",
   "grpc",
   "httpupgrade",
+  "xhttp",
+  "splithttp",
+  "ech",
   "tcp",
   "udp",
   "xtls",
@@ -568,22 +571,32 @@ export function buildNodeShareUri(node: NodeIR): string | null {
     }
     case "vless": {
       const params = new URLSearchParams();
+      if (node.vlessEncryption && node.vlessEncryption.trim() && node.vlessEncryption.trim().toLowerCase() !== "none") {
+        params.set("encryption", node.vlessEncryption.trim());
+      }
       if (node.flow) params.set("flow", node.flow);
       if (node.tls?.realityPublicKey) {
         params.set("security", "reality");
         params.set("pbk", node.tls.realityPublicKey);
         if (node.tls.realityShortId) params.set("sid", node.tls.realityShortId);
+        if (node.tls.realitySpiderX) params.set("spx", node.tls.realitySpiderX);
       } else if (node.tls?.enabled) {
         params.set("security", "tls");
       }
       if (node.tls?.serverName) params.set("sni", node.tls.serverName);
       if (node.tls?.fingerprint) params.set("fp", node.tls.fingerprint);
+      if (node.tls?.alpn?.length) params.set("alpn", node.tls.alpn.join(","));
+      if (node.tls?.echConfigList) params.set("ech", node.tls.echConfigList);
+      if (node.tls?.pinnedPeerCertSha256) params.set("pcs", node.tls.pinnedPeerCertSha256);
+      if (node.tls?.verifyPeerCertByName) params.set("vcn", node.tls.verifyPeerCertByName);
       if (node.tls?.insecure) params.set("insecure", "1");
       if (node.transport?.transportType) {
         params.set("type", node.transport.transportType);
         if (node.transport.path) params.set("path", node.transport.path);
         if (node.transport.host) params.set("host", node.transport.host);
         if (node.transport.serviceName) params.set("serviceName", node.transport.serviceName);
+        if (node.transport.mode) params.set("mode", node.transport.mode);
+        if (node.transport.extra) params.set("extra", node.transport.extra);
       }
       const q = params.toString();
       return `vless://${encodeURIComponent(node.uuid ?? "")}@${host}:${node.port}${q ? `?${q}` : ""}${frag}`;
@@ -591,11 +604,19 @@ export function buildNodeShareUri(node: NodeIR): string | null {
     case "trojan": {
       const params = new URLSearchParams();
       if (node.tls?.serverName) params.set("sni", node.tls.serverName);
+      if (node.tls?.fingerprint) params.set("fp", node.tls.fingerprint);
+      if (node.tls?.alpn?.length) params.set("alpn", node.tls.alpn.join(","));
+      if (node.tls?.echConfigList) params.set("ech", node.tls.echConfigList);
+      if (node.tls?.pinnedPeerCertSha256) params.set("pcs", node.tls.pinnedPeerCertSha256);
+      if (node.tls?.verifyPeerCertByName) params.set("vcn", node.tls.verifyPeerCertByName);
       if (node.tls?.insecure) params.set("insecure", "1");
       if (node.transport?.transportType) {
         params.set("type", node.transport.transportType);
         if (node.transport.path) params.set("path", node.transport.path);
         if (node.transport.host) params.set("host", node.transport.host);
+        if (node.transport.serviceName) params.set("serviceName", node.transport.serviceName);
+        if (node.transport.mode) params.set("mode", node.transport.mode);
+        if (node.transport.extra) params.set("extra", node.transport.extra);
       }
       const q = params.toString();
       return `trojan://${encodeURIComponent(node.password ?? "")}@${host}:${node.port}${q ? `?${q}` : ""}${frag}`;

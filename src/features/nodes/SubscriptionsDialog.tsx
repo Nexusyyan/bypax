@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
   AlertCircle,
   Check,
@@ -17,6 +17,7 @@ import { normalizeSubGroupMode } from "../../utils/nodeGrouping";
 
 interface SubscriptionsDialogProps {
   open: boolean;
+  initialSubId?: string | null;
   dict: Dict;
   subscriptions: SubscriptionGroup[];
   subscriptionUndos: SubscriptionUndoInfo[];
@@ -74,6 +75,7 @@ function groupByLabel(mode: NodeSubGroupMode, dict: Dict): string {
 
 export function SubscriptionsDialog({
   open,
+  initialSubId = null,
   dict,
   subscriptions,
   subscriptionUndos,
@@ -120,6 +122,21 @@ export function SubscriptionsDialog({
     setEditGroupRule(sub.groupRule ?? "");
     setEditError(null);
   };
+
+  // Focus directly into the clicked subscription's Edit Card when opened from a tab
+  useEffect(() => {
+    if (!open) return;
+    if (initialSubId) {
+      const target = subscriptions.find((s) => s.id === initialSubId);
+      if (target) {
+        startEdit(target);
+        return;
+      }
+    }
+    setEditingId(null);
+    setDeletingId(null);
+    setAddingNew(false);
+  }, [open, initialSubId]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const handleSaveEdit = async (sub: SubscriptionGroup, refreshNow: boolean) => {
     const cleanName = editName.trim();
@@ -210,6 +227,35 @@ export function SubscriptionsDialog({
         </button>
       }
     >
+      {/* Compact Subscription Switcher when editing or browsing multiple subscriptions */}
+      {subscriptions.length > 1 && !addingNew && (
+        <div className="flex flex-wrap items-center gap-1.5 border-b border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-4 py-2 text-[11.5px]">
+          <span className="shrink-0 font-medium text-[var(--text-secondary)]">
+            {dict.nodes.subSwitcherLabel}:
+          </span>
+          {subscriptions.map((s) => {
+            const active = editingId === s.id;
+            return (
+              <button
+                key={s.id}
+                type="button"
+                onClick={() => startEdit(s)}
+                className={`inline-flex items-center gap-1 rounded-[7px] px-2 py-0.5 font-medium transition-colors cursor-pointer ${
+                  active
+                    ? "bg-[var(--accent-primary)] text-[var(--accent-primary-fg)]"
+                    : "border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                }`}
+              >
+                <span className="max-w-[140px] truncate">{s.name}</span>
+                <span className="font-mono text-[10.5px] opacity-75 num-tabular">
+                  {s.nodeCount}
+                </span>
+              </button>
+            );
+          })}
+        </div>
+      )}
+
       {/* Inline Add New Subscription Panel */}
       {addingNew && (
         <div className="space-y-2.5 border-b border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-4 py-3.5 text-[12px]">

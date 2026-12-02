@@ -7,11 +7,10 @@ import {
   Globe,
   Layers,
   Network,
-  Play,
+  Power,
   Server,
   Settings,
   ShieldCheck,
-  Square,
   Waypoints,
 } from "lucide-react";
 import type { Dict } from "../i18n";
@@ -52,7 +51,9 @@ interface SidebarProps {
   mixedPort: number;
   coreInfo: CoreInfo;
   coreBusy: boolean;
-  onToggleCore: () => void;
+  onToggleProxyPower: () => void;
+  onCopyProxyAddress: () => void;
+  onOpenTakeoverPopover: () => void;
 }
 
 type SidebarMode = "full" | "compact" | "rail";
@@ -97,7 +98,9 @@ export function Sidebar({
   mixedPort,
   coreInfo,
   coreBusy,
-  onToggleCore,
+  onToggleProxyPower,
+  onCopyProxyAddress,
+  onOpenTakeoverPopover,
 }: SidebarProps) {
   const [mode, setMode] = useState<SidebarMode>(computeSidebarMode);
   const isRouter = runtimeKind === "router";
@@ -326,7 +329,7 @@ export function Sidebar({
               }}
             />
           )}
-          {onCheckExitIp && (
+          {isRouter && onCheckExitIp && (
             <button
               type="button"
               onClick={() => onCheckExitIp("active", activeExitName || undefined)}
@@ -340,16 +343,28 @@ export function Sidebar({
           <button
             type="button"
             disabled={coreBusy}
-            onClick={onToggleCore}
-            title={coreInfo.running ? dict.nav.stopCore : dict.nav.startCore}
-            aria-label={coreInfo.running ? dict.nav.stopCore : dict.nav.startCore}
+            onClick={onToggleProxyPower}
+            title={
+              isRouter
+                ? coreInfo.running
+                  ? dict.nav.stopCore
+                  : dict.nav.startCore
+                : coreInfo.running
+                  ? dict.nav.disconnectProxy
+                  : dict.nav.connectProxy
+            }
+            aria-label={
+              isRouter
+                ? coreInfo.running
+                  ? dict.nav.stopCore
+                  : dict.nav.startCore
+                : coreInfo.running
+                  ? dict.nav.disconnectProxy
+                  : dict.nav.connectProxy
+            }
             className={`${coreInfo.running ? "ui-btn-secondary" : "ui-btn-primary"} h-8 w-8 p-0`}
           >
-            {coreInfo.running ? (
-              <Square className="h-3.5 w-3.5" strokeWidth={1.6} />
-            ) : (
-              <Play className="h-3.5 w-3.5" strokeWidth={1.6} />
-            )}
+            <Power className="h-3.5 w-3.5" strokeWidth={1.7} />
           </button>
         </div>
       ) : (
@@ -363,7 +378,7 @@ export function Sidebar({
               {dict.nav.mainNodeLabel}
             </span>
             <div className="flex items-center gap-1">
-              {onCheckExitIp && (
+              {isRouter && onCheckExitIp && (
                 <button
                   type="button"
                   onClick={() => onCheckExitIp("active", activeExitName || undefined)}
@@ -374,9 +389,14 @@ export function Sidebar({
                   <Globe className="h-3 w-3" strokeWidth={1.6} />
                 </button>
               )}
-              <span className="font-mono num-tabular text-[var(--text-secondary)]">
+              <button
+                type="button"
+                onClick={onCopyProxyAddress}
+                title={dict.nav.copyLocalPort}
+                className="rounded-[5px] px-1 py-0.5 font-mono num-tabular text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] cursor-pointer"
+              >
                 :{mixedPort}
-              </span>
+              </button>
             </div>
           </div>
 
@@ -456,31 +476,39 @@ export function Sidebar({
             </div>
           )}
 
-          {/* One-Line Takeover Summary (shared format with Tray & TitleBar) */}
-          <div
-            className="truncate rounded-[8px] border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2 py-1 text-[11px] text-[var(--text-secondary)]"
-            title={takeoverSummary}
-          >
-            {takeoverSummary}
-          </div>
+          {/* One-Line Takeover Summary (clickable to open TitleBar Takeover Popover on desktop) */}
+          {isRouter ? (
+            <div
+              className="truncate rounded-[8px] border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2 py-1 text-[11px] text-[var(--text-secondary)]"
+              title={takeoverSummary}
+            >
+              {takeoverSummary}
+            </div>
+          ) : (
+            <button
+              type="button"
+              onClick={onOpenTakeoverPopover}
+              className="w-full truncate rounded-[8px] border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2 py-1 text-left text-[11px] text-[var(--text-secondary)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--text-primary)] cursor-pointer"
+              title={`${takeoverSummary} (${dict.nav.openTakeoverMenu})`}
+            >
+              {takeoverSummary}
+            </button>
+          )}
 
           <button
             type="button"
             disabled={coreBusy}
-            onClick={onToggleCore}
+            onClick={onToggleProxyPower}
             className={`w-full ${coreInfo.running ? "ui-btn-secondary" : "ui-btn-primary"} h-7 text-[12px]`}
           >
-            {coreInfo.running ? (
-              <>
-                <Square className="h-3 w-3" strokeWidth={1.6} />
-                {dict.nav.stopCore}
-              </>
-            ) : (
-              <>
-                <Play className="h-3 w-3" strokeWidth={1.6} />
-                {dict.nav.startCore}
-              </>
-            )}
+            <Power className="h-3 w-3" strokeWidth={1.7} />
+            {isRouter
+              ? coreInfo.running
+                ? dict.nav.stopCore
+                : dict.nav.startCore
+              : coreInfo.running
+                ? dict.nav.disconnectProxy
+                : dict.nav.connectProxy}
           </button>
 
           {!isRouter && (

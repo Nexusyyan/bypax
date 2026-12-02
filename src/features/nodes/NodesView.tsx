@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import {
   AlertCircle,
@@ -8,8 +8,10 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
+  ChevronUp,
   ChevronsDownUp,
   ChevronsUpDown,
+  Columns3,
   Copy,
   Download,
   FolderOpen,
@@ -18,24 +20,30 @@ import {
   GripVertical,
   Layers,
   Link2,
+  Loader2,
   MoreHorizontal,
   Pencil,
   Plus,
+  RefreshCw,
+  RotateCcw,
   Search,
+  Settings2,
   SlidersHorizontal,
   Split,
   Trash2,
   Waypoints,
+  X,
 } from "lucide-react";
 import { BrandLogo } from "../../components/BrandLogo";
 import { DraggableDialog } from "../../components/DraggableDialog";
-import { NodeLabel, RegionFlag } from "../../components/RegionFlag";
+import { NodeLabel, normalizeIsoCode, parseFlagText, RegionFlag } from "../../components/RegionFlag";
 import { SignalBars } from "../../components/SignalBars";
 import type { Dict } from "../../i18n";
 import type {
   AppProxyRule,
   BatchAssignRoutingPayload,
   CoreInfo,
+  ExitIpInfo,
   ImportSummary,
   InboundPort,
   LatencyProgressEvent,
@@ -49,6 +57,7 @@ import type {
   SubscriptionRefreshPreview,
   SubscriptionUndoInfo,
   SubscriptionUndoResult,
+  XraySidecarInfo,
 } from "../../types";
 import {
   applyGroupOrder,
@@ -62,17 +71,35 @@ import {
 } from "../../utils/nodeGrouping";
 import {
   CHAINS_GROUP_ID,
+  chainRequiresXraySidecar,
   delayColorVar,
   filterAndSortNodesAndChains,
   formatLatency,
-  middleTruncate,
+  formatRelativeCheckedAt,
+  nodeRequiresXraySidecar,
+  nodeXrayMicroTags,
   PROTO_BADGES,
   resolveTargetExit,
   SAMPLE_SHARE_URIS,
   summarizeChainHops,
   type NodeSortMode,
   type NodesListEntry,
+  type SortDirection,
 } from "../../utils/nodes";
+import {
+  buildNodesGridTemplate,
+  clampFixedWidthsToBudget,
+  clearStoredColumnWidths,
+  computeAutoFitAllWidths,
+  computeAutoFitColumnWidth,
+  DEFAULT_NODES_COLUMN_WIDTHS,
+  FIXED_COLUMN_ORDER,
+  readStoredColumnWidths,
+  writeStoredColumnWidths,
+  type AutoFitContext,
+  type FixedNodesColumn,
+  type NodesColumnWidths,
+} from "../../utils/tableColumnFit";
 import { NodeParamForm } from "./NodeParamForm";
 import { NodeRoutingAssignModal } from "./NodeRoutingAssignModal";
 import { SubscriptionPreviewModal } from "./SubscriptionPreviewModal";
@@ -150,6 +177,7 @@ function writeLocalGroupPrefs(prefs: Record<string, StoredGroupPref>) {
 interface NodesViewProps {
   dict: Dict;
   coreInfo: CoreInfo;
+  xrayInfo: XraySidecarInfo;
   nodes: NodeIR[];
   chains: ProxyChain[];
   outboundGroups?: OutboundGroup[];
@@ -160,6 +188,8 @@ interface NodesViewProps {
   extraPorts: InboundPort[];
   mainNodeId?: string | null;
   dnsRemoteDetour: string;
+  exitIpCheckEnabled: boolean;
+  probingExitTargetId: string | null;
   testingLatency: boolean;
   testingChainId: string | null;
   testProgress: LatencyProgressEvent | null;
@@ -174,6 +204,9 @@ interface NodesViewProps {
   onDeleteChain: (id: string) => void;
   onEditChain: (id: string) => void;
   onTestChainDelay: (id: string) => void;
+  onProbeSingleExitIp: (targetId: string) => Promise<void>;
+  onOpenCoreView: () => void;
+  onOpenExitIpSettings: () => void;
   onCopyText: (text: string) => void;
   onRunRealDelayTest: (nodeIds: string[], chainIds?: string[]) => void;
   onImportPayload: (payload: string, groupName: string) => Promise<ImportSummary>;
@@ -198,7 +231,6 @@ interface NodesViewProps {
   ) => Promise<void>;
   onDeleteSubscription: (id: string, deleteNodes?: boolean) => Promise<void>;
   onBatchAssignRouting: (payload: BatchAssignRoutingPayload) => Promise<void>;
-  onCheckExitIp?: (target: string, label?: string) => void;
 }
 
 type VirtualRowItem =
@@ -209,9 +241,29 @@ function compactRuleTag(title: string): string {
   return title.replace(/\s*\((?:Geosite|GeoIP)\)\s*$/i, "").trim();
 }
 
+function formatExitProviderLabel(provider: string, customLabel: string): string {
+  switch (provider) {
+    case "ipwho_is":
+      return "ipwho.is";
+    case "ipapi_is":
+      return "ipapi.is";
+    case "ipinfo_io":
+      return "ipinfo.io";
+    case "ip_api_com":
+      return "ip-api.com";
+    case "cloudflare":
+      return "Cloudflare Trace";
+    case "custom":
+      return customLabel;
+    default:
+      return provider || "ipwho.is";
+  }
+}
+
 export function NodesView({
   dict,
   coreInfo,
+  xrayInfo,
   nodes,
   chains,
   outboundGroups = [],
@@ -222,6 +274,8 @@ export function NodesView({
   extraPorts,
   mainNodeId,
   dnsRemoteDetour,
+  exitIpCheckEnabled,
+  probingExitTargetId,
   testingLatency,
   testingChainId,
   testProgress,
@@ -236,6 +290,9 @@ export function NodesView({
   onDeleteChain,
   onEditChain,
   onTestChainDelay,
+  onProbeSingleExitIp,
+  onOpenCoreView,
+  onOpenExitIpSettings,
   onCopyText,
   onRunRealDelayTest,
   onImportPayload,
@@ -248,11 +305,48 @@ export function NodesView({
   onUpdateSubscription,
   onDeleteSubscription,
   onBatchAssignRouting,
-  onCheckExitIp,
 }: NodesViewProps) {
   const [activeGroup, setActiveGroup] = useState<string>("ALL");
   const [query, setQuery] = useState<string>("");
   const [sortMode, setSortMode] = useState<NodeSortMode>("default");
+  const [sortDirection, setSortDirection] = useState<SortDirection>("asc");
+  const [xrayBannerDismissed, setXrayBannerDismissed] = useState(false);
+
+  // Resizable & auto-fit table column widths state
+  const [colWidths, setColWidths] = useState<NodesColumnWidths>(readStoredColumnWidths);
+  const [resizingCol, setResizingCol] = useState<FixedNodesColumn | "name" | null>(null);
+  const [tableContainerWidth, setTableContainerWidth] = useState<number>(1080);
+  const [scrollbarWidth, setScrollbarWidth] = useState<number>(0);
+  const tableContainerRef = useRef<HTMLDivElement | null>(null);
+  const colWidthsRef = useRef<NodesColumnWidths>(colWidths);
+  colWidthsRef.current = colWidths;
+
+  // Header context menu & Subscription tab context menu & Exit IP details popover state
+  const [headerMenu, setHeaderMenu] = useState<{
+    col: FixedNodesColumn | "name";
+    x: number;
+    y: number;
+  } | null>(null);
+  const headerMenuRef = useRef<HTMLDivElement | null>(null);
+
+  const [subTabMenu, setSubTabMenu] = useState<{
+    sub: SubscriptionGroup;
+    x: number;
+    y: number;
+  } | null>(null);
+  const subTabMenuRef = useRef<HTMLDivElement | null>(null);
+
+  const [exitPopover, setExitPopover] = useState<{
+    targetId: string;
+    remarkIso: string | null;
+    x: number;
+    y: number;
+    placeAbove: boolean;
+  } | null>(null);
+  const exitPopoverRef = useRef<HTMLDivElement | null>(null);
+
+  // Focused subscription edit modal state
+  const [focusedSubId, setFocusedSubId] = useState<string | null>(null);
 
   // Generalized sub-grouping state
   const [localGroupPrefs, setLocalGroupPrefs] = useState<Record<string, StoredGroupPref>>(
@@ -381,18 +475,32 @@ export function NodesView({
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         setContextMenu(null);
+        setHeaderMenu(null);
+        setSubTabMenu(null);
+        setExitPopover(null);
       }
     };
     const onPointer = (e: MouseEvent) => {
-      if (
-        contextMenu &&
-        contextMenuRef.current &&
-        !contextMenuRef.current.contains(e.target as Node)
-      ) {
+      const target = e.target as Node;
+      if (contextMenu && contextMenuRef.current && !contextMenuRef.current.contains(target)) {
         setContextMenu(null);
       }
+      if (headerMenu && headerMenuRef.current && !headerMenuRef.current.contains(target)) {
+        setHeaderMenu(null);
+      }
+      if (subTabMenu && subTabMenuRef.current && !subTabMenuRef.current.contains(target)) {
+        setSubTabMenu(null);
+      }
+      if (exitPopover && exitPopoverRef.current && !exitPopoverRef.current.contains(target)) {
+        setExitPopover(null);
+      }
     };
-    const onWindowBlurOrResize = () => setContextMenu(null);
+    const onWindowBlurOrResize = () => {
+      setContextMenu(null);
+      setHeaderMenu(null);
+      setSubTabMenu(null);
+      setExitPopover(null);
+    };
     window.addEventListener("keydown", onKey);
     window.addEventListener("mousedown", onPointer);
     window.addEventListener("resize", onWindowBlurOrResize);
@@ -403,7 +511,7 @@ export function NodesView({
       window.removeEventListener("resize", onWindowBlurOrResize);
       window.removeEventListener("blur", onWindowBlurOrResize);
     };
-  }, [contextMenu]);
+  }, [contextMenu, headerMenu, subTabMenu, exitPopover]);
 
   const openEntryContextMenuAt = (clientX: number, clientY: number, entry: NodesListEntry) => {
     const menuWidth = 236;
@@ -412,6 +520,9 @@ export function NodesView({
     const x = Math.max(pad, Math.min(clientX, window.innerWidth - menuWidth - pad));
     const y = Math.max(pad, Math.min(clientY, window.innerHeight - menuHeight - pad));
     setHoveredTags(null);
+    setHeaderMenu(null);
+    setSubTabMenu(null);
+    setExitPopover(null);
     setContextMenu({ entry, x, y });
   };
 
@@ -423,15 +534,30 @@ export function NodesView({
 
   const nodeById = useMemo(() => new Map(nodes.map((n) => [n.id, n])), [nodes]);
 
-  const nodeGroupNames = useMemo(
-    () => Array.from(new Set(nodes.map((n) => n.group))),
-    [nodes],
-  );
+  const subByName = useMemo(() => {
+    const map = new Map<string, SubscriptionGroup>();
+    for (const s of subscriptions) {
+      if (!map.has(s.name)) map.set(s.name, s);
+    }
+    return map;
+  }, [subscriptions]);
+
+  // Always include EVERY subscription in the group tab strip (even 0-node or failed-sync ones)
+  const nodeGroupNames = useMemo(() => {
+    const names = new Set<string>();
+    for (const s of subscriptions) {
+      if (s.name) names.add(s.name);
+    }
+    for (const n of nodes) {
+      if (n.group) names.add(n.group);
+    }
+    return Array.from(names);
+  }, [nodes, subscriptions]);
 
   // Persisted drag-to-reorder state for subscription/group tabs on the Nodes bar
   const [groupOrder, setGroupOrder] = useState<string[]>(readStoredGroupOrder);
   const [activeTabDrag, setActiveTabDrag] = useState<TabDragVisual | null>(null);
-  const groupTabRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
+  const groupTabRefs = useRef<Map<string, HTMLElement>>(new Map());
   const didTabDragRef = useRef(false);
   const tabDragCleanupRef = useRef<(() => void) | null>(null);
 
@@ -456,7 +582,7 @@ export function NodesView({
   }, []);
 
   const handleGroupTabPointerDown = (
-    e: React.PointerEvent<HTMLButtonElement>,
+    e: React.PointerEvent<HTMLElement>,
     groupName: string,
     count: number,
     isActive: boolean,
@@ -620,7 +746,14 @@ export function NodesView({
     window.addEventListener("keydown", onKeyDown);
   };
 
-  const handleGroupTabKeyDown = (e: React.KeyboardEvent<HTMLButtonElement>, groupName: string) => {
+  const handleGroupTabKeyDown = (e: React.KeyboardEvent<HTMLElement>, groupName: string) => {
+    if (e.key === "Enter" || e.key === " ") {
+      if ((e.target as HTMLElement).tagName !== "BUTTON") {
+        e.preventDefault();
+        setActiveGroup(groupName);
+      }
+      return;
+    }
     if (!e.altKey || (e.key !== "ArrowLeft" && e.key !== "ArrowRight")) return;
     if (orderedNodeGroupNames.length < 2) return;
     e.preventDefault();
@@ -658,8 +791,16 @@ export function NodesView({
   }, [activeGroup, groups]);
 
   const visibleEntries = useMemo(
-    () => filterAndSortNodesAndChains(nodes, chains, activeGroup, query, sortMode),
-    [nodes, chains, activeGroup, query, sortMode],
+    () =>
+      filterAndSortNodesAndChains(
+        nodes,
+        chains,
+        activeGroup,
+        query,
+        sortMode,
+        sortDirection,
+      ),
+    [nodes, chains, activeGroup, query, sortMode, sortDirection],
   );
 
   const regionNames = dict.routing.regions as Record<string, string>;
@@ -778,10 +919,247 @@ export function NodesView({
     virtualizer.measure();
   }, [flatRows, virtualizer]);
 
+  // Observe table container width (zero-overflow budget) & scroll viewport gutter (pixel-exact alignment)
+  useEffect(() => {
+    const containerEl = tableContainerRef.current;
+    const scrollEl = scrollRef.current;
+    const syncMeasurements = () => {
+      if (containerEl) {
+        const w = Math.floor(containerEl.clientWidth);
+        if (w > 0) setTableContainerWidth(w);
+      }
+      if (scrollEl) {
+        const gutter = Math.max(0, Math.round(scrollEl.offsetWidth - scrollEl.clientWidth));
+        setScrollbarWidth(gutter);
+      } else {
+        setScrollbarWidth(0);
+      }
+    };
+    syncMeasurements();
+
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(syncMeasurements);
+    if (containerEl) observer.observe(containerEl);
+    if (scrollEl) observer.observe(scrollEl);
+    return () => observer.disconnect();
+  }, [flatRows.length, visibleEntries.length]);
+
+  const effectiveColWidths = useMemo(
+    () =>
+      clampFixedWidthsToBudget(colWidths, tableContainerWidth, {
+        paddingX: tableContainerWidth >= 1024 ? 40 : 32,
+        scrollbarWidth,
+      }),
+    [colWidths, tableContainerWidth, scrollbarWidth],
+  );
+
+  const nodesGridColsValue = useMemo(
+    () =>
+      buildNodesGridTemplate(effectiveColWidths, tableContainerWidth, {
+        paddingX: tableContainerWidth >= 1024 ? 40 : 32,
+        scrollbarWidth,
+      }),
+    [effectiveColWidths, tableContainerWidth, scrollbarWidth],
+  );
+
+  const hasCustomColWidths = useMemo(
+    () =>
+      FIXED_COLUMN_ORDER.some((col) => colWidths[col] !== DEFAULT_NODES_COLUMN_WIDTHS[col]),
+    [colWidths],
+  );
+
+  const autoFitContext = useMemo<AutoFitContext>(
+    () => ({
+      headers: {
+        proto: dict.nodes.colProto,
+        server: dict.nodes.colServer,
+        rules: dict.nodes.colRules,
+        exit: dict.nodes.colExit,
+        delay: dict.nodes.colReal,
+        actions: dict.nodes.colAction,
+      },
+      nodeById,
+      ruleUsageMap,
+      xrayInstalled: xrayInfo.installed,
+      needsXrayLabel: dict.nodes.needsXrayChip,
+      activeBtnLabel: dict.nodes.actActive,
+      useBtnLabel: dict.nodes.actUse,
+    }),
+    [dict.nodes, nodeById, ruleUsageMap, xrayInfo.installed],
+  );
+
+  const handleAutoFitSingleColumn = useCallback(
+    (col: FixedNodesColumn) => {
+      const measured = computeAutoFitColumnWidth(col, visibleEntries, autoFitContext);
+      const next = clampFixedWidthsToBudget(
+        { ...colWidthsRef.current, [col]: measured },
+        tableContainerWidth,
+        {
+          paddingX: tableContainerWidth >= 1024 ? 40 : 32,
+          scrollbarWidth,
+          priorityCol: col,
+        },
+      );
+      setColWidths(next);
+      writeStoredColumnWidths(next);
+    },
+    [autoFitContext, scrollbarWidth, tableContainerWidth, visibleEntries],
+  );
+
+  const handleAutoFitAllColumns = useCallback(() => {
+    const next = computeAutoFitAllWidths(visibleEntries, autoFitContext, tableContainerWidth, {
+      paddingX: tableContainerWidth >= 1024 ? 40 : 32,
+      scrollbarWidth,
+    });
+    setColWidths(next);
+    writeStoredColumnWidths(next);
+  }, [autoFitContext, scrollbarWidth, tableContainerWidth, visibleEntries]);
+
+  const handleResetColumnWidths = useCallback(() => {
+    const defaults = { ...DEFAULT_NODES_COLUMN_WIDTHS };
+    setColWidths(defaults);
+    clearStoredColumnWidths();
+  }, []);
+
+  const startColumnResize = (
+    e: React.PointerEvent<HTMLDivElement>,
+    col: FixedNodesColumn | "name",
+  ) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    e.stopPropagation();
+
+    const startX = e.clientX;
+    const startWidths = { ...effectiveColWidths };
+    const pointerId = e.pointerId;
+    const prevCursor = document.body.style.cursor;
+    const prevSelect = document.body.style.userSelect;
+    document.body.style.cursor = "col-resize";
+    document.body.style.userSelect = "none";
+    setResizingCol(col);
+
+    const onMove = (ev: PointerEvent) => {
+      if (ev.pointerId !== pointerId) return;
+      const dx = ev.clientX - startX;
+      const padX = tableContainerWidth >= 1024 ? 40 : 32;
+      if (col === "name") {
+        const nextProto = startWidths.proto - dx;
+        const clamped = clampFixedWidthsToBudget(
+          { ...startWidths, proto: nextProto },
+          tableContainerWidth,
+          { paddingX: padX, scrollbarWidth, priorityCol: "proto" },
+        );
+        setColWidths(clamped);
+      } else {
+        const nextWidth = startWidths[col] + dx;
+        const clamped = clampFixedWidthsToBudget(
+          { ...startWidths, [col]: nextWidth },
+          tableContainerWidth,
+          { paddingX: padX, scrollbarWidth, priorityCol: col },
+        );
+        setColWidths(clamped);
+      }
+    };
+
+    const onUp = (ev: PointerEvent) => {
+      if (ev.pointerId !== pointerId) return;
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onUp);
+      document.body.style.cursor = prevCursor;
+      document.body.style.userSelect = prevSelect;
+      setResizingCol(null);
+      writeStoredColumnWidths(colWidthsRef.current);
+    };
+
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onUp);
+  };
+
+  const openHeaderContextMenu = (e: React.MouseEvent, col: FixedNodesColumn | "name") => {
+    e.preventDefault();
+    e.stopPropagation();
+    const menuWidth = 224;
+    const menuHeight = 132;
+    const pad = 10;
+    const x = Math.max(pad, Math.min(e.clientX, window.innerWidth - menuWidth - pad));
+    const y = Math.max(pad, Math.min(e.clientY, window.innerHeight - menuHeight - pad));
+    setContextMenu(null);
+    setSubTabMenu(null);
+    setExitPopover(null);
+    setHeaderMenu({ col, x, y });
+  };
+
+  const openExitDetailsPopover = (
+    e: React.MouseEvent<HTMLElement>,
+    targetId: string,
+    remarkIso: string | null,
+  ) => {
+    e.stopPropagation();
+    if (exitPopover?.targetId === targetId) {
+      setExitPopover(null);
+      return;
+    }
+    const rect = e.currentTarget.getBoundingClientRect();
+    const popW = 292;
+    const popH = 264;
+    const pad = 12;
+    const x = Math.max(pad, Math.min(rect.left + rect.width / 2 - popW / 2, window.innerWidth - popW - pad));
+    const placeAbove = rect.bottom + popH + pad > window.innerHeight && rect.top - popH - pad > 0;
+    const y = placeAbove ? rect.top - 6 : rect.bottom + 6;
+    setContextMenu(null);
+    setHeaderMenu(null);
+    setSubTabMenu(null);
+    setExitPopover({ targetId, remarkIso, x, y, placeAbove });
+  };
+
   const cycleSort = () => {
+    setSortDirection("asc");
     setSortMode((prev) =>
       prev === "default" ? "delay" : prev === "delay" ? "name" : "default",
     );
+  };
+
+  const toggleHeaderSort = (col: "name" | "delay") => {
+    if (sortMode === col) {
+      if (sortDirection === "asc") {
+        setSortDirection("desc");
+      } else {
+        setSortMode("default");
+        setSortDirection("asc");
+      }
+    } else {
+      setSortMode(col);
+      setSortDirection("asc");
+    }
+  };
+
+  const hasXrayNodes = useMemo(
+    () => nodes.some((n) => nodeRequiresXraySidecar(n)),
+    [nodes],
+  );
+
+  const activeExitPopoverTarget = useMemo<{
+    targetId: string;
+    name: string;
+    exitIp: ExitIpInfo;
+  } | null>(() => {
+    if (!exitPopover) return null;
+    if (exitPopover.targetId.startsWith("chain:")) {
+      const chainId = exitPopover.targetId.slice("chain:".length);
+      const chain = chains.find((c) => c.id === chainId);
+      if (!chain?.exitIp) return null;
+      return { targetId: exitPopover.targetId, name: chain.name, exitIp: chain.exitIp };
+    }
+    const node = nodeById.get(exitPopover.targetId);
+    if (!node?.exitIp) return null;
+    return { targetId: node.id, name: node.remark, exitIp: node.exitIp };
+  }, [chains, exitPopover, nodeById]);
+
+  const openSubEditCard = (subId: string) => {
+    setFocusedSubId(subId);
+    setShowSubs(true);
   };
 
   const sortLabel =
@@ -996,10 +1374,11 @@ export function NodesView({
   const latestDelayMs = testProgress?.latest?.delayMs ?? null;
   const isAnyTesting = testingLatency || testingChainId !== null;
   const hasAnyItems = nodes.length > 0 || chains.length > 0;
+  const showToolbarStrip = hasAnyItems || subscriptions.length > 0;
 
   return (
     <section className="flex min-h-0 flex-1 flex-col overflow-hidden">
-      {/* Unified Single-Row 40px Page Header */}
+      {/* Unified Single-Row 40px Page Header -- Strictly 2 Buttons */}
       <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--border-hairline)] px-4 py-2.5 lg:px-5">
         <h1 className="text-[18px] font-semibold tracking-[-0.015em] text-[var(--text-primary)]">
           {dict.nodes.title}
@@ -1019,44 +1398,6 @@ export function NodesView({
             {dict.nodes.realDelay}
           </button>
 
-          {onCheckExitIp && (
-            <button
-              type="button"
-              onClick={() => onCheckExitIp("active")}
-              className="ui-btn-secondary h-8"
-              title={dict.exitIp.btnCheckMain}
-            >
-              <Globe className="h-3.5 w-3.5 text-[var(--text-secondary)]" strokeWidth={1.5} />
-              <span>{dict.exitIp.btnCheck}</span>
-            </button>
-          )}
-
-          <button
-            type="button"
-            onClick={() => setShowSubs(true)}
-            className="ui-btn-secondary h-8"
-          >
-            <Link2 className="h-3.5 w-3.5 text-[var(--text-secondary)]" strokeWidth={1.5} />
-            <span>{dict.nodes.subsBtn}</span>
-            {subscriptions.length > 0 && (
-              <span className="font-mono text-[11.5px] text-[var(--text-secondary)] num-tabular">
-                {subscriptions.length}
-              </span>
-            )}
-          </button>
-
-          <button
-            type="button"
-            onClick={() => openImportModal("manual")}
-            className="ui-btn-secondary h-8"
-          >
-            <SlidersHorizontal
-              className="h-3.5 w-3.5 text-[var(--text-secondary)]"
-              strokeWidth={1.5}
-            />
-            <span className="hidden sm:inline">{dict.nodes.manualAddQuick}</span>
-          </button>
-
           <button
             type="button"
             onClick={() => openImportModal("paste")}
@@ -1064,21 +1405,25 @@ export function NodesView({
           >
             <Plus
               className={`h-3.5 w-3.5 ${!hasAnyItems ? "" : "text-[var(--text-secondary)]"}`}
-              strokeWidth={1.5}
+              strokeWidth={1.6}
             />
             {dict.nodes.importBtn}
           </button>
         </div>
       </div>
 
-      {/* Group Tabs + Search + Generalized Sub-Grouping + Sort Bar */}
-      {hasAnyItems && (
+      {/* Group Tabs (with Inline Subscription Micro-Controls) + Search + Grouping + Sort + Column Fit */}
+      {showToolbarStrip && (
         <div className="shrink-0 space-y-2 border-b border-[var(--border-hairline)] px-4 py-2 lg:px-5">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex min-w-0 flex-wrap items-center gap-1.5" role="tablist">
               {groups.map((g) => {
                 const active = activeGroup === g;
                 const isChainsGroup = g === CHAINS_GROUP_ID;
+                const linkedSub =
+                  g !== "ALL" && !isChainsGroup ? subByName.get(g) ?? null : null;
+                const isSubRefreshing = Boolean(linkedSub && refreshingSubId === linkedSub.id);
+                const isSubFailed = Boolean(linkedSub && failedSubIds.has(linkedSub.id));
                 const isReorderable =
                   g !== "ALL" && !isChainsGroup && orderedNodeGroupNames.length > 1;
                 const isDraggingThis = activeTabDrag?.group === g;
@@ -1094,6 +1439,130 @@ export function NodesView({
                     : isChainsGroup
                       ? dict.nodes.groupChains
                       : g;
+
+                if (linkedSub) {
+                  return (
+                    <div
+                      key={g}
+                      ref={(el) => {
+                        if (el) groupTabRefs.current.set(g, el);
+                        else groupTabRefs.current.delete(g);
+                      }}
+                      role="tab"
+                      tabIndex={0}
+                      aria-selected={active}
+                      data-group-tab={g}
+                      title={isReorderable ? dict.nodes.dragGroupTabHint : linkedSub.url}
+                      onPointerDown={
+                        isReorderable
+                          ? (e) => {
+                              if ((e.target as HTMLElement).closest("button")) return;
+                              handleGroupTabPointerDown(e, g, count, active);
+                            }
+                          : undefined
+                      }
+                      onKeyDown={(e) => handleGroupTabKeyDown(e, g)}
+                      onContextMenu={(e) => {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        const pad = 10;
+                        const x = Math.max(pad, Math.min(e.clientX, window.innerWidth - 210 - pad));
+                        const y = Math.max(pad, Math.min(e.clientY, window.innerHeight - 130 - pad));
+                        setContextMenu(null);
+                        setHeaderMenu(null);
+                        setExitPopover(null);
+                        setSubTabMenu({ sub: linkedSub, x, y });
+                      }}
+                      onClick={() => {
+                        if (didTabDragRef.current) return;
+                        setActiveGroup(g);
+                      }}
+                      className={`group inline-flex select-none items-center gap-1 rounded-[9px] px-2.5 py-1 text-[12px] font-medium transition-colors ${
+                        isDraggingThis
+                          ? "border border-dashed border-[var(--accent-focus)] bg-[var(--bg-subtle)] text-transparent opacity-55 cursor-grabbing"
+                          : active
+                            ? `bg-[var(--accent-primary)] text-[var(--accent-primary-fg)] ${isReorderable ? "cursor-grab active:cursor-grabbing" : "cursor-pointer"}`
+                            : `border border-[var(--border-hairline)] bg-[var(--bg-subtle)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] ${isReorderable ? "cursor-grab active:cursor-grabbing" : "cursor-pointer"}`
+                      }`}
+                    >
+                      {isReorderable && (
+                        <GripVertical
+                          className={`-ml-1 h-3 w-3 shrink-0 transition-opacity ${
+                            isDraggingThis
+                              ? "opacity-0"
+                              : active
+                                ? "opacity-45 group-hover:opacity-85"
+                                : "opacity-35 group-hover:opacity-75"
+                          }`}
+                          strokeWidth={1.6}
+                        />
+                      )}
+                      <Link2
+                        className="h-3 w-3 shrink-0 opacity-75"
+                        strokeWidth={1.6}
+                        aria-hidden="true"
+                      />
+                      <span>{label}</span>
+                      <span className="font-mono text-[11.5px] opacity-75 num-tabular">
+                        {count}
+                      </span>
+                      {isSubFailed && (
+                        <span
+                          aria-hidden="true"
+                          className="h-1.5 w-1.5 shrink-0 rounded-full"
+                          style={{ backgroundColor: "var(--danger-dot)" }}
+                        />
+                      )}
+                      <span
+                        className={`ml-0.5 inline-flex items-center gap-0.5 transition-opacity ${
+                          active || isSubRefreshing
+                            ? "opacity-100"
+                            : "opacity-0 group-hover:opacity-100 group-focus-within:opacity-100"
+                        }`}
+                      >
+                        <button
+                          type="button"
+                          disabled={isSubRefreshing}
+                          aria-label={dict.nodes.subTabRefreshTooltip}
+                          title={dict.nodes.subTabRefreshTooltip}
+                          onPointerDown={(e) => e.stopPropagation()}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void handleSubRefresh(linkedSub.id);
+                          }}
+                          className={`flex h-5 w-5 items-center justify-center rounded-[5px] transition-colors cursor-pointer disabled:opacity-50 ${
+                            active
+                              ? "hover:bg-[var(--bg-surface)]/15"
+                              : "hover:bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                          }`}
+                        >
+                          <RefreshCw
+                            className={`h-3 w-3 ${isSubRefreshing ? "animate-spin" : ""}`}
+                            strokeWidth={1.7}
+                          />
+                        </button>
+                        <button
+                          type="button"
+                          aria-label={dict.nodes.subTabEditTooltip}
+                          title={dict.nodes.subTabEditTooltip}
+                          onPointerDown={(e) => e.stopPropagation()}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            openSubEditCard(linkedSub.id);
+                          }}
+                          className={`flex h-5 w-5 items-center justify-center rounded-[5px] transition-colors cursor-pointer ${
+                            active
+                              ? "hover:bg-[var(--bg-surface)]/15"
+                              : "hover:bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                          }`}
+                        >
+                          <SlidersHorizontal className="h-3 w-3" strokeWidth={1.7} />
+                        </button>
+                      </span>
+                    </div>
+                  );
+                }
+
                 return (
                   <button
                     key={g}
@@ -1156,6 +1625,7 @@ export function NodesView({
             </div>
 
             <div className="flex flex-wrap items-center gap-1.5">
+              {/* Responsive Search Input -- Zero Placeholder Clipping */}
               <div className="relative">
                 <Search
                   className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-[var(--text-tertiary)]"
@@ -1166,8 +1636,20 @@ export function NodesView({
                   value={query}
                   onChange={(e) => setQuery(e.target.value)}
                   placeholder={dict.nodes.searchPlaceholder}
-                  className="ui-input h-8 w-40 pr-3 pl-8 text-[12px] xl:w-52"
+                  className={`ui-input h-8 w-[220px] sm:w-[244px] xl:w-[268px] pl-8 text-[12px] ${
+                    query ? "pr-7" : "pr-3"
+                  }`}
                 />
+                {query && (
+                  <button
+                    type="button"
+                    aria-label={dict.nodes.clearSearchAria}
+                    onClick={() => setQuery("")}
+                    className="absolute top-1/2 right-1.5 flex h-5 w-5 -translate-y-1/2 items-center justify-center rounded-full text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] cursor-pointer"
+                  >
+                    <X className="h-3 w-3" strokeWidth={1.7} />
+                  </button>
+                )}
               </div>
 
               {/* Generalized Intra-Subscription / Group Dimension Selector */}
@@ -1222,6 +1704,30 @@ export function NodesView({
                 <ArrowUpDown className="h-3 w-3 text-[var(--text-secondary)]" strokeWidth={1.5} />
                 {sortLabel}
               </button>
+
+              {/* Compact Auto-Fit Best Column Width + Reset Controls */}
+              <button
+                type="button"
+                onClick={handleAutoFitAllColumns}
+                title={dict.nodes.autoFitColumns}
+                aria-label={dict.nodes.autoFitColumns}
+                className="ui-btn-secondary h-8 shrink-0 px-2 text-[11.5px] text-[var(--text-secondary)]"
+              >
+                <Columns3 className="h-3.5 w-3.5" strokeWidth={1.5} />
+                <span className="hidden xl:inline">{dict.nodes.autoFitColumns}</span>
+              </button>
+
+              {hasCustomColWidths && (
+                <button
+                  type="button"
+                  onClick={handleResetColumnWidths}
+                  title={dict.nodes.resetColumnWidths}
+                  aria-label={dict.nodes.resetColumnWidths}
+                  className="ui-btn-ghost h-8 w-8 shrink-0 p-0 text-[var(--text-secondary)]"
+                >
+                  <RotateCcw className="h-3.5 w-3.5" strokeWidth={1.5} />
+                </button>
+              )}
             </div>
           </div>
 
@@ -1283,6 +1789,40 @@ export function NodesView({
         </div>
       )}
 
+      {/* Quiet Dismissible Xray Outbound Plugin Guidance Banner */}
+      {!xrayInfo.installed && hasXrayNodes && !xrayBannerDismissed && (
+        <div
+          className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b px-4 py-2 text-[12px] lg:px-5"
+          style={{
+            borderColor: "var(--warning-border)",
+            backgroundColor: "var(--warning-bg)",
+            color: "var(--warning-text)",
+          }}
+        >
+          <span className="inline-flex min-w-0 items-center gap-2">
+            <AlertTriangle className="h-3.5 w-3.5 shrink-0" strokeWidth={1.6} />
+            <span className="truncate">{dict.nodes.xrayMissingBanner}</span>
+          </span>
+          <div className="flex shrink-0 items-center gap-1.5">
+            <button
+              type="button"
+              onClick={onOpenCoreView}
+              className="ui-btn-secondary h-7 px-2.5 text-[11.5px]"
+            >
+              {dict.nodes.xrayMissingInstallBtn}
+            </button>
+            <button
+              type="button"
+              aria-label={dict.recovery.dismiss}
+              onClick={() => setXrayBannerDismissed(true)}
+              className="flex h-6 w-6 items-center justify-center rounded-[6px] hover:opacity-75 cursor-pointer"
+            >
+              <X className="h-3.5 w-3.5" strokeWidth={1.6} />
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Precision Telemetry Progress HUD */}
       {testingLatency && (
         <div className="telemetry-panel shrink-0 space-y-2 border-b border-[var(--border-hairline)] px-4 py-3 text-[12px] lg:px-5">
@@ -1298,6 +1838,12 @@ export function NodesView({
               <span className="rounded-[6px] border border-[var(--border-strong)] bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono text-[11.5px] font-semibold tracking-wider text-[var(--text-primary)]">
                 {modeTag}
               </span>
+              {exitIpCheckEnabled && (
+                <span className="inline-flex items-center gap-1 rounded-[6px] border border-[var(--border-hairline)] bg-[var(--accent-soft)] px-1.5 py-0.5 text-[11px] font-medium text-[var(--accent-focus)]">
+                  <Globe className="h-3 w-3" strokeWidth={1.6} />
+                  {dict.nodes.testingWithExitIp}
+                </span>
+              )}
             </div>
             <div className="flex items-center gap-3 font-mono text-[11px] num-tabular">
               <span style={{ color: "var(--success-text)" }}>
@@ -1427,15 +1973,209 @@ export function NodesView({
           </div>
         )
       ) : (
-        <div className="nodes-table-container flex min-h-0 flex-1 flex-col overflow-hidden">
-          {/* Header */}
-          <div className="nodes-grid shrink-0 border-b border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-4 py-2 text-center text-[11.5px] font-medium text-[var(--text-secondary)] lg:px-5">
-            <div className="text-center">{dict.nodes.colName}</div>
-            <div className="nodes-col-proto text-center">{dict.nodes.colProto}</div>
-            <div className="nodes-col-server text-center">{dict.nodes.colServer}</div>
-            <div className="nodes-col-rules text-center">{dict.nodes.colRules}</div>
-            <div className="text-center">{dict.nodes.colReal}</div>
-            <div className="nodes-col-actions text-center">{dict.nodes.colAction}</div>
+        <div
+          ref={tableContainerRef}
+          style={{ ["--nodes-grid-cols" as string]: nodesGridColsValue }}
+          className="nodes-table-container flex min-h-0 flex-1 flex-col overflow-hidden"
+        >
+          {/* Header (scrollbar-gutter synced for pixel-exact right-edge alignment) */}
+          <div
+            className="shrink-0 border-b border-[var(--border-hairline)] bg-[var(--bg-canvas)]"
+            style={{ paddingRight: `${scrollbarWidth}px` }}
+          >
+            <div
+              role="row"
+              className="nodes-grid px-4 py-2 text-[11.5px] font-medium text-[var(--text-secondary)] select-none lg:px-5"
+            >
+              {/* Col 1: Node Name (Left-aligned, Clickable Sort) */}
+              <div
+                role="columnheader"
+                aria-sort={
+                  sortMode === "name"
+                    ? sortDirection === "asc"
+                      ? "ascending"
+                      : "descending"
+                    : undefined
+                }
+                onContextMenu={(e) => openHeaderContextMenu(e, "name")}
+                className="relative flex min-w-0 items-center pr-1"
+              >
+                <button
+                  type="button"
+                  onClick={() => toggleHeaderSort("name")}
+                  className="inline-flex min-w-0 items-center gap-1 rounded-[5px] py-0.5 text-left transition-colors hover:text-[var(--text-primary)] cursor-pointer"
+                >
+                  <span className="truncate">{dict.nodes.colName}</span>
+                  {sortMode === "name" &&
+                    (sortDirection === "asc" ? (
+                      <ChevronUp
+                        aria-hidden="true"
+                        className="h-3 w-3 shrink-0 text-[var(--accent-focus)]"
+                        strokeWidth={1.8}
+                      />
+                    ) : (
+                      <ChevronDown
+                        aria-hidden="true"
+                        className="h-3 w-3 shrink-0 text-[var(--accent-focus)]"
+                        strokeWidth={1.8}
+                      />
+                    ))}
+                </button>
+                <div
+                  role="separator"
+                  aria-orientation="vertical"
+                  title={dict.nodes.resizeColumnHint}
+                  data-resizing={resizingCol === "name" ? "true" : undefined}
+                  onPointerDown={(e) => startColumnResize(e, "name")}
+                  onDoubleClick={(e) => {
+                    e.stopPropagation();
+                    handleAutoFitSingleColumn("proto");
+                  }}
+                  className="nodes-col-resizer"
+                />
+              </div>
+
+              {/* Col 2: Protocol (Left-aligned) */}
+              <div
+                role="columnheader"
+                onContextMenu={(e) => openHeaderContextMenu(e, "proto")}
+                className="nodes-col-proto relative flex min-w-0 items-center pr-1"
+              >
+                <span className="truncate">{dict.nodes.colProto}</span>
+                <div
+                  role="separator"
+                  aria-orientation="vertical"
+                  title={dict.nodes.resizeColumnHint}
+                  data-resizing={resizingCol === "proto" ? "true" : undefined}
+                  onPointerDown={(e) => startColumnResize(e, "proto")}
+                  onDoubleClick={(e) => {
+                    e.stopPropagation();
+                    handleAutoFitSingleColumn("proto");
+                  }}
+                  className="nodes-col-resizer"
+                />
+              </div>
+
+              {/* Col 3: Address (Left-aligned) */}
+              <div
+                role="columnheader"
+                onContextMenu={(e) => openHeaderContextMenu(e, "server")}
+                className="nodes-col-server relative flex min-w-0 items-center pr-1"
+              >
+                <span className="truncate">{dict.nodes.colServer}</span>
+                <div
+                  role="separator"
+                  aria-orientation="vertical"
+                  title={dict.nodes.resizeColumnHint}
+                  data-resizing={resizingCol === "server" ? "true" : undefined}
+                  onPointerDown={(e) => startColumnResize(e, "server")}
+                  onDoubleClick={(e) => {
+                    e.stopPropagation();
+                    handleAutoFitSingleColumn("server");
+                  }}
+                  className="nodes-col-resizer"
+                />
+              </div>
+
+              {/* Col 4: Rule Refs (Left-aligned) */}
+              <div
+                role="columnheader"
+                onContextMenu={(e) => openHeaderContextMenu(e, "rules")}
+                className="nodes-col-rules relative flex min-w-0 items-center pr-1"
+              >
+                <span className="truncate">{dict.nodes.colRules}</span>
+                <div
+                  role="separator"
+                  aria-orientation="vertical"
+                  title={dict.nodes.resizeColumnHint}
+                  data-resizing={resizingCol === "rules" ? "true" : undefined}
+                  onPointerDown={(e) => startColumnResize(e, "rules")}
+                  onDoubleClick={(e) => {
+                    e.stopPropagation();
+                    handleAutoFitSingleColumn("rules");
+                  }}
+                  className="nodes-col-resizer"
+                />
+              </div>
+
+              {/* Col 5: Verified Exit Region (Left-aligned) */}
+              <div
+                role="columnheader"
+                onContextMenu={(e) => openHeaderContextMenu(e, "exit")}
+                className="nodes-col-exit relative flex min-w-0 items-center pr-1"
+              >
+                <span className="truncate">{dict.nodes.colExit}</span>
+                <div
+                  role="separator"
+                  aria-orientation="vertical"
+                  title={dict.nodes.resizeColumnHint}
+                  data-resizing={resizingCol === "exit" ? "true" : undefined}
+                  onPointerDown={(e) => startColumnResize(e, "exit")}
+                  onDoubleClick={(e) => {
+                    e.stopPropagation();
+                    handleAutoFitSingleColumn("exit");
+                  }}
+                  className="nodes-col-resizer"
+                />
+              </div>
+
+              {/* Col 6: Latency (Right-aligned, Clickable Sort) */}
+              <div
+                role="columnheader"
+                aria-sort={
+                  sortMode === "delay"
+                    ? sortDirection === "asc"
+                      ? "ascending"
+                      : "descending"
+                    : undefined
+                }
+                onContextMenu={(e) => openHeaderContextMenu(e, "delay")}
+                className="relative flex min-w-0 items-center justify-end"
+              >
+                <button
+                  type="button"
+                  onClick={() => toggleHeaderSort("delay")}
+                  className="inline-flex min-w-0 items-center justify-end gap-1 rounded-[5px] py-0.5 text-right transition-colors hover:text-[var(--text-primary)] cursor-pointer"
+                >
+                  {sortMode === "delay" &&
+                    (sortDirection === "asc" ? (
+                      <ChevronUp
+                        aria-hidden="true"
+                        className="h-3 w-3 shrink-0 text-[var(--accent-focus)]"
+                        strokeWidth={1.8}
+                      />
+                    ) : (
+                      <ChevronDown
+                        aria-hidden="true"
+                        className="h-3 w-3 shrink-0 text-[var(--accent-focus)]"
+                        strokeWidth={1.8}
+                      />
+                    ))}
+                  <span className="truncate">{dict.nodes.colReal}</span>
+                </button>
+                <div
+                  role="separator"
+                  aria-orientation="vertical"
+                  title={dict.nodes.resizeColumnHint}
+                  data-resizing={resizingCol === "delay" ? "true" : undefined}
+                  onPointerDown={(e) => startColumnResize(e, "delay")}
+                  onDoubleClick={(e) => {
+                    e.stopPropagation();
+                    handleAutoFitSingleColumn("delay");
+                  }}
+                  className="nodes-col-resizer"
+                />
+              </div>
+
+              {/* Col 7: Actions (Right-aligned) */}
+              <div
+                role="columnheader"
+                onContextMenu={(e) => openHeaderContextMenu(e, "actions")}
+                className="nodes-col-actions relative justify-end text-right"
+              >
+                <span className="truncate">{dict.nodes.colAction}</span>
+              </div>
+            </div>
           </div>
 
           {/* Virtualized Rows */}
@@ -1447,6 +2187,9 @@ export function NodesView({
             onScroll={() => {
               if (hoveredTags) setHoveredTags(null);
               if (contextMenu) setContextMenu(null);
+              if (headerMenu) setHeaderMenu(null);
+              if (subTabMenu) setSubTabMenu(null);
+              if (exitPopover) setExitPopover(null);
             }}
             className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden outline-none"
           >
@@ -1542,6 +2285,14 @@ export function NodesView({
                   const isTestingThisChain = testingChainId === chain.id;
                   const summary = summarizeChainHops(chain, nodeById);
                   const hopBadge = `${chain.hops.length}H`;
+                  const chainNeedsXray = chainRequiresXraySidecar(chain, nodeById);
+                  const chainExit = chain.exitIp;
+                  const chainRemarkIso = normalizeIsoCode(summary.exitRegion);
+                  const chainVerifiedIso = normalizeIsoCode(chainExit?.countryCode);
+                  const chainExitMismatch = Boolean(
+                    chainRemarkIso && chainVerifiedIso && chainRemarkIso !== chainVerifiedIso,
+                  );
+                  const isProbingChainExit = probingExitTargetId === targetId;
 
                   return (
                     <div
@@ -1621,14 +2372,40 @@ export function NodesView({
                         </div>
                       </div>
 
-                      <div className="nodes-col-proto">
-                        <span className="inline-flex items-center gap-1 rounded-[6px] border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-1.5 py-0.5 font-mono text-[11.5px] font-medium text-[var(--text-primary)] num-tabular">
+                      <div className="nodes-col-proto flex min-w-0 items-center gap-1 overflow-hidden">
+                        <span className="inline-flex shrink-0 items-center gap-1 rounded-[6px] border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-1.5 py-0.5 font-mono text-[11.5px] font-medium text-[var(--text-primary)] num-tabular">
                           <Waypoints
                             className="h-2.5 w-2.5 shrink-0 text-[var(--accent-focus)]"
                             strokeWidth={1.7}
                           />
                           {hopBadge}
                         </span>
+                        {chainNeedsXray &&
+                          (!xrayInfo.installed ? (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onOpenCoreView();
+                              }}
+                              title={dict.chains.warnXrayMissing}
+                              className="inline-flex shrink-0 items-center whitespace-nowrap rounded-[5px] border px-1.5 py-0.5 text-[10px] font-medium cursor-pointer"
+                              style={{
+                                borderColor: "var(--warning-border)",
+                                backgroundColor: "var(--warning-bg)",
+                                color: "var(--warning-text)",
+                              }}
+                            >
+                              {dict.nodes.needsXrayChip}
+                            </button>
+                          ) : (
+                            <span
+                              title={dict.chains.xrayBridgeBadge}
+                              className="inline-flex shrink-0 items-center rounded-[5px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1 py-0.5 font-mono text-[10px] text-[var(--text-secondary)]"
+                            >
+                              XRAY
+                            </span>
+                          ))}
                       </div>
 
                       <div className="nodes-col-server min-w-0" title={summary.fullPath}>
@@ -1692,6 +2469,75 @@ export function NodesView({
                           >
                             --
                           </span>
+                        )}
+                      </div>
+
+                      {/* Col 5: Verified Exit Region */}
+                      <div className="nodes-col-exit flex min-w-0 items-center">
+                        {chainExit ? (
+                          <button
+                            type="button"
+                            onClick={(e) => openExitDetailsPopover(e, targetId, chainRemarkIso)}
+                            title={
+                              chainExitMismatch && chainRemarkIso && chainVerifiedIso
+                                ? dict.nodes.exitMismatchWarn
+                                    .replace("{remark}", chainRemarkIso)
+                                    .replace("{actual}", chainVerifiedIso)
+                                : `${chainExit.ip}${chainExit.city ? ` (${chainExit.city})` : ""}`
+                            }
+                            className="relative inline-flex max-w-full items-center gap-1 rounded-[6px] border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-1.5 py-0.5 font-mono text-[11px] font-medium text-[var(--text-primary)] transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)] cursor-pointer"
+                          >
+                            {isProbingChainExit ? (
+                              <Loader2
+                                className="h-3 w-3 shrink-0 animate-spin text-[var(--accent-focus)]"
+                                strokeWidth={1.8}
+                              />
+                            ) : (
+                              <RegionFlag
+                                code={chainVerifiedIso ?? chainExit.countryCode ?? "UN"}
+                                size="xs"
+                              />
+                            )}
+                            <span className="truncate">{chainVerifiedIso ?? "--"}</span>
+                            {chainExitMismatch && (
+                              <span
+                                aria-hidden="true"
+                                className="absolute -right-0.5 -top-0.5 h-2 w-2 rounded-full ring-1 ring-[var(--bg-surface)]"
+                                style={{ backgroundColor: "var(--warning-dot)" }}
+                              />
+                            )}
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            disabled={isProbingChainExit}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void onProbeSingleExitIp(targetId);
+                            }}
+                            title={dict.nodes.exitProbeBtn}
+                            aria-label={dict.nodes.exitProbeBtn}
+                            className={`group/exit inline-flex h-6 items-center gap-1 rounded-[6px] px-1.5 text-[11.5px] transition-colors hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)] cursor-pointer disabled:cursor-wait ${
+                              isMain
+                                ? "text-[var(--text-secondary)]"
+                                : "text-[var(--text-tertiary)]"
+                            }`}
+                          >
+                            {isProbingChainExit ? (
+                              <Loader2
+                                className="h-3 w-3 animate-spin text-[var(--accent-focus)]"
+                                strokeWidth={1.8}
+                              />
+                            ) : (
+                              <>
+                                <span>--</span>
+                                <Globe
+                                  className="h-3 w-3 opacity-0 transition-opacity group-hover:opacity-75 group-hover/exit:opacity-100"
+                                  strokeWidth={1.6}
+                                />
+                              </>
+                            )}
+                          </button>
                         )}
                       </div>
 
@@ -1803,6 +2649,15 @@ export function NodesView({
                 const tags = ruleUsageMap.get(n.id) ?? [];
                 const displayMs = n.realDelayMs ?? null;
                 const addrText = `${n.server}:${n.port}`;
+                const nodeNeedsXray = nodeRequiresXraySidecar(n);
+                const xrayMicroTags = nodeXrayMicroTags(n);
+                const nodeExit = n.exitIp;
+                const remarkIso = parseFlagText(n.remark, n.region).isoCode;
+                const verifiedIso = normalizeIsoCode(nodeExit?.countryCode);
+                const hasExitMismatch = Boolean(
+                  remarkIso && verifiedIso && remarkIso !== verifiedIso,
+                );
+                const isProbingNodeExit = probingExitTargetId === n.id;
 
                 return (
                   <div
@@ -1861,22 +2716,50 @@ export function NodesView({
                           {PROTO_BADGES[n.protocol]}
                         </span>
                         <span className="truncate font-mono" title={addrText}>
-                          {middleTruncate(addrText, 28)}
+                          {addrText}
                         </span>
                       </div>
                     </div>
 
-                    <div className="nodes-col-proto">
-                      <span className="inline-block rounded-[6px] border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-1.5 py-0.5 font-mono text-[11.5px] font-medium text-[var(--text-primary)]">
+                    <div className="nodes-col-proto flex min-w-0 items-center gap-1 overflow-hidden">
+                      <span className="inline-block shrink-0 rounded-[6px] border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-1.5 py-0.5 font-mono text-[11.5px] font-medium text-[var(--text-primary)]">
                         {PROTO_BADGES[n.protocol]}
                       </span>
+                      {nodeNeedsXray && !xrayInfo.installed ? (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onOpenCoreView();
+                          }}
+                          title={dict.nodes.xrayMissingBanner}
+                          className="inline-flex shrink-0 items-center whitespace-nowrap rounded-[5px] border px-1.5 py-0.5 text-[10px] font-medium cursor-pointer"
+                          style={{
+                            borderColor: "var(--warning-border)",
+                            backgroundColor: "var(--warning-bg)",
+                            color: "var(--warning-text)",
+                          }}
+                        >
+                          {dict.nodes.needsXrayChip}
+                        </button>
+                      ) : xrayMicroTags.length > 0 ? (
+                        xrayMicroTags.slice(0, 2).map((tag) => (
+                          <span
+                            key={tag}
+                            title={xrayMicroTags.join(" / ")}
+                            className="inline-flex shrink-0 items-center whitespace-nowrap rounded-[5px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1 py-0.5 font-mono text-[10px] text-[var(--text-secondary)]"
+                          >
+                            {tag}
+                          </span>
+                        ))
+                      ) : null}
                     </div>
 
                     <div
-                      className="nodes-col-server truncate font-mono text-[11.5px] text-[var(--text-secondary)]"
+                      className="nodes-col-server min-w-0 truncate font-mono text-[11.5px] text-[var(--text-secondary)]"
                       title={addrText}
                     >
-                      {middleTruncate(addrText, 24)}
+                      {addrText}
                     </div>
 
                     <div className="nodes-col-rules min-w-0">
@@ -1918,6 +2801,73 @@ export function NodesView({
                         >
                           --
                         </span>
+                      )}
+                    </div>
+
+                    {/* Col 5: Verified Exit Region */}
+                    <div className="nodes-col-exit flex min-w-0 items-center">
+                      {nodeExit ? (
+                        <button
+                          type="button"
+                          onClick={(e) => openExitDetailsPopover(e, n.id, remarkIso)}
+                          title={
+                            hasExitMismatch && remarkIso && verifiedIso
+                              ? dict.nodes.exitMismatchWarn
+                                  .replace("{remark}", remarkIso)
+                                  .replace("{actual}", verifiedIso)
+                              : `${nodeExit.ip}${nodeExit.city ? ` (${nodeExit.city})` : ""}`
+                          }
+                          className="relative inline-flex max-w-full items-center gap-1 rounded-[6px] border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-1.5 py-0.5 font-mono text-[11px] font-medium text-[var(--text-primary)] transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)] cursor-pointer"
+                        >
+                          {isProbingNodeExit ? (
+                            <Loader2
+                              className="h-3 w-3 shrink-0 animate-spin text-[var(--accent-focus)]"
+                              strokeWidth={1.8}
+                            />
+                          ) : (
+                            <RegionFlag
+                              code={verifiedIso ?? nodeExit.countryCode ?? "UN"}
+                              size="xs"
+                            />
+                          )}
+                          <span className="truncate">{verifiedIso ?? "--"}</span>
+                          {hasExitMismatch && (
+                            <span
+                              aria-hidden="true"
+                              className="absolute -right-0.5 -top-0.5 h-2 w-2 rounded-full ring-1 ring-[var(--bg-surface)]"
+                              style={{ backgroundColor: "var(--warning-dot)" }}
+                            />
+                          )}
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          disabled={isProbingNodeExit}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void onProbeSingleExitIp(n.id);
+                          }}
+                          title={dict.nodes.exitProbeBtn}
+                          aria-label={dict.nodes.exitProbeBtn}
+                          className={`group/exit inline-flex h-6 items-center gap-1 rounded-[6px] px-1.5 text-[11.5px] transition-colors hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)] cursor-pointer disabled:cursor-wait ${
+                            isMain ? "text-[var(--text-secondary)]" : "text-[var(--text-tertiary)]"
+                          }`}
+                        >
+                          {isProbingNodeExit ? (
+                            <Loader2
+                              className="h-3 w-3 animate-spin text-[var(--accent-focus)]"
+                              strokeWidth={1.8}
+                            />
+                          ) : (
+                            <>
+                              <span>--</span>
+                              <Globe
+                                className="h-3 w-3 opacity-0 transition-opacity group-hover:opacity-75 group-hover/exit:opacity-100"
+                                strokeWidth={1.6}
+                              />
+                            </>
+                          )}
+                        </button>
                       )}
                     </div>
 
@@ -2134,23 +3084,22 @@ export function NodesView({
                     <span>{dict.nodes.ctxRealDelay}</span>
                   </button>
 
-                  {onCheckExitIp && (
-                    <button
-                      type="button"
-                      role="menuitem"
-                      onClick={() => {
-                        onCheckExitIp(`chain:${chain.id}`, chain.name);
-                        setContextMenu(null);
-                      }}
-                      className="flex w-full items-center gap-2 whitespace-nowrap rounded-[8px] px-2.5 py-1.5 text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)] cursor-pointer"
-                    >
-                      <Globe
-                        className="h-3.5 w-3.5 shrink-0 text-[var(--accent-focus)]"
-                        strokeWidth={1.5}
-                      />
-                      <span>{dict.exitIp.btnCheck}</span>
-                    </button>
-                  )}
+                  <button
+                    type="button"
+                    role="menuitem"
+                    disabled={probingExitTargetId === targetId}
+                    onClick={() => {
+                      void onProbeSingleExitIp(targetId);
+                      setContextMenu(null);
+                    }}
+                    className="flex w-full items-center gap-2 whitespace-nowrap rounded-[8px] px-2.5 py-1.5 text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)] disabled:opacity-50 cursor-pointer disabled:cursor-not-allowed"
+                  >
+                    <Globe
+                      className="h-3.5 w-3.5 shrink-0 text-[var(--text-secondary)]"
+                      strokeWidth={1.5}
+                    />
+                    <span>{dict.nodes.exitProbeBtn}</span>
+                  </button>
 
                   <button
                     type="button"
@@ -2299,23 +3248,22 @@ export function NodesView({
                     <span>{dict.nodes.ctxRealDelay}</span>
                   </button>
 
-                  {onCheckExitIp && (
-                    <button
-                      type="button"
-                      role="menuitem"
-                      onClick={() => {
-                        onCheckExitIp(`node:${node.id}`, node.remark);
-                        setContextMenu(null);
-                      }}
-                      className="flex w-full items-center gap-2 whitespace-nowrap rounded-[8px] px-2.5 py-1.5 text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)] cursor-pointer"
-                    >
-                      <Globe
-                        className="h-3.5 w-3.5 shrink-0 text-[var(--accent-focus)]"
-                        strokeWidth={1.5}
-                      />
-                      <span>{dict.exitIp.btnCheck}</span>
-                    </button>
-                  )}
+                  <button
+                    type="button"
+                    role="menuitem"
+                    disabled={probingExitTargetId === node.id}
+                    onClick={() => {
+                      void onProbeSingleExitIp(node.id);
+                      setContextMenu(null);
+                    }}
+                    className="flex w-full items-center gap-2 whitespace-nowrap rounded-[8px] px-2.5 py-1.5 text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)] disabled:opacity-50 cursor-pointer disabled:cursor-not-allowed"
+                  >
+                    <Globe
+                      className="h-3.5 w-3.5 shrink-0 text-[var(--text-secondary)]"
+                      strokeWidth={1.5}
+                    />
+                    <span>{dict.nodes.exitProbeBtn}</span>
+                  </button>
 
                   <div className="my-1 border-t border-[var(--border-hairline)]" />
 
@@ -2629,19 +3577,323 @@ export function NodesView({
       {/* Free-Drag Floating Subscriptions Manager */}
       <SubscriptionsDialog
         open={showSubs}
+        initialSubId={focusedSubId}
         dict={dict}
         subscriptions={subscriptions}
         subscriptionUndos={subscriptionUndos}
         refreshingSubId={refreshingSubId}
         undoingSubId={undoingSubId}
         failedSubIds={failedSubIds}
-        onClose={() => setShowSubs(false)}
+        onClose={() => {
+          setShowSubs(false);
+          setFocusedSubId(null);
+        }}
         onRefresh={handleSubRefresh}
         onUndo={handleSubUndo}
         onImport={onImportSubscription}
         onUpdate={handleUpdateSubscriptionWithOrder}
         onDelete={(id, deleteNodes) => onDeleteSubscription(id, deleteNodes)}
       />
+
+      {/* Verified Exit IP Details Popover */}
+      {exitPopover &&
+        activeExitPopoverTarget &&
+        (() => {
+          const exitIp = activeExitPopoverTarget.exitIp;
+          const verifiedIso = normalizeIsoCode(exitIp.countryCode);
+          const hasMismatch = Boolean(
+            exitPopover.remarkIso && verifiedIso && exitPopover.remarkIso !== verifiedIso,
+          );
+          const locationParts = [exitIp.country, exitIp.region, exitIp.city].filter(
+            (part, idx, arr) => Boolean(part) && arr.indexOf(part) === idx,
+          );
+          const locationText =
+            locationParts.length > 0 ? locationParts.join(" \u00b7 ") : dict.nodes.exitUnknownLocation;
+          const ipFamily = exitIp.ip.includes(":") ? "IPv6" : "IPv4";
+          const ispText =
+            exitIp.isp && exitIp.org && exitIp.org !== exitIp.isp
+              ? `${exitIp.isp} (${exitIp.org})`
+              : exitIp.isp || exitIp.org || "--";
+          const checkedAgo = formatRelativeCheckedAt(exitIp.checkedAt, {
+            justNow: dict.nodes.exitJustNow,
+            minutesAgo: dict.nodes.exitMinutesAgo,
+            hoursAgo: dict.nodes.exitHoursAgo,
+            daysAgo: dict.nodes.exitDaysAgo,
+          });
+          const isProbingThis = probingExitTargetId === exitPopover.targetId;
+
+          return (
+            <div
+              ref={exitPopoverRef}
+              role="dialog"
+              aria-label={dict.nodes.exitPopoverTitle}
+              className="ui-popover fixed z-50 w-[292px] space-y-3 p-3.5 text-[12px]"
+              style={{
+                left: `${exitPopover.x}px`,
+                top: `${exitPopover.y}px`,
+                transform: exitPopover.placeAbove ? "translateY(-100%)" : undefined,
+              }}
+              onClick={(e) => e.stopPropagation()}
+            >
+              {/* Header: Flag + Location + Close */}
+              <div className="flex items-start justify-between gap-2 border-b border-[var(--border-hairline)] pb-2.5">
+                <div className="flex min-w-0 items-center gap-2">
+                  <RegionFlag code={verifiedIso ?? exitIp.countryCode ?? "UN"} size="md" />
+                  <div className="min-w-0">
+                    <div className="truncate font-semibold text-[var(--text-primary)]" title={locationText}>
+                      {locationText}
+                    </div>
+                    <div
+                      className="truncate text-[11px] text-[var(--text-secondary)]"
+                      title={activeExitPopoverTarget.name}
+                    >
+                      {activeExitPopoverTarget.name}
+                    </div>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  aria-label={dict.nodes.cancel}
+                  onClick={() => setExitPopover(null)}
+                  className="ui-btn-ghost h-6 w-6 shrink-0 p-0 text-[var(--text-secondary)]"
+                >
+                  <X className="h-3.5 w-3.5" strokeWidth={1.6} />
+                </button>
+              </div>
+
+              {/* Remark vs Verified Exit Mismatch Callout */}
+              {hasMismatch && exitPopover.remarkIso && verifiedIso && (
+                <div
+                  className="flex items-start gap-2 rounded-[8px] border px-2.5 py-2 text-[11.5px]"
+                  style={{
+                    borderColor: "var(--warning-border)",
+                    backgroundColor: "var(--warning-bg)",
+                    color: "var(--warning-text)",
+                  }}
+                >
+                  <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" strokeWidth={1.6} />
+                  <span>
+                    {dict.nodes.exitMismatchWarn
+                      .replace("{remark}", exitPopover.remarkIso)
+                      .replace("{actual}", verifiedIso)}
+                  </span>
+                </div>
+              )}
+
+              {/* Details Grid */}
+              <div className="space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="shrink-0 text-[11px] text-[var(--text-secondary)]">
+                    {dict.nodes.exitIpLabel}
+                  </span>
+                  <div className="flex min-w-0 items-center gap-1.5">
+                    <span className="truncate font-mono text-[12px] font-medium text-[var(--text-primary)] num-tabular">
+                      {exitIp.ip}
+                    </span>
+                    <span className="shrink-0 rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-1 py-0.2 font-mono text-[10px] text-[var(--text-secondary)]">
+                      {ipFamily}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => onCopyText(exitIp.ip)}
+                      aria-label={dict.nodes.exitIpLabel}
+                      title={dict.nodes.exitIpLabel}
+                      className="ui-btn-ghost h-5 w-5 shrink-0 p-0 text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                    >
+                      <Copy className="h-3 w-3" strokeWidth={1.6} />
+                    </button>
+                  </div>
+                </div>
+
+                <div className="flex items-start justify-between gap-2">
+                  <span className="shrink-0 text-[11px] text-[var(--text-secondary)]">
+                    {dict.nodes.exitIspLabel}
+                  </span>
+                  <span
+                    className="min-w-0 truncate text-right text-[11.5px] text-[var(--text-primary)]"
+                    title={ispText}
+                  >
+                    {ispText}
+                  </span>
+                </div>
+
+                {exitIp.asn && (
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="shrink-0 text-[11px] text-[var(--text-secondary)]">
+                      {dict.nodes.exitAsnLabel}
+                    </span>
+                    <div className="flex items-center gap-1.5">
+                      <span className="font-mono text-[11.5px] text-[var(--text-primary)] num-tabular">
+                        {exitIp.asn}
+                      </span>
+                      {exitIp.ipType &&
+                        exitIp.ipType.trim().toLowerCase() !== ipFamily.toLowerCase() && (
+                          <span className="rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-1 py-0.2 text-[10px] text-[var(--text-secondary)]">
+                            {exitIp.ipType}
+                          </span>
+                        )}
+                    </div>
+                  </div>
+                )}
+
+                <div className="flex items-center justify-between gap-2">
+                  <span className="shrink-0 text-[11px] text-[var(--text-secondary)]">
+                    {dict.nodes.exitProviderLabel}
+                  </span>
+                  <span className="truncate font-mono text-[11px] text-[var(--text-secondary)]">
+                    {formatExitProviderLabel(exitIp.provider, dict.settings.exitIpProviderCustom)}
+                    {checkedAgo ? ` \u00b7 ${checkedAgo}` : ""}
+                  </span>
+                </div>
+              </div>
+
+              {/* Footer Actions */}
+              <div className="flex items-center justify-between gap-2 border-t border-[var(--border-hairline)] pt-2.5">
+                <button
+                  type="button"
+                  disabled={isProbingThis}
+                  onClick={() => void onProbeSingleExitIp(exitPopover.targetId)}
+                  className="ui-btn-secondary h-7 flex-1 justify-center text-[11.5px]"
+                >
+                  <RefreshCw
+                    className={`h-3 w-3 ${isProbingThis ? "animate-spin text-[var(--accent-focus)]" : ""}`}
+                    strokeWidth={1.6}
+                  />
+                  {isProbingThis ? dict.nodes.exitProbing : dict.nodes.exitRecheckBtn}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setExitPopover(null);
+                    onOpenExitIpSettings();
+                  }}
+                  className="ui-btn-ghost h-7 px-2.5 text-[11.5px] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                >
+                  <Settings2 className="h-3 w-3" strokeWidth={1.6} />
+                  {dict.nodes.exitChangeApiBtn}
+                </button>
+              </div>
+            </div>
+          );
+        })()}
+
+      {/* Table Header Right-Click Context Menu (Auto-Fit Column Widths) */}
+      {headerMenu && (
+        <div
+          ref={headerMenuRef}
+          role="menu"
+          className="ui-popover fixed z-50 min-w-[216px] space-y-0.5 p-1.5 text-[12px]"
+          style={{ left: `${headerMenu.x}px`, top: `${headerMenu.y}px` }}
+          onContextMenu={(e) => e.preventDefault()}
+        >
+          {headerMenu.col !== "name" && (
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                if (headerMenu.col !== "name") {
+                  handleAutoFitSingleColumn(headerMenu.col);
+                }
+                setHeaderMenu(null);
+              }}
+              className="flex w-full items-center gap-2 whitespace-nowrap rounded-[8px] px-2.5 py-1.5 text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)] cursor-pointer"
+            >
+              <Columns3 className="h-3.5 w-3.5 shrink-0 text-[var(--text-secondary)]" strokeWidth={1.5} />
+              <span>{dict.nodes.autoFitThisColumn}</span>
+            </button>
+          )}
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => {
+              handleAutoFitAllColumns();
+              setHeaderMenu(null);
+            }}
+            className="flex w-full items-center gap-2 whitespace-nowrap rounded-[8px] px-2.5 py-1.5 text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)] cursor-pointer"
+          >
+            <Columns3 className="h-3.5 w-3.5 shrink-0 text-[var(--accent-focus)]" strokeWidth={1.5} />
+            <span>{dict.nodes.autoFitAllColumns}</span>
+          </button>
+          <div className="my-1 border-t border-[var(--border-hairline)]" />
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => {
+              handleResetColumnWidths();
+              setHeaderMenu(null);
+            }}
+            className="flex w-full items-center gap-2 whitespace-nowrap rounded-[8px] px-2.5 py-1.5 text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] cursor-pointer"
+          >
+            <RotateCcw className="h-3.5 w-3.5 shrink-0" strokeWidth={1.5} />
+            <span>{dict.nodes.resetColumnWidths}</span>
+          </button>
+        </div>
+      )}
+
+      {/* Subscription Tab Right-Click Context Menu */}
+      {subTabMenu && (
+        <div
+          ref={subTabMenuRef}
+          role="menu"
+          className="ui-popover fixed z-50 min-w-[208px] space-y-0.5 p-1.5 text-[12px]"
+          style={{ left: `${subTabMenu.x}px`, top: `${subTabMenu.y}px` }}
+          onContextMenu={(e) => e.preventDefault()}
+        >
+          <div className="mb-1 flex items-center gap-1.5 border-b border-[var(--border-hairline)] px-2 pb-1.5">
+            <Link2 className="h-3 w-3 shrink-0 text-[var(--accent-focus)]" strokeWidth={1.7} />
+            <span
+              className="truncate font-medium text-[var(--text-primary)]"
+              title={subTabMenu.sub.name}
+            >
+              {subTabMenu.sub.name}
+            </span>
+          </div>
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => {
+              openSubEditCard(subTabMenu.sub.id);
+              setSubTabMenu(null);
+            }}
+            className="flex w-full items-center gap-2 whitespace-nowrap rounded-[8px] px-2.5 py-1.5 text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)] cursor-pointer"
+          >
+            <SlidersHorizontal
+              className="h-3.5 w-3.5 shrink-0 text-[var(--text-secondary)]"
+              strokeWidth={1.5}
+            />
+            <span>{dict.nodes.subTabCtxEdit}</span>
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            disabled={refreshingSubId === subTabMenu.sub.id}
+            onClick={() => {
+              void handleSubRefresh(subTabMenu.sub.id);
+              setSubTabMenu(null);
+            }}
+            className="flex w-full items-center gap-2 whitespace-nowrap rounded-[8px] px-2.5 py-1.5 text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)] disabled:opacity-50 cursor-pointer"
+          >
+            <RefreshCw
+              className="h-3.5 w-3.5 shrink-0 text-[var(--text-secondary)]"
+              strokeWidth={1.5}
+            />
+            <span>{dict.nodes.subTabCtxRefresh}</span>
+          </button>
+          <div className="my-1 border-t border-[var(--border-hairline)]" />
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => {
+              void onDeleteSubscription(subTabMenu.sub.id, true);
+              setSubTabMenu(null);
+            }}
+            className="flex w-full items-center gap-2 whitespace-nowrap rounded-[8px] px-2.5 py-1.5 text-[var(--text-primary)] transition-colors hover:bg-[var(--danger-bg-hover)] hover:text-[var(--danger-text-on-bg)] cursor-pointer"
+          >
+            <Trash2 className="h-3.5 w-3.5 shrink-0" strokeWidth={1.5} />
+            <span>{dict.nodes.subTabCtxDelete}</span>
+          </button>
+        </div>
+      )}
 
       {/* Subscription Diff Preview Modal */}
       <SubscriptionPreviewModal

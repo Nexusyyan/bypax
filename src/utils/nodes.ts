@@ -13,6 +13,74 @@ import type {
 } from "../types";
 
 export type NodeSortMode = "default" | "delay" | "name";
+export type SortDirection = "asc" | "desc";
+
+const NATURAL_COLLATOR = new Intl.Collator(undefined, {
+  numeric: true,
+  sensitivity: "base",
+});
+
+export function nodeRequiresXraySidecar(node: NodeIR): boolean {
+  const t = (node.transport?.transportType ?? "").trim().toLowerCase();
+  if (t === "xhttp" || t === "splithttp") return true;
+  if (node.tls?.echConfigList && node.tls.echConfigList.trim().length > 0) return true;
+  if (
+    node.protocol === "vless" &&
+    node.vlessEncryption &&
+    node.vlessEncryption.trim().length > 0 &&
+    node.vlessEncryption.trim().toLowerCase() !== "none"
+  ) {
+    return true;
+  }
+  return false;
+}
+
+export function chainRequiresXraySidecar(
+  chain: ProxyChain,
+  nodeById: Map<string, NodeIR>,
+): boolean {
+  return chain.hops.some((hid) => {
+    const hop = nodeById.get(hid);
+    return hop ? nodeRequiresXraySidecar(hop) : false;
+  });
+}
+
+export function nodeXrayMicroTags(node: NodeIR): string[] {
+  const tags: string[] = [];
+  const t = (node.transport?.transportType ?? "").trim().toLowerCase();
+  if (t === "xhttp" || t === "splithttp") {
+    tags.push("XHTTP");
+  }
+  if (node.tls?.echConfigList && node.tls.echConfigList.trim().length > 0) {
+    tags.push("ECH");
+  }
+  if (
+    tags.length === 0 &&
+    node.protocol === "vless" &&
+    node.vlessEncryption &&
+    node.vlessEncryption.trim().length > 0 &&
+    node.vlessEncryption.trim().toLowerCase() !== "none"
+  ) {
+    tags.push("PQ-ENC");
+  }
+  return tags;
+}
+
+export function formatRelativeCheckedAt(
+  checkedAt: number,
+  labels: { justNow: string; minutesAgo: string; hoursAgo: string; daysAgo: string },
+  nowMs = Date.now(),
+): string {
+  const tsMs = checkedAt > 1e12 ? checkedAt : checkedAt * 1000;
+  const diffSec = Math.max(0, Math.floor((nowMs - tsMs) / 1000));
+  if (diffSec < 60) return labels.justNow;
+  const diffMin = Math.floor(diffSec / 60);
+  if (diffMin < 60) return labels.minutesAgo.replace("{n}", String(diffMin));
+  const diffHr = Math.floor(diffMin / 60);
+  if (diffHr < 24) return labels.hoursAgo.replace("{n}", String(diffHr));
+  const diffDays = Math.floor(diffHr / 24);
+  return labels.daysAgo.replace("{n}", String(diffDays));
+}
 
 export const CHAINS_GROUP_ID = "__CHAINS__";
 
@@ -243,6 +311,7 @@ export function filterAndSortNodesAndChains(
   group: string,
   query: string,
   sortMode: NodeSortMode,
+  sortDirection: SortDirection = "asc",
 ): NodesListEntry[] {
   const q = query.trim().toLowerCase();
   const nodeById = new Map(nodes.map((n) => [n.id, n]));
@@ -270,7 +339,8 @@ export function filterAndSortNodesAndChains(
               hop.server.toLowerCase().includes(q) ||
               hop.protocol.toLowerCase().includes(q) ||
               PROTO_BADGES[hop.protocol].toLowerCase().includes(q) ||
-              hop.region.toLowerCase().includes(q)
+              hop.region.toLowerCase().includes(q) ||
+              (hop.transport?.transportType ?? "").toLowerCase().includes(q)
             );
           });
         })
@@ -278,10 +348,27 @@ export function filterAndSortNodesAndChains(
     : [];
 
   const matchedNodes: NodesListEntry[] = includeNodes
-    ? filterAndSortNodes(nodes, group, query, "default").map((node) => ({
-        kind: "node",
-        node,
-      }))
+    ? nodes
+        .filter((n) => {
+          if (group !== "ALL" && n.group !== group) {
+            return false;
+          }
+          if (!q) return true;
+          return (
+            n.remark.toLowerCase().includes(q) ||
+            n.server.toLowerCase().includes(q) ||
+            n.protocol.toLowerCase().includes(q) ||
+            PROTO_BADGES[n.protocol].toLowerCase().includes(q) ||
+            n.region.toLowerCase().includes(q) ||
+            (n.transport?.transportType ?? "").toLowerCase().includes(q) ||
+            (n.exitIp?.countryCode ?? "").toLowerCase().includes(q) ||
+            (n.exitIp?.ip ?? "").toLowerCase().includes(q)
+          );
+        })
+        .map((node) => ({
+          kind: "node",
+          node,
+        }))
     : [];
 
   const combined = [...matchedChains, ...matchedNodes];
@@ -290,20 +377,28 @@ export function filterAndSortNodesAndChains(
     return combined.slice().sort((a, b) => {
       const aDelay = a.kind === "chain" ? a.chain.realDelayMs : a.node.realDelayMs;
       const bDelay = b.kind === "chain" ? b.chain.realDelayMs : b.node.realDelayMs;
-      const diff = latencySortKey(aDelay) - latencySortKey(bDelay);
-      if (diff !== 0) return diff;
+      const aValid = aDelay != null && aDelay > 0;
+      const bValid = bDelay != null && bDelay > 0;
+      if (aValid && bValid) {
+        const diff = sortDirection === "desc" ? bDelay - aDelay : aDelay - bDelay;
+        if (diff !== 0) return diff;
+      } else {
+        const diff = latencySortKey(aDelay) - latencySortKey(bDelay);
+        if (diff !== 0) return diff;
+      }
       if (a.kind !== b.kind) return a.kind === "chain" ? -1 : 1;
       const aName = a.kind === "chain" ? a.chain.name : a.node.remark;
       const bName = b.kind === "chain" ? b.chain.name : b.node.remark;
-      return aName.localeCompare(bName);
+      return NATURAL_COLLATOR.compare(aName, bName);
     });
   }
 
   if (sortMode === "name") {
+    const dir = sortDirection === "desc" ? -1 : 1;
     return combined.slice().sort((a, b) => {
       const aName = a.kind === "chain" ? a.chain.name : a.node.remark;
       const bName = b.kind === "chain" ? b.chain.name : b.node.remark;
-      return aName.localeCompare(bName);
+      return dir * NATURAL_COLLATOR.compare(aName, bName);
     });
   }
 

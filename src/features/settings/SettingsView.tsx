@@ -1,5 +1,6 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
+  AlertCircle,
   ArrowRight,
   Check,
   ChevronDown,
@@ -11,6 +12,7 @@ import {
   FolderOpen,
   Globe,
   HardDrive,
+  Loader2,
   LogOut,
   RefreshCw,
   RotateCw,
@@ -20,6 +22,7 @@ import {
 } from "lucide-react";
 import { api } from "../../api/client";
 import { BrandLogo } from "../../components/BrandLogo";
+import { RegionFlag } from "../../components/RegionFlag";
 import { SegmentedControl } from "../../components/SegmentedControl";
 import type { Dict } from "../../i18n";
 import type {
@@ -28,6 +31,7 @@ import type {
   AppUpdateState,
   CliIntegrationInfo,
   CoreInfo,
+  ExitIpInfo,
   Locale,
   PlatformKind,
   RouterSettings,
@@ -50,9 +54,19 @@ interface SettingsViewProps {
   appUpdateState: AppUpdateState;
   checkingAppUpdate: boolean;
   appUpdateError: string | null;
+  focusSection?: "exitIp" | null;
+  focusSectionNonce?: number;
+  testingExitApi: boolean;
+  exitApiPreview: ExitIpInfo | null;
+  exitApiError: string | null;
   onChangeLocale: (locale: Locale) => void;
   onChangeTheme: (theme: ThemeMode) => void;
   onUpdateSettings: (next: AppSettings) => void;
+  onTestExitIpProvider: (
+    provider: string,
+    customUrl?: string | null,
+    customAuth?: string | null,
+  ) => Promise<void>;
   onRestoreNetguard: () => void;
   onCleanupLegacy: () => Promise<void>;
   onOpenLogsDir: () => void;
@@ -88,9 +102,15 @@ export function SettingsView({
   appUpdateState,
   checkingAppUpdate,
   appUpdateError,
+  focusSection,
+  focusSectionNonce,
+  testingExitApi,
+  exitApiPreview,
+  exitApiError,
   onChangeLocale,
   onChangeTheme,
   onUpdateSettings,
+  onTestExitIpProvider,
   onRestoreNetguard,
   onCleanupLegacy,
   onOpenLogsDir,
@@ -131,11 +151,15 @@ export function SettingsView({
   const [showPortPass, setShowPortPass] = useState(false);
   const [agentTab, setAgentTab] = useState<"mcp" | "cli">("mcp");
   const [agentCopied, setAgentCopied] = useState(false);
+  const [exitIpHighlighted, setExitIpHighlighted] = useState(false);
+  const exitIpSectionRef = useRef<HTMLDivElement | null>(null);
 
   const [mixedPortDraft, setMixedPortDraft] = useState(String(settings.mixedPort));
   const [controlPortDraft, setControlPortDraft] = useState(String(settings.controlPort));
   const [testUrlDraft, setTestUrlDraft] = useState(settings.latencyTestUrl);
   const [overrideDraft, setOverrideDraft] = useState(settings.customJsonOverride ?? "");
+  const [exitCustomUrlDraft, setExitCustomUrlDraft] = useState(settings.exitIpCustomUrl ?? "");
+  const [exitCustomAuthDraft, setExitCustomAuthDraft] = useState(settings.exitIpCustomAuth ?? "");
   const [ifacesDraft, setIfacesDraft] = useState(routerCfg.listenInterfaces.join(", "));
   const [exportHostDraft, setExportHostDraft] = useState(routerCfg.exportHost);
   const [portUserDraft, setPortUserDraft] = useState(routerCfg.portAuthUsername ?? "");
@@ -149,6 +173,25 @@ export function SettingsView({
   useEffect(() => setControlPortDraft(String(settings.controlPort)), [settings.controlPort]);
   useEffect(() => setTestUrlDraft(settings.latencyTestUrl), [settings.latencyTestUrl]);
   useEffect(() => setOverrideDraft(settings.customJsonOverride ?? ""), [settings.customJsonOverride]);
+  useEffect(
+    () => setExitCustomUrlDraft(settings.exitIpCustomUrl ?? ""),
+    [settings.exitIpCustomUrl],
+  );
+  useEffect(
+    () => setExitCustomAuthDraft(settings.exitIpCustomAuth ?? ""),
+    [settings.exitIpCustomAuth],
+  );
+
+  useEffect(() => {
+    if (focusSection !== "exitIp" || !focusSectionNonce) return;
+    const el = exitIpSectionRef.current;
+    if (el) {
+      el.scrollIntoView({ behavior: "smooth", block: "center" });
+      setExitIpHighlighted(true);
+      const timer = window.setTimeout(() => setExitIpHighlighted(false), 1800);
+      return () => window.clearTimeout(timer);
+    }
+  }, [focusSection, focusSectionNonce]);
   useEffect(
     () => setIfacesDraft(routerCfg.listenInterfaces.join(", ")),
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -689,6 +732,178 @@ export function SettingsView({
             >
               <span className="ui-switch-knob" />
             </button>
+          </div>
+
+          {/* Exit IP Detection Configuration */}
+          <div
+            ref={exitIpSectionRef}
+            className="space-y-3 px-4 py-3.5 transition-colors"
+            style={
+              exitIpHighlighted
+                ? { backgroundColor: "var(--accent-soft)" }
+                : undefined
+            }
+          >
+            <div className="flex items-center justify-between gap-4">
+              <div>
+                <div className="text-[12.5px] font-medium text-[var(--text-primary)]">
+                  {dict.settings.exitIpEnableLabel}
+                </div>
+                <div className="text-[11.5px] text-[var(--text-secondary)]">
+                  {dict.settings.exitIpEnableDesc}
+                </div>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={settings.exitIpCheckEnabled}
+                aria-label={dict.settings.exitIpEnableLabel}
+                onClick={() =>
+                  commit({ exitIpCheckEnabled: !settings.exitIpCheckEnabled })
+                }
+                className="ui-switch shrink-0"
+              >
+                <span className="ui-switch-knob" />
+              </button>
+            </div>
+
+            <div className="flex flex-wrap items-end gap-2.5">
+              <div className="min-w-[200px] flex-1 space-y-1">
+                <label className="block text-[11.5px] font-medium text-[var(--text-secondary)]">
+                  {dict.settings.exitIpProviderLabel}
+                </label>
+                <select
+                  value={settings.exitIpProvider || "ipwho_is"}
+                  onChange={(e) => commit({ exitIpProvider: e.target.value })}
+                  className="ui-select h-8 w-full px-2.5 text-[12px]"
+                >
+                  <option value="ipwho_is">ipwho.is</option>
+                  <option value="ipapi_is">ipapi.is</option>
+                  <option value="ipinfo_io">ipinfo.io</option>
+                  <option value="ip_api_com">ip-api.com</option>
+                  <option value="cloudflare">Cloudflare Trace</option>
+                  <option value="custom">{dict.settings.exitIpProviderCustom}</option>
+                </select>
+              </div>
+              <button
+                type="button"
+                disabled={
+                  testingExitApi ||
+                  (settings.exitIpProvider === "custom" && !exitCustomUrlDraft.trim())
+                }
+                onClick={() => {
+                  const cleanUrl = exitCustomUrlDraft.trim() || null;
+                  const cleanAuth = exitCustomAuthDraft.trim() || null;
+                  if (settings.exitIpProvider === "custom") {
+                    if (
+                      cleanUrl !== (settings.exitIpCustomUrl ?? null) ||
+                      cleanAuth !== (settings.exitIpCustomAuth ?? null)
+                    ) {
+                      commit({ exitIpCustomUrl: cleanUrl, exitIpCustomAuth: cleanAuth });
+                    }
+                  }
+                  void onTestExitIpProvider(
+                    settings.exitIpProvider || "ipwho_is",
+                    cleanUrl,
+                    cleanAuth,
+                  );
+                }}
+                className="ui-btn-secondary h-8 shrink-0 text-[12px]"
+              >
+                {testingExitApi ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--accent-focus)]" strokeWidth={1.6} />
+                ) : (
+                  <Globe className="h-3.5 w-3.5 text-[var(--text-secondary)]" strokeWidth={1.5} />
+                )}
+                {testingExitApi ? dict.settings.exitIpTestingBtn : dict.settings.exitIpTestBtn}
+              </button>
+            </div>
+
+            {settings.exitIpProvider === "custom" && (
+              <div className="space-y-2.5 rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-3">
+                <div className="space-y-1">
+                  <label className="block text-[11.5px] font-medium text-[var(--text-primary)]">
+                    {dict.settings.exitIpCustomUrlLabel}
+                  </label>
+                  <input
+                    type="url"
+                    value={exitCustomUrlDraft}
+                    onChange={(e) => setExitCustomUrlDraft(e.target.value)}
+                    onBlur={() => {
+                      const v = exitCustomUrlDraft.trim() || null;
+                      if (v !== (settings.exitIpCustomUrl ?? null)) {
+                        commit({ exitIpCustomUrl: v });
+                      }
+                    }}
+                    placeholder={dict.settings.exitIpCustomUrlPh}
+                    className="ui-input h-8 w-full px-3 font-mono text-[12px]"
+                  />
+                </div>
+                <div className="space-y-1">
+                  <label className="block text-[11.5px] font-medium text-[var(--text-secondary)]">
+                    {dict.settings.exitIpCustomAuthLabel}
+                  </label>
+                  <input
+                    type="password"
+                    autoComplete="off"
+                    value={exitCustomAuthDraft}
+                    onChange={(e) => setExitCustomAuthDraft(e.target.value)}
+                    onBlur={() => {
+                      const v = exitCustomAuthDraft.trim() || null;
+                      if (v !== (settings.exitIpCustomAuth ?? null)) {
+                        commit({ exitIpCustomAuth: v });
+                      }
+                    }}
+                    placeholder={dict.settings.exitIpCustomAuthPh}
+                    className="ui-input h-8 w-full px-3 font-mono text-[12px]"
+                  />
+                </div>
+                <div className="text-[11px] text-[var(--text-secondary)]">
+                  {dict.settings.exitIpCustomHint}
+                </div>
+              </div>
+            )}
+
+            {exitApiPreview && (
+              <div
+                className="flex flex-wrap items-center gap-2 rounded-[9px] border px-3 py-2 text-[11.5px]"
+                style={{
+                  borderColor: "var(--success-border)",
+                  backgroundColor: "var(--success-bg)",
+                  color: "var(--success-text)",
+                }}
+              >
+                <RegionFlag code={exitApiPreview.countryCode ?? "UN"} size="xs" />
+                <span className="font-mono font-semibold num-tabular">{exitApiPreview.ip}</span>
+                {(exitApiPreview.city || exitApiPreview.country) && (
+                  <span>
+                    {[exitApiPreview.country, exitApiPreview.city]
+                      .filter(Boolean)
+                      .join(" \u00b7 ")}
+                  </span>
+                )}
+                {exitApiPreview.isp && (
+                  <span className="truncate opacity-85">
+                    {"\u00b7"} {exitApiPreview.isp}
+                  </span>
+                )}
+              </div>
+            )}
+
+            {exitApiError && (
+              <div
+                role="alert"
+                className="flex items-start gap-2 rounded-[9px] border px-3 py-2 text-[11.5px]"
+                style={{
+                  borderColor: "var(--danger-border)",
+                  backgroundColor: "var(--danger-bg)",
+                  color: "var(--danger-text-on-bg)",
+                }}
+              >
+                <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" strokeWidth={1.6} />
+                <span className="min-w-0 break-words">{exitApiError}</span>
+              </div>
+            )}
           </div>
 
           <div className="flex items-center justify-between gap-4 bg-[var(--bg-subtle)] px-4 py-2.5 text-[12px]">

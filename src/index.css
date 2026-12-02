@@ -577,7 +577,10 @@
     width: 100%;
     align-items: center;
     gap: 8px;
-    grid-template-columns: minmax(0, 1fr) 72px 160px 120px 104px 112px;
+    grid-template-columns: var(
+      --nodes-grid-cols,
+      minmax(160px, 1fr) 132px 168px 112px 74px 98px 116px
+    );
   }
   .nodes-col-actions {
     display: flex;
@@ -595,41 +598,40 @@
     display: none;
   }
 
-  @container nodes-table (max-width: 959px) {
-    .nodes-grid {
-      grid-template-columns: minmax(0, 1fr) 72px 104px 112px;
-    }
-    .nodes-col-server,
-    .nodes-col-rules {
-      display: none;
-    }
-    .nodes-subline-meta {
-      display: flex;
-    }
+  /* Resizable table column divider hit-zone + active drag guide */
+  .nodes-col-resizer {
+    position: absolute;
+    top: 2px;
+    bottom: 2px;
+    right: -5px;
+    width: 10px;
+    cursor: col-resize;
+    touch-action: none;
+    user-select: none;
+    z-index: 5;
+    display: flex;
+    align-items: center;
+    justify-content: center;
   }
-
-  @container nodes-table (max-width: 759px) {
-    .nodes-grid {
-      grid-template-columns: minmax(0, 1fr) 68px 104px;
-    }
-    .nodes-col-actions {
-      display: none;
-    }
-    .nodes-col-actions-overlay {
-      display: flex;
-    }
+  .nodes-col-resizer::after {
+    content: "";
+    width: 1px;
+    height: 14px;
+    border-radius: 9999px;
+    background: transparent;
+    transition:
+      background-color var(--duration-fast) var(--ease-out),
+      width var(--duration-fast) var(--ease-out),
+      height var(--duration-fast) var(--ease-out);
   }
-
-  @container nodes-table (max-width: 599px) {
-    .nodes-grid {
-      grid-template-columns: minmax(0, 1fr) 100px;
-    }
-    .nodes-col-proto {
-      display: none;
-    }
-    .nodes-subline-proto {
-      display: inline-flex;
-    }
+  .nodes-col-resizer:hover::after {
+    background: var(--border-strong);
+    height: 16px;
+  }
+  .nodes-col-resizer[data-resizing="true"]::after {
+    width: 2px;
+    height: 100%;
+    background: var(--accent-focus);
   }
 
   /* AppsView Quick Preset Tiles & Single-Source Rules @container */
@@ -898,6 +900,35 @@
   .flow-edge-animated {
     stroke-dasharray: 7 5;
     animation: flow-dash-march 0.9s linear infinite;
+  }
+}
+
+/* Unlayered @container folding overrides so visibility beats Tailwind v4 @layer utilities (flex) */
+@container nodes-table (max-width: 959.98px) {
+  .nodes-col-server,
+  .nodes-col-rules {
+    display: none !important;
+  }
+  .nodes-subline-meta {
+    display: flex !important;
+  }
+}
+
+@container nodes-table (max-width: 759.98px) {
+  .nodes-col-actions {
+    display: none !important;
+  }
+  .nodes-col-actions-overlay {
+    display: flex !important;
+  }
+}
+
+@container nodes-table (max-width: 599.98px) {
+  .nodes-col-proto {
+    display: none !important;
+  }
+  .nodes-subline-proto {
+    display: inline-flex !important;
   }
 }
 

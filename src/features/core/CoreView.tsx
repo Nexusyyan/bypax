@@ -1,13 +1,16 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   CheckCircle2,
   Copy,
   Download,
   FolderOpen,
+  MoreHorizontal,
   Play,
   RefreshCw,
+  RotateCw,
   ShieldAlert,
   Square,
+  Trash2,
 } from "lucide-react";
 import { CustomSelect, type SelectGroup } from "../../components/CustomSelect";
 import type { Dict } from "../../i18n";
@@ -18,12 +21,14 @@ import type {
   CoreInfo,
   CoreUpdateCheckReport,
   PreflightReport,
+  XraySidecarInfo,
 } from "../../types";
 import { formatBytes } from "../../utils/nodes";
 
 interface CoreViewProps {
   dict: Dict;
   coreInfo: CoreInfo;
+  xrayInfo: XraySidecarInfo;
   settings: AppSettings;
   compiled: CompileOutput;
   preflight: PreflightReport | null;
@@ -32,18 +37,29 @@ interface CoreViewProps {
   coreDownloadProgress: CoreDownloadProgressEvent | null;
   coreUpdateReport: CoreUpdateCheckReport | null;
   checkingCoreUpdate: boolean;
+  downloadingXray: boolean;
+  xrayDownloadProgress: CoreDownloadProgressEvent | null;
+  xrayUpdateReport: CoreUpdateCheckReport | null;
+  checkingXrayUpdate: boolean;
   onUpdateSettings: (next: AppSettings) => void;
   onRunPreflight: (simulateBad: boolean) => Promise<void>;
   onCheckCoreUpdate: () => Promise<void>;
   onDownloadCore: () => Promise<void>;
   onImportCoreBinary: () => Promise<void>;
   onToggleCore: () => Promise<void>;
+  onRestartCore: () => Promise<void>;
+  onOpenLogsDir: () => void;
+  onCheckXrayUpdate: () => Promise<void>;
+  onDownloadXray: () => Promise<void>;
+  onImportXrayBinary: () => Promise<void>;
+  onUninstallXrayBinary: () => Promise<void>;
   onCopyJson: (text: string) => void;
 }
 
 export function CoreView({
   dict,
   coreInfo,
+  xrayInfo,
   settings,
   compiled,
   preflight,
@@ -52,15 +68,30 @@ export function CoreView({
   coreDownloadProgress,
   coreUpdateReport,
   checkingCoreUpdate,
+  downloadingXray,
+  xrayDownloadProgress,
+  xrayUpdateReport,
+  checkingXrayUpdate,
   onUpdateSettings,
   onRunPreflight,
   onCheckCoreUpdate,
   onDownloadCore,
   onImportCoreBinary,
   onToggleCore,
+  onRestartCore,
+  onOpenLogsDir,
+  onCheckXrayUpdate,
+  onDownloadXray,
+  onImportXrayBinary,
+  onUninstallXrayBinary,
   onCopyJson,
 }: CoreViewProps) {
   const [viewMode, setViewMode] = useState<"visual" | "json">("visual");
+  const [jsonTab, setJsonTab] = useState<"primary" | "xray">("primary");
+  const [primaryMenuOpen, setPrimaryMenuOpen] = useState(false);
+  const [xrayMenuOpen, setXrayMenuOpen] = useState(false);
+  const primaryMenuRef = useRef<HTMLDivElement | null>(null);
+  const xrayMenuRef = useRef<HTMLDivElement | null>(null);
 
   const [sniffTimeoutDraft, setSniffTimeoutDraft] = useState(settings.sniffTimeout);
   const [tunIfaceDraft, setTunIfaceDraft] = useState(settings.tunInterfaceName);
@@ -76,14 +107,53 @@ export function CoreView({
   useEffect(() => setIntervalDraft(settings.urltestInterval), [settings.urltestInterval]);
   useEffect(() => setToleranceDraft(String(settings.urltestTolerance)), [settings.urltestTolerance]);
 
+  const hasXrayConfig = Boolean(compiled.xrayConfig);
+
+  useEffect(() => {
+    if (!hasXrayConfig && jsonTab === "xray") {
+      setJsonTab("primary");
+    }
+  }, [hasXrayConfig, jsonTab]);
+
+  useEffect(() => {
+    if (!primaryMenuOpen && !xrayMenuOpen) return;
+    const onPointerDown = (e: MouseEvent) => {
+      const target = e.target as Node;
+      if (primaryMenuOpen && primaryMenuRef.current && !primaryMenuRef.current.contains(target)) {
+        setPrimaryMenuOpen(false);
+      }
+      if (xrayMenuOpen && xrayMenuRef.current && !xrayMenuRef.current.contains(target)) {
+        setXrayMenuOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setPrimaryMenuOpen(false);
+        setXrayMenuOpen(false);
+      }
+    };
+    window.addEventListener("mousedown", onPointerDown);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("mousedown", onPointerDown);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [primaryMenuOpen, xrayMenuOpen]);
+
   const commit = (patch: Partial<AppSettings>) => {
     onUpdateSettings({ ...settings, ...patch });
   };
 
-  const prettyJson = useMemo(
+  const prettyPrimaryJson = useMemo(
     () => JSON.stringify(compiled.config, null, 2),
-    [compiled]
+    [compiled.config],
   );
+  const prettyXrayJson = useMemo(
+    () => (compiled.xrayConfig ? JSON.stringify(compiled.xrayConfig, null, 2) : ""),
+    [compiled.xrayConfig],
+  );
+  const activeJsonText =
+    jsonTab === "xray" && hasXrayConfig ? prettyXrayJson : prettyPrimaryJson;
 
   const logLevelGroups: SelectGroup[] = useMemo(
     () => [
@@ -98,7 +168,7 @@ export function CoreView({
         ],
       },
     ],
-    [dict]
+    [dict],
   );
 
   const tunStackGroups: SelectGroup[] = useMemo(
@@ -112,18 +182,20 @@ export function CoreView({
         ],
       },
     ],
-    [dict]
+    [dict],
   );
 
-  const corePhaseLabel = useMemo(() => {
-    const p = coreDownloadProgress?.phase;
-    if (p === "checking") return dict.core.phaseChecking;
-    if (p === "downloading") return dict.core.phaseDownloading;
-    if (p === "verifying") return dict.core.phaseVerifying;
-    if (p === "extracting") return dict.core.phaseExtracting;
-    if (p === "restarting") return dict.core.phaseRestarting;
+  const formatDownloadPhase = (phase?: string) => {
+    if (phase === "checking") return dict.core.phaseChecking;
+    if (phase === "downloading") return dict.core.phaseDownloading;
+    if (phase === "verifying") return dict.core.phaseVerifying;
+    if (phase === "extracting") return dict.core.phaseExtracting;
+    if (phase === "restarting") return dict.core.phaseRestarting;
     return dict.core.downloading;
-  }, [coreDownloadProgress?.phase, dict]);
+  };
+
+  const corePhaseLabel = formatDownloadPhase(coreDownloadProgress?.phase);
+  const xrayPhaseLabel = formatDownloadPhase(xrayDownloadProgress?.phase);
 
   return (
     <section className="flex min-h-0 flex-1 flex-col overflow-hidden">
@@ -137,10 +209,10 @@ export function CoreView({
         </span>
       </div>
 
-      {/* Binary Runtime Manager Banner */}
+      {/* Primary Proxy Core Binary Banner (Strictly 2 Visible Labeled Buttons + Overflow Menu) */}
       <div className="shrink-0 space-y-2.5 border-b border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-4 py-3 lg:px-5">
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="min-w-0 space-y-1">
+          <div className="min-w-0 flex-1 space-y-1">
             <div className="flex flex-wrap items-center gap-2">
               <span className="text-[13px] font-semibold text-[var(--text-primary)]">
                 {dict.core.binaryTitle}
@@ -201,7 +273,7 @@ export function CoreView({
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="flex shrink-0 items-center gap-1.5">
             <button
               type="button"
               disabled={checkingCoreUpdate || downloadingCore}
@@ -209,7 +281,7 @@ export function CoreView({
               className="ui-btn-secondary h-8"
             >
               <RefreshCw
-                className={`h-3.5 w-3.5 text-[var(--text-tertiary)] ${
+                className={`h-3.5 w-3.5 text-[var(--text-secondary)] ${
                   checkingCoreUpdate ? "animate-spin" : ""
                 }`}
                 strokeWidth={1.5}
@@ -221,12 +293,16 @@ export function CoreView({
               disabled={downloadingCore}
               onClick={() => void onDownloadCore()}
               className={
-                coreUpdateReport?.updateAvailable ? "ui-btn-primary h-8" : "ui-btn-secondary h-8"
+                coreUpdateReport?.updateAvailable || !coreInfo.installed
+                  ? "ui-btn-primary h-8"
+                  : "ui-btn-secondary h-8"
               }
             >
               <Download
                 className={`h-3.5 w-3.5 ${
-                  coreUpdateReport?.updateAvailable ? "" : "text-[var(--text-tertiary)]"
+                  coreUpdateReport?.updateAvailable || !coreInfo.installed
+                    ? ""
+                    : "text-[var(--text-secondary)]"
                 }`}
                 strokeWidth={1.5}
               />
@@ -238,33 +314,124 @@ export function CoreView({
                   ? dict.core.updateCoreTo.replace("{tag}", coreUpdateReport.latestTag)
                   : dict.core.downloadOfficial}
             </button>
-            <button
-              type="button"
-              disabled={downloadingCore}
-              onClick={() => void onImportCoreBinary()}
-              className="ui-btn-secondary h-8"
-            >
-              <FolderOpen className="h-3.5 w-3.5 text-[var(--text-tertiary)]" strokeWidth={1.5} />
-              {dict.core.importBinary}
-            </button>
-            <button
-              type="button"
-              disabled={coreBusy || downloadingCore || !coreInfo.installed}
-              onClick={() => void onToggleCore()}
-              className={coreInfo.running ? "ui-btn-secondary h-8" : "ui-btn-primary h-8"}
-            >
-              {coreInfo.running ? (
-                <>
-                  <Square className="h-3.5 w-3.5" strokeWidth={1.5} />
-                  {dict.nav.stopCore}
-                </>
-              ) : (
-                <>
-                  <Play className="h-3.5 w-3.5" strokeWidth={1.5} />
-                  {dict.nav.startCore}
-                </>
+
+            <div ref={primaryMenuRef} className="relative">
+              <button
+                type="button"
+                aria-label={dict.core.moreActions}
+                title={dict.core.moreActions}
+                aria-haspopup="menu"
+                aria-expanded={primaryMenuOpen}
+                onClick={() => {
+                  setXrayMenuOpen(false);
+                  setPrimaryMenuOpen((v) => !v);
+                }}
+                className="ui-btn-secondary h-8 w-8 p-0 text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+              >
+                <MoreHorizontal className="h-4 w-4" strokeWidth={1.6} />
+              </button>
+
+              {primaryMenuOpen && (
+                <div
+                  role="menu"
+                  className="ui-popover absolute top-full right-0 z-40 mt-1.5 min-w-[208px] space-y-0.5 p-1.5 text-[12px]"
+                >
+                  <button
+                    type="button"
+                    role="menuitem"
+                    disabled={downloadingCore}
+                    onClick={() => {
+                      setPrimaryMenuOpen(false);
+                      void onImportCoreBinary();
+                    }}
+                    className="flex w-full items-center gap-2 whitespace-nowrap rounded-[8px] px-2.5 py-1.5 text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)] disabled:opacity-50 cursor-pointer"
+                  >
+                    <FolderOpen
+                      className="h-3.5 w-3.5 shrink-0 text-[var(--text-secondary)]"
+                      strokeWidth={1.5}
+                    />
+                    <span>{dict.core.importBinary}</span>
+                  </button>
+
+                  {coreInfo.running && (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      disabled={coreBusy || downloadingCore || !coreInfo.installed}
+                      onClick={() => {
+                        setPrimaryMenuOpen(false);
+                        void onRestartCore();
+                      }}
+                      className="flex w-full items-center gap-2 whitespace-nowrap rounded-[8px] px-2.5 py-1.5 text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)] disabled:opacity-50 cursor-pointer"
+                    >
+                      <RotateCw
+                        className="h-3.5 w-3.5 shrink-0 text-[var(--text-secondary)]"
+                        strokeWidth={1.5}
+                      />
+                      <span>{dict.core.restartCore}</span>
+                    </button>
+                  )}
+
+                  <button
+                    type="button"
+                    role="menuitem"
+                    disabled={coreBusy || downloadingCore || !coreInfo.installed}
+                    onClick={() => {
+                      setPrimaryMenuOpen(false);
+                      void onToggleCore();
+                    }}
+                    className="flex w-full items-center gap-2 whitespace-nowrap rounded-[8px] px-2.5 py-1.5 text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)] disabled:opacity-50 cursor-pointer"
+                  >
+                    {coreInfo.running ? (
+                      <Square
+                        className="h-3.5 w-3.5 shrink-0 text-[var(--text-secondary)]"
+                        strokeWidth={1.5}
+                      />
+                    ) : (
+                      <Play
+                        className="h-3.5 w-3.5 shrink-0 text-[var(--text-secondary)]"
+                        strokeWidth={1.5}
+                      />
+                    )}
+                    <span>{coreInfo.running ? dict.nav.stopCore : dict.nav.startCore}</span>
+                  </button>
+
+                  <div className="my-1 border-t border-[var(--border-hairline)]" />
+
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setPrimaryMenuOpen(false);
+                      onOpenLogsDir();
+                    }}
+                    className="flex w-full items-center gap-2 whitespace-nowrap rounded-[8px] px-2.5 py-1.5 text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)] cursor-pointer"
+                  >
+                    <FolderOpen
+                      className="h-3.5 w-3.5 shrink-0 text-[var(--text-secondary)]"
+                      strokeWidth={1.5}
+                    />
+                    <span>{dict.core.openCoreDir}</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setPrimaryMenuOpen(false);
+                      onCopyJson(coreInfo.binaryPath);
+                    }}
+                    className="flex w-full items-center gap-2 whitespace-nowrap rounded-[8px] px-2.5 py-1.5 text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)] cursor-pointer"
+                  >
+                    <Copy
+                      className="h-3.5 w-3.5 shrink-0 text-[var(--text-secondary)]"
+                      strokeWidth={1.5}
+                    />
+                    <span>{dict.core.copyBinaryPath}</span>
+                  </button>
+                </div>
               )}
-            </button>
+            </div>
           </div>
         </div>
 
@@ -304,9 +471,247 @@ export function CoreView({
         )}
       </div>
 
+      {/* Optional Xray Outbound Plugin Card (Matching 2-Button Rhythm + Overflow Menu) */}
+      <div className="shrink-0 space-y-2 border-b border-[var(--border-hairline)] bg-[var(--bg-surface)] px-4 py-2.5 lg:px-5">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="min-w-0 flex-1 space-y-0.5">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-[12.5px] font-semibold text-[var(--text-primary)]">
+                {dict.core.xrayTitle}
+              </span>
+              <span
+                className="inline-flex items-center gap-1.5 rounded-full border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2 py-0.5 font-mono text-[11px]"
+                style={{
+                  color: xrayInfo.installed
+                    ? "var(--success-text)"
+                    : compiled.xrayMissing
+                      ? "var(--warning-text)"
+                      : "var(--text-secondary)",
+                }}
+              >
+                <span
+                  className="h-1.5 w-1.5 rounded-full"
+                  style={{
+                    backgroundColor: xrayInfo.installed
+                      ? "var(--success-dot)"
+                      : compiled.xrayMissing
+                        ? "var(--warning-dot)"
+                        : "var(--text-tertiary)",
+                  }}
+                />
+                {xrayInfo.installed
+                  ? `${dict.core.xrayInstalled}${xrayInfo.version ? ` (${xrayInfo.version})` : ""}`
+                  : dict.core.xrayNotInstalled}
+              </span>
+              {xrayInfo.running && xrayInfo.activeBridges > 0 && (
+                <span className="inline-flex items-center rounded-full border border-[var(--border-hairline)] bg-[var(--accent-soft)] px-2 py-0.5 font-mono text-[11px] font-medium text-[var(--accent-focus)] num-tabular">
+                  {dict.core.xrayActiveBridges.replace(
+                    "{count}",
+                    String(xrayInfo.activeBridges),
+                  )}
+                </span>
+              )}
+              {xrayUpdateReport && (
+                <span
+                  className="inline-flex items-center rounded-full border px-2 py-0.5 font-mono text-[11px] num-tabular"
+                  style={
+                    xrayUpdateReport.updateAvailable
+                      ? {
+                          borderColor: "var(--success-border)",
+                          backgroundColor: "var(--success-bg)",
+                          color: "var(--success-text)",
+                        }
+                      : {
+                          borderColor: "var(--border-hairline)",
+                          backgroundColor: "var(--bg-subtle)",
+                          color: "var(--text-secondary)",
+                        }
+                  }
+                >
+                  {xrayUpdateReport.updateAvailable
+                    ? dict.core.xrayUpdateFound.replace("{tag}", xrayUpdateReport.latestTag)
+                    : dict.core.xrayUpToDate.replace("{tag}", xrayUpdateReport.latestTag)}
+                </span>
+              )}
+            </div>
+
+            <div className="text-[11.5px] text-[var(--text-secondary)]">
+              {dict.core.xrayDesc}
+            </div>
+
+            {xrayInfo.installed && (
+              <div className="flex flex-wrap items-center gap-x-4 gap-y-0.5 font-mono text-[11px] text-[var(--text-secondary)]">
+                <span className="truncate">
+                  {dict.core.pathLabel}: {xrayInfo.binaryPath}
+                </span>
+                {xrayInfo.sha256 && (
+                  <span>
+                    {dict.core.shaLabel}: {xrayInfo.sha256.slice(0, 16)}...
+                  </span>
+                )}
+              </div>
+            )}
+          </div>
+
+          <div className="flex shrink-0 items-center gap-1.5">
+            <button
+              type="button"
+              disabled={checkingXrayUpdate || downloadingXray}
+              onClick={() => void onCheckXrayUpdate()}
+              className="ui-btn-secondary h-8"
+            >
+              <RefreshCw
+                className={`h-3.5 w-3.5 text-[var(--text-secondary)] ${
+                  checkingXrayUpdate ? "animate-spin" : ""
+                }`}
+                strokeWidth={1.5}
+              />
+              {checkingXrayUpdate ? dict.core.checkingUpdate : dict.core.checkUpdate}
+            </button>
+            <button
+              type="button"
+              disabled={downloadingXray}
+              onClick={() => void onDownloadXray()}
+              className={
+                xrayUpdateReport?.updateAvailable || (compiled.xrayMissing && !xrayInfo.installed)
+                  ? "ui-btn-primary h-8"
+                  : "ui-btn-secondary h-8"
+              }
+            >
+              <Download
+                className={`h-3.5 w-3.5 ${
+                  xrayUpdateReport?.updateAvailable || (compiled.xrayMissing && !xrayInfo.installed)
+                    ? ""
+                    : "text-[var(--text-secondary)]"
+                }`}
+                strokeWidth={1.5}
+              />
+              {downloadingXray
+                ? xrayDownloadProgress?.percent != null
+                  ? `${dict.core.downloading} ${xrayDownloadProgress.percent}%`
+                  : dict.core.downloading
+                : xrayUpdateReport?.updateAvailable
+                  ? dict.core.xrayUpdateTo.replace("{tag}", xrayUpdateReport.latestTag)
+                  : dict.core.xrayDownloadOfficial}
+            </button>
+
+            <div ref={xrayMenuRef} className="relative">
+              <button
+                type="button"
+                aria-label={dict.core.moreActions}
+                title={dict.core.moreActions}
+                aria-haspopup="menu"
+                aria-expanded={xrayMenuOpen}
+                onClick={() => {
+                  setPrimaryMenuOpen(false);
+                  setXrayMenuOpen((v) => !v);
+                }}
+                className="ui-btn-secondary h-8 w-8 p-0 text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+              >
+                <MoreHorizontal className="h-4 w-4" strokeWidth={1.6} />
+              </button>
+
+              {xrayMenuOpen && (
+                <div
+                  role="menu"
+                  className="ui-popover absolute top-full right-0 z-40 mt-1.5 min-w-[200px] space-y-0.5 p-1.5 text-[12px]"
+                >
+                  <button
+                    type="button"
+                    role="menuitem"
+                    disabled={downloadingXray}
+                    onClick={() => {
+                      setXrayMenuOpen(false);
+                      void onImportXrayBinary();
+                    }}
+                    className="flex w-full items-center gap-2 whitespace-nowrap rounded-[8px] px-2.5 py-1.5 text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)] disabled:opacity-50 cursor-pointer"
+                  >
+                    <FolderOpen
+                      className="h-3.5 w-3.5 shrink-0 text-[var(--text-secondary)]"
+                      strokeWidth={1.5}
+                    />
+                    <span>{dict.core.xrayImportBinary}</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setXrayMenuOpen(false);
+                      onCopyJson(xrayInfo.binaryPath);
+                    }}
+                    className="flex w-full items-center gap-2 whitespace-nowrap rounded-[8px] px-2.5 py-1.5 text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)] cursor-pointer"
+                  >
+                    <Copy
+                      className="h-3.5 w-3.5 shrink-0 text-[var(--text-secondary)]"
+                      strokeWidth={1.5}
+                    />
+                    <span>{dict.core.copyBinaryPath}</span>
+                  </button>
+
+                  {xrayInfo.installed && (
+                    <>
+                      <div className="my-1 border-t border-[var(--border-hairline)]" />
+                      <button
+                        type="button"
+                        role="menuitem"
+                        disabled={downloadingXray}
+                        onClick={() => {
+                          setXrayMenuOpen(false);
+                          void onUninstallXrayBinary();
+                        }}
+                        className="flex w-full items-center gap-2 whitespace-nowrap rounded-[8px] px-2.5 py-1.5 text-[var(--text-primary)] transition-colors hover:bg-[var(--danger-bg-hover)] hover:text-[var(--danger-text-on-bg)] disabled:opacity-50 cursor-pointer"
+                      >
+                        <Trash2 className="h-3.5 w-3.5 shrink-0" strokeWidth={1.5} />
+                        <span>{dict.core.xrayUninstall}</span>
+                      </button>
+                    </>
+                  )}
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+
+        {downloadingXray && xrayDownloadProgress && (
+          <div className="space-y-1.5 rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-3 py-2">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-[11.5px]">
+              <span className="font-medium text-[var(--text-primary)]">
+                {xrayPhaseLabel}
+                {xrayDownloadProgress.targetVersion
+                  ? ` (${xrayDownloadProgress.targetVersion})`
+                  : ""}
+              </span>
+              <span className="font-mono text-[11px] num-tabular text-[var(--text-secondary)]">
+                {xrayDownloadProgress.downloadedBytes > 0
+                  ? `${formatBytes(xrayDownloadProgress.downloadedBytes)}${
+                      xrayDownloadProgress.totalBytes
+                        ? ` / ${formatBytes(xrayDownloadProgress.totalBytes)}`
+                        : ""
+                    }`
+                  : ""}
+                {xrayDownloadProgress.via ? ` (${xrayDownloadProgress.via})` : ""}
+                {xrayDownloadProgress.percent != null
+                  ? ` ${xrayDownloadProgress.percent}%`
+                  : ""}
+              </span>
+            </div>
+            <div className="h-1.5 w-full overflow-hidden rounded-full bg-[var(--bg-track)]">
+              <div
+                className="h-full rounded-full transition-all duration-150"
+                style={{
+                  width: `${Math.max(5, xrayDownloadProgress.percent ?? 15)}%`,
+                  backgroundColor: "var(--success-dot)",
+                }}
+              />
+            </div>
+          </div>
+        )}
+      </div>
+
       {/* Config Header + Visual/JSON Switcher + Actions */}
-      <div className="flex shrink-0 flex-wrap items-center justify-between gap-2.5 border-b border-[var(--border-hairline)] px-5 py-3">
-        <div className="flex flex-wrap items-center gap-3">
+      <div className="flex shrink-0 flex-wrap items-center justify-between gap-2.5 border-b border-[var(--border-hairline)] px-4 py-2.5 lg:px-5">
+        <div className="flex flex-wrap items-center gap-2.5">
           <div className="inline-flex rounded-[8px] border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-0.5 text-[12px]">
             <button
               type="button"
@@ -331,6 +736,33 @@ export function CoreView({
               {dict.core.tabJson}
             </button>
           </div>
+
+          {viewMode === "json" && hasXrayConfig && (
+            <div className="inline-flex rounded-[8px] border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-0.5 text-[11.5px]">
+              <button
+                type="button"
+                onClick={() => setJsonTab("primary")}
+                className={`rounded-[6px] px-2.5 py-1 font-medium cursor-pointer ${
+                  jsonTab === "primary"
+                    ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-[var(--shadow-sm)]"
+                    : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                }`}
+              >
+                {dict.core.jsonPrimaryTab}
+              </button>
+              <button
+                type="button"
+                onClick={() => setJsonTab("xray")}
+                className={`rounded-[6px] px-2.5 py-1 font-medium cursor-pointer ${
+                  jsonTab === "xray"
+                    ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-[var(--shadow-sm)]"
+                    : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                }`}
+              >
+                {dict.core.jsonXrayTab}
+              </button>
+            </div>
+          )}
 
           <span className="rounded-full border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2 py-0.5 font-mono text-[11px] num-tabular text-[var(--text-secondary)]">
             {dict.core.treeShake}: {compiled.totalNodes} -&gt; {compiled.reachableNodes}{" "}
@@ -357,10 +789,10 @@ export function CoreView({
           </button>
           <button
             type="button"
-            onClick={() => onCopyJson(prettyJson)}
+            onClick={() => onCopyJson(activeJsonText)}
             className="ui-btn-secondary h-8"
           >
-            <Copy className="h-3.5 w-3.5 text-[var(--text-tertiary)]" strokeWidth={1.5} />
+            <Copy className="h-3.5 w-3.5 text-[var(--text-secondary)]" strokeWidth={1.5} />
             {dict.core.copyJson}
           </button>
         </div>
@@ -682,7 +1114,7 @@ export function CoreView({
       ) : (
         <div className="min-h-0 flex-1 overflow-auto bg-[var(--bg-subtle)] p-5">
           <pre className="select-text whitespace-pre font-mono text-[12px] leading-relaxed text-[var(--text-primary)]">
-            {prettyJson}
+            {activeJsonText}
           </pre>
         </div>
       )}

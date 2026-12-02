@@ -24,9 +24,11 @@ import type {
   CompileOutput,
   ConnectionHistoryPage,
   ConnectionItem,
+  ConnectProxyResult,
   CoreInfo,
   CoreUpdateCheckReport,
   DriverProbeDto,
+  ExitIpInfo,
   ExitIpReport,
   ExternalChildAlert,
   GatewayStatusDto,
@@ -71,6 +73,7 @@ import type {
   SubscriptionUndoInfo,
   SubscriptionUndoResult,
   SyncRuleSetsResult,
+  XraySidecarInfo,
 } from "../types";
 
 export type PreviewScenario =
@@ -84,7 +87,8 @@ export type PreviewScenario =
   | "uac-cancel"
   | "macos"
   | "deleted-node"
-  | "update-ready";
+  | "update-ready"
+  | "xray-missing";
 
 let mockSubSeq = 0;
 let mockPreviewSeq = 0;
@@ -121,7 +125,8 @@ function readScenario(): PreviewScenario {
     raw === "uac-cancel" ||
     raw === "macos" ||
     raw === "deleted-node" ||
-    raw === "update-ready"
+    raw === "update-ready" ||
+    raw === "xray-missing"
   ) {
     return raw;
   }
@@ -135,6 +140,7 @@ interface MockStore {
   runtimeKind: RuntimeKind;
   captureMode: CaptureMode;
   coreInfo: CoreInfo;
+  xrayInfo: XraySidecarInfo;
   settings: AppSettings;
   nodes: NodeIR[];
   chains: ProxyChain[];
@@ -258,6 +264,8 @@ const PRESET_CATALOG: Array<{
   },
 ];
 
+const NOW_SEC = Math.floor(Date.now() / 1000);
+
 const MOCK_NODES: NodeIR[] = [
   {
     id: "n-jp-02",
@@ -270,6 +278,19 @@ const MOCK_NODES: NodeIR[] = [
     region: "JP",
     wgLocalAddress: [],
     realDelayMs: 64,
+    exitIp: {
+      ip: "203.0.113.12",
+      countryCode: "JP",
+      country: "Japan",
+      region: "Tokyo",
+      city: "Tokyo",
+      isp: "BBIX Tokyo",
+      asn: "AS2497",
+      org: "Internet Initiative Japan",
+      ipType: "IPv4",
+      provider: "ipwho_is",
+      checkedAt: NOW_SEC - 180,
+    },
     rawUri: "vless://11111111-1111-1111-1111-111111111111@tokyo02.edge-relay.example:443?security=reality#JP%20Tokyo-02%20REALITY",
     createdAt: "2026-11-26T00:00:00Z",
   },
@@ -284,6 +305,19 @@ const MOCK_NODES: NodeIR[] = [
     region: "JP",
     wgLocalAddress: [],
     realDelayMs: 58,
+    exitIp: {
+      ip: "203.0.113.12",
+      countryCode: "JP",
+      country: "Japan",
+      region: "Tokyo",
+      city: "Tokyo",
+      isp: "BBIX Tokyo",
+      asn: "AS2497",
+      org: "Internet Initiative Japan",
+      ipType: "IPv4",
+      provider: "ipwho_is",
+      checkedAt: NOW_SEC - 240,
+    },
     rawUri: "hysteria2://samplepass@tokyo02.edge-relay.example:8443?sni=tokyo02.edge-relay.example#JP%20Tokyo-02%20HY2-8443",
     createdAt: "2026-11-26T00:00:00Z",
   },
@@ -298,6 +332,19 @@ const MOCK_NODES: NodeIR[] = [
     region: "HK",
     wgLocalAddress: [],
     realDelayMs: 42,
+    exitIp: {
+      ip: "198.51.100.41",
+      countryCode: "HK",
+      country: "Hong Kong",
+      region: "Kowloon",
+      city: "Hong Kong",
+      isp: "HKT Limited",
+      asn: "AS4760",
+      org: "PCCW Global",
+      ipType: "IPv4",
+      provider: "ipwho_is",
+      checkedAt: NOW_SEC - 300,
+    },
     rawUri: "hysteria2://samplepass@hk01.edge-relay.example:8443?sni=hk01.edge-relay.example#HK%20Kowloon-01%20HY2-8443",
     createdAt: "2026-11-26T00:00:00Z",
   },
@@ -312,6 +359,19 @@ const MOCK_NODES: NodeIR[] = [
     region: "HK",
     wgLocalAddress: [],
     realDelayMs: 51,
+    exitIp: {
+      ip: "198.51.100.44",
+      countryCode: "HK",
+      country: "Hong Kong",
+      region: "Hong Kong",
+      city: "Hong Kong",
+      isp: "Cloudflare Edge",
+      asn: "AS13335",
+      org: "Cloudflare, Inc.",
+      ipType: "IPv4",
+      provider: "ipwho_is",
+      checkedAt: NOW_SEC - 360,
+    },
     rawUri: "vless://22222222-2222-2222-2222-222222222222@198.51.100.20:2053?type=ws&security=tls#HK%20Kowloon-01%20WSS%20(CDN)",
     createdAt: "2026-11-26T00:00:00Z",
   },
@@ -326,6 +386,63 @@ const MOCK_NODES: NodeIR[] = [
     region: "SG",
     wgLocalAddress: [],
     realDelayMs: 118,
+    exitIp: {
+      ip: "198.51.100.88",
+      countryCode: "SG",
+      country: "Singapore",
+      region: "Central Singapore",
+      city: "Singapore",
+      isp: "DigitalOcean LLC",
+      asn: "AS14061",
+      org: "DigitalOcean Singapore",
+      ipType: "IPv4",
+      provider: "ipwho_is",
+      checkedAt: NOW_SEC - 420,
+    },
+    createdAt: "2026-11-26T00:00:00Z",
+  },
+  {
+    id: "n-tw-xhttp",
+    protocol: "vless",
+    remark: "TW Taipei-01 XHTTP-ECH",
+    server: "edge.fastok.example",
+    port: 443,
+    group: "Self-Hosted",
+    region: "TW",
+    uuid: "33333333-3333-3333-3333-333333333333",
+    tls: {
+      enabled: true,
+      serverName: "edge.fastok.example",
+      insecure: false,
+      alpn: ["h2"],
+      fingerprint: "chrome",
+      echConfigList: "cloudflare-ech.com+https://1.1.1.1/dns-query",
+    },
+    transport: {
+      transportType: "xhttp",
+      path: "/xhttp-edge",
+      host: "edge.fastok.example",
+      mode: "auto",
+      extra: null,
+      headers: {},
+    },
+    wgLocalAddress: [],
+    realDelayMs: 74,
+    exitIp: {
+      ip: "203.0.113.219",
+      countryCode: "JP",
+      country: "Japan",
+      region: "Tokyo",
+      city: "Tokyo",
+      isp: "Sakura Internet",
+      asn: "AS9370",
+      org: "Sakura Internet Inc.",
+      ipType: "IPv4",
+      provider: "ipwho_is",
+      checkedAt: NOW_SEC - 95,
+    },
+    rawUri:
+      "vless://33333333-3333-3333-3333-333333333333@edge.fastok.example:443?type=xhttp&mode=auto&path=%2Fxhttp-edge&host=edge.fastok.example&security=tls&sni=edge.fastok.example&fp=chrome&ech=cloudflare-ech.com%2Bhttps%3A%2F%2F1.1.1.1%2Fdns-query#TW%20Taipei-01%20XHTTP-ECH",
     createdAt: "2026-11-26T00:00:00Z",
   },
   {
@@ -338,6 +455,19 @@ const MOCK_NODES: NodeIR[] = [
     region: "US",
     wgLocalAddress: [],
     realDelayMs: 214,
+    exitIp: {
+      ip: "192.0.2.54",
+      countryCode: "US",
+      country: "United States",
+      region: "California",
+      city: "San Jose",
+      isp: "Comcast Cable",
+      asn: "AS7922",
+      org: "Comcast Cable Communications",
+      ipType: "IPv4",
+      provider: "ipwho_is",
+      checkedAt: NOW_SEC - 500,
+    },
     createdAt: "2026-11-26T00:00:00Z",
   },
   {
@@ -350,6 +480,19 @@ const MOCK_NODES: NodeIR[] = [
     region: "DE",
     wgLocalAddress: [],
     realDelayMs: 342,
+    exitIp: {
+      ip: "203.0.113.77",
+      countryCode: "DE",
+      country: "Germany",
+      region: "Hesse",
+      city: "Frankfurt",
+      isp: "Hetzner Online GmbH",
+      asn: "AS24940",
+      org: "Hetzner Online GmbH",
+      ipType: "IPv4",
+      provider: "ipwho_is",
+      checkedAt: NOW_SEC - 610,
+    },
     createdAt: "2026-11-26T00:00:00Z",
   },
   {
@@ -362,6 +505,7 @@ const MOCK_NODES: NodeIR[] = [
     region: "UK",
     wgLocalAddress: [],
     realDelayMs: -1,
+    exitIp: null,
     createdAt: "2026-11-26T00:00:00Z",
   },
 ];
@@ -373,8 +517,43 @@ const MOCK_CHAINS: ProxyChain[] = [
     hops: ["n-hk-01", "n-us-01"],
     enabled: true,
     realDelayMs: 186,
+    exitIp: {
+      ip: "192.0.2.54",
+      countryCode: "US",
+      country: "United States",
+      region: "California",
+      city: "San Jose",
+      isp: "Comcast Cable",
+      asn: "AS7922",
+      org: "Comcast Cable Communications",
+      ipType: "IPv4",
+      provider: "ipwho_is",
+      checkedAt: NOW_SEC - 140,
+    },
     description: null,
     createdAt: "2026-11-27T10:00:00Z",
+  },
+  {
+    id: "c-hk-xhttp",
+    name: "HK IPLC -> TW XHTTP-ECH",
+    hops: ["n-hk-01", "n-tw-xhttp"],
+    enabled: true,
+    realDelayMs: 124,
+    exitIp: {
+      ip: "203.0.113.219",
+      countryCode: "JP",
+      country: "Japan",
+      region: "Tokyo",
+      city: "Tokyo",
+      isp: "Sakura Internet",
+      asn: "AS9370",
+      org: "Sakura Internet Inc.",
+      ipType: "IPv4",
+      provider: "ipwho_is",
+      checkedAt: NOW_SEC - 95,
+    },
+    description: null,
+    createdAt: "2026-11-27T10:03:00Z",
   },
   {
     id: "c-jp-sg-de",
@@ -382,6 +561,19 @@ const MOCK_CHAINS: ProxyChain[] = [
     hops: ["n-jp-02", "n-sg-01", "n-de-01"],
     enabled: true,
     realDelayMs: 278,
+    exitIp: {
+      ip: "203.0.113.77",
+      countryCode: "DE",
+      country: "Germany",
+      region: "Hesse",
+      city: "Frankfurt",
+      isp: "Hetzner Online GmbH",
+      asn: "AS24940",
+      org: "Hetzner Online GmbH",
+      ipType: "IPv4",
+      provider: "ipwho_is",
+      checkedAt: NOW_SEC - 320,
+    },
     description: null,
     createdAt: "2026-11-27T10:05:00Z",
   },
@@ -555,6 +747,14 @@ const store: MockStore = {
     netguardArmed: true,
     netguardRecoveredFromCrash: false,
   },
+  xrayInfo: {
+    installed: true,
+    running: true,
+    version: "26.11.9",
+    binaryPath: "core/xray.exe",
+    sha256: "8d969eef6ecad3c29a3a629280e686cf0c3f5d5a86aff3ca12020c923adc6c92",
+    activeBridges: 2,
+  },
   settings: {
     locale: "zh-CN",
     theme: "system",
@@ -615,6 +815,12 @@ const store: MockStore = {
       "100.64.0.0/10",
       "198.19.0.0/16",
     ],
+    exitIpCheckEnabled: true,
+    exitIpProvider: "ipwho_is",
+    exitIpCustomUrl: null,
+    exitIpCustomAuth: null,
+    lastTakeoverSysProxy: true,
+    lastTakeoverCaptureMode: "apps",
     router: {
       enabled: false,
       transparentMode: "redirect_tproxy",
@@ -739,7 +945,173 @@ function computeMissingTargets(): MissingAppTargetWarning[] {
   return missing;
 }
 
+function mockNodeRequiresXray(node: NodeIR): boolean {
+  const t = (node.transport?.transportType ?? "").trim().toLowerCase();
+  if (t === "xhttp" || t === "splithttp") return true;
+  if (node.tls?.echConfigList && node.tls.echConfigList.trim().length > 0) return true;
+  if (
+    node.protocol === "vless" &&
+    node.vlessEncryption &&
+    node.vlessEncryption.trim().length > 0 &&
+    node.vlessEncryption.trim().toLowerCase() !== "none"
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function buildMockExitIp(
+  region: string | null | undefined,
+  provider: string,
+  salt = 0,
+): ExitIpInfo {
+  const code = (region || "US").toUpperCase() === "UK" ? "GB" : (region || "US").toUpperCase();
+  const table: Record<
+    string,
+    { ip: string; country: string; region: string; city: string; isp: string; asn: string; org: string }
+  > = {
+    JP: {
+      ip: `203.0.113.${12 + (salt % 200)}`,
+      country: "Japan",
+      region: "Tokyo",
+      city: "Tokyo",
+      isp: "BBIX Tokyo",
+      asn: "AS2497",
+      org: "Internet Initiative Japan",
+    },
+    HK: {
+      ip: `198.51.100.${41 + (salt % 180)}`,
+      country: "Hong Kong",
+      region: "Kowloon",
+      city: "Hong Kong",
+      isp: "HKT Limited",
+      asn: "AS4760",
+      org: "PCCW Global",
+    },
+    SG: {
+      ip: `198.51.100.${88 + (salt % 140)}`,
+      country: "Singapore",
+      region: "Central Singapore",
+      city: "Singapore",
+      isp: "DigitalOcean LLC",
+      asn: "AS14061",
+      org: "DigitalOcean Singapore",
+    },
+    US: {
+      ip: `192.0.2.${54 + (salt % 180)}`,
+      country: "United States",
+      region: "California",
+      city: "San Jose",
+      isp: "Comcast Cable",
+      asn: "AS7922",
+      org: "Comcast Cable Communications",
+    },
+    DE: {
+      ip: `203.0.113.${77 + (salt % 150)}`,
+      country: "Germany",
+      region: "Hesse",
+      city: "Frankfurt",
+      isp: "Hetzner Online GmbH",
+      asn: "AS24940",
+      org: "Hetzner Online GmbH",
+    },
+    TW: {
+      ip: `203.0.113.${165 + (salt % 60)}`,
+      country: "Taiwan",
+      region: "Taipei",
+      city: "Taipei",
+      isp: "HiNet Chunghwa Telecom",
+      asn: "AS3462",
+      org: "Data Communication Business Group",
+    },
+  };
+  const entry = table[code] ?? table.US;
+  return {
+    ip: entry.ip,
+    countryCode: code.length === 2 ? code : "US",
+    country: entry.country,
+    region: entry.region,
+    city: entry.city,
+    isp: entry.isp,
+    asn: entry.asn,
+    org: entry.org,
+    ipType: "IPv4",
+    provider: provider || "ipwho_is",
+    checkedAt: Math.floor(Date.now() / 1000),
+  };
+}
+
 function buildCompiled(): CompileOutput {
+  const xrayNodes = store.nodes.filter(mockNodeRequiresXray);
+  const xrayRequired = xrayNodes.length > 0;
+  const xrayMissing = xrayRequired && !store.xrayInfo.installed;
+  const xrayBridgedNodeIds = xrayRequired && store.xrayInfo.installed ? xrayNodes.map((n) => n.id) : [];
+  const xrayProbePorts = xrayBridgedNodeIds.map((_, idx) => 10840 + idx);
+  store.xrayInfo.activeBridges = xrayBridgedNodeIds.length;
+  store.xrayInfo.running = store.coreInfo.running && store.xrayInfo.installed && xrayRequired;
+
+  const xrayConfig =
+    xrayRequired && store.xrayInfo.installed
+      ? {
+          log: { loglevel: "warning" },
+          dns: { servers: [store.settings.dnsLocalServer] },
+          inbounds: xrayNodes.map((_, idx) => ({
+            tag: `xr-in-${idx}`,
+            listen: "127.0.0.1",
+            port: 10840 + idx,
+            protocol: "socks",
+            settings: {
+              auth: "password",
+              accounts: [{ user: `xr_${idx}`, pass: "***" }],
+              udp: true,
+              ip: "127.0.0.1",
+            },
+          })),
+          outbounds: xrayNodes.map((n, idx) => ({
+            tag: `xr-out-${idx}`,
+            protocol: n.protocol,
+            settings: {
+              vnext: [
+                {
+                  address: n.server,
+                  port: n.port,
+                  users: [
+                    {
+                      id: n.uuid ?? "00000000-0000-0000-0000-000000000000",
+                      encryption: n.vlessEncryption || "none",
+                    },
+                  ],
+                },
+              ],
+            },
+            streamSettings: {
+              network: n.transport?.transportType || "xhttp",
+              security: n.tls?.enabled ? "tls" : "none",
+              ...(n.tls?.echConfigList
+                ? { tlsSettings: { serverName: n.tls.serverName, echConfigList: n.tls.echConfigList } }
+                : {}),
+              ...(n.transport?.transportType === "xhttp"
+                ? {
+                    xhttpSettings: {
+                      path: n.transport.path || "/",
+                      host: n.transport.host || "",
+                      mode: n.transport.mode || "auto",
+                    },
+                  }
+                : {}),
+            },
+          })),
+          routing: {
+            domainStrategy: "AsIs",
+            rules: xrayNodes.map((_, idx) => ({
+              type: "field",
+              inboundTag: [`xr-in-${idx}`],
+              outboundTag: `xr-out-${idx}`,
+            })),
+          },
+        }
+      : null;
+
   return {
     config: {
       log: { level: store.settings.logLevel, timestamp: true },
@@ -771,6 +1143,12 @@ function buildCompiled(): CompileOutput {
     synthesizedGroups: ["main-exit", "auto-us"],
     controlSecret: "preview-secret",
     missingAppRuleTargets: computeMissingTargets(),
+    xrayConfig,
+    xrayRequired,
+    xrayMissing,
+    xrayBridgedNodeIds,
+    xrayProbePorts,
+    skippedXrayAutoNodes: xrayMissing ? xrayNodes.length : 0,
   };
 }
 
@@ -1292,12 +1670,36 @@ function ensureInit(): void {
     installed: sc !== "empty",
     running: sc !== "empty",
     version: sc === "empty" ? null : "1.14.4",
-    binaryPath: isMac ? "/Applications/Bypax.app/Contents/MacOS/sing-box" : "core/sing-box.exe",
+    binaryPath: isRouter
+      ? "/etc/bypax/core/sing-box"
+      : isMac
+        ? "/Applications/Bypax.app/Contents/MacOS/sing-box"
+        : "core/sing-box.exe",
     sha256: sc === "empty" ? null : "a4d912f9b38c6e1189f4e2a177c2d091",
-    portableMode: !isMac,
-    dataDir: isMac ? "~/Library/Application Support/Bypax" : "C:\\Tools\\Bypax\\bypax-data",
-    netguardArmed: sc !== "empty",
+    portableMode: !isMac && !isRouter,
+    dataDir: isRouter
+      ? "/etc/bypax"
+      : isMac
+        ? "~/Library/Application Support/Bypax"
+        : "C:\\Tools\\Bypax\\bypax-data",
+    netguardArmed: !isRouter && sc !== "empty",
     netguardRecoveredFromCrash: false,
+  };
+
+  const xrayInstalled = sc !== "empty" && sc !== "xray-missing";
+  store.xrayInfo = {
+    installed: xrayInstalled,
+    running: xrayInstalled && store.coreInfo.running,
+    version: xrayInstalled ? "26.11.9" : null,
+    binaryPath: isRouter
+      ? "/etc/bypax/core/xray"
+      : isMac
+        ? "/Applications/Bypax.app/Contents/MacOS/xray"
+        : "core/xray.exe",
+    sha256: xrayInstalled
+      ? "8d969eef6ecad3c29a3a629280e686cf0c3f5d5a86aff3ca12020c923adc6c92"
+      : null,
+    activeBridges: xrayInstalled ? 1 : 0,
   };
 
   const legacyConflict = sc === "legacy-conflict";
@@ -1554,6 +1956,7 @@ export const mockBackend = {
       runtimeKind: store.runtimeKind,
       captureMode: store.captureMode,
       coreInfo: { ...store.coreInfo },
+      xrayInfo: { ...store.xrayInfo },
       settings: {
         ...store.settings,
         router: store.settings.router ? { ...store.settings.router } : undefined,
@@ -1735,6 +2138,11 @@ export const mockBackend = {
       let username: string | undefined;
       let password: string | undefined;
       let tlsEnabled = false;
+      let queryParams: URLSearchParams | null = null;
+      const qIdx = bodyPart.indexOf("?");
+      if (qIdx >= 0) {
+        queryParams = new URLSearchParams(bodyPart.slice(qIdx + 1));
+      }
 
       if (lower.startsWith("http://") || lower.startsWith("https://")) {
         protocol = "http";
@@ -1815,6 +2223,25 @@ export const mockBackend = {
       }
 
       const finalRemark = remark || `${server}:${port}`;
+      const rawType = queryParams?.get("type")?.trim().toLowerCase() || "";
+      const normType = rawType === "splithttp" ? "xhttp" : rawType;
+      const secParam = queryParams?.get("security")?.trim().toLowerCase() || "";
+      const echParam = queryParams?.get("ech")?.trim() || null;
+      const spxParam = queryParams?.get("spx")?.trim() || null;
+      const pcsParam = queryParams?.get("pcs")?.trim() || null;
+      const vcnParam = queryParams?.get("vcn")?.trim() || null;
+      const pbkParam = queryParams?.get("pbk")?.trim() || undefined;
+      const sidParam = queryParams?.get("sid")?.trim() || undefined;
+      const sniParam = queryParams?.get("sni")?.trim() || server;
+      const fpParam = queryParams?.get("fp")?.trim() || undefined;
+      const encParam = queryParams?.get("encryption")?.trim() || null;
+      const hasTls =
+        tlsEnabled ||
+        secParam === "tls" ||
+        secParam === "reality" ||
+        Boolean(echParam) ||
+        Boolean(pbkParam);
+
       added.push({
         id: `n-${protocol}-${Date.now()}-${idx}`,
         protocol,
@@ -1825,7 +2252,37 @@ export const mockBackend = {
         region: inferMockRegion(`${finalRemark} ${server}`),
         username,
         password,
-        tls: tlsEnabled ? { enabled: true, serverName: server, insecure: false, alpn: [] } : undefined,
+        vlessEncryption:
+          protocol === "vless" && encParam && encParam.toLowerCase() !== "none"
+            ? encParam
+            : undefined,
+        tls: hasTls
+          ? {
+              enabled: true,
+              serverName: sniParam,
+              insecure: queryParams?.get("insecure") === "1",
+              alpn: [],
+              fingerprint: fpParam,
+              realityPublicKey: pbkParam,
+              realityShortId: sidParam,
+              realitySpiderX: spxParam,
+              echConfigList: echParam,
+              pinnedPeerCertSha256: pcsParam,
+              verifyPeerCertByName: vcnParam,
+            }
+          : undefined,
+        transport:
+          normType && normType !== "tcp"
+            ? {
+                transportType: normType,
+                path: queryParams?.get("path") || "/",
+                host: queryParams?.get("host") || undefined,
+                serviceName: queryParams?.get("serviceName") || undefined,
+                mode: queryParams?.get("mode") || null,
+                extra: queryParams?.get("extra") || null,
+                headers: {},
+              }
+            : undefined,
         wgLocalAddress: [],
         realDelayMs: 65 + idx * 24,
         rawUri: line,
@@ -2684,6 +3141,24 @@ export const mockBackend = {
 
   selectMainNode(id: string): SelectNodeResult {
     ensureInit();
+    if (!store.xrayInfo.installed) {
+      if (id.startsWith("chain:")) {
+        const cid = id.slice("chain:".length);
+        const chain = store.chains.find((c) => c.id === cid);
+        const needsXray = chain?.hops.some((hid) => {
+          const hop = store.nodes.find((n) => n.id === hid);
+          return hop ? mockNodeRequiresXray(hop) : false;
+        });
+        if (needsXray) {
+          throw new Error("XRAY_NOT_INSTALLED");
+        }
+      } else {
+        const node = store.nodes.find((n) => n.id === id);
+        if (node && mockNodeRequiresXray(node)) {
+          throw new Error("XRAY_NOT_INSTALLED");
+        }
+      }
+    }
     store.settings.mainNodeId = id;
     return { hotSwitched: store.coreInfo.running, mainNodeId: id, compiled: buildCompiled() };
   },
@@ -2702,6 +3177,9 @@ export const mockBackend = {
     if (enabled && !store.coreInfo.installed) {
       throw new Error("CORE_NOT_INSTALLED");
     }
+    if (enabled && !store.coreInfo.running) {
+      store.coreInfo.running = true;
+    }
     store.settings.systemProxyEnabled = enabled;
     store.coreInfo.netguardArmed = enabled;
     return { ...store.coreInfo };
@@ -2712,12 +3190,19 @@ export const mockBackend = {
     if (mode !== "off" && (!store.serviceStatus.connected || store.serviceStatus.mode === "off")) {
       throw new Error("SERVICE_OFF");
     }
+    if (mode !== "off" && !store.coreInfo.running) {
+      if (!store.coreInfo.installed) throw new Error("CORE_NOT_INSTALLED");
+      store.coreInfo.running = true;
+    }
     store.captureMode = mode;
     store.settings.appProxyEnabled = mode === "apps";
     store.settings.tunEnabled = mode === "tun";
     store.serviceStatus.appProxyRunning = mode === "apps";
     store.serviceStatus.tunRunning = mode === "tun";
     if (mode === "tun") {
+      // Auto-disarm redundant System Proxy when TUN takes over all traffic
+      store.settings.systemProxyEnabled = false;
+      store.coreInfo.netguardArmed = false;
       // Clear HVCI fault when falling back to TUN
       store.serviceStatus.error = null;
       store.serviceStatus.errorKind = null;
@@ -3265,23 +3750,39 @@ export const mockBackend = {
     ensureInit();
     const chain = store.chains.find((c) => c.id === chainId);
     if (!chain) {
-      return { nodeId: `chain:${chainId}`, kind: "real", delayMs: -1, error: "Chain not found" };
+      return { nodeId: `chain:${chainId}`, kind: "real", delayMs: -1, error: "Chain not found", exitIp: null };
     }
-    const hopDelays = chain.hops.map(
-      (hid) => store.nodes.find((n) => n.id === hid)?.realDelayMs ?? null,
-    );
+    const hops = chain.hops.map((hid) => store.nodes.find((n) => n.id === hid) ?? null);
+    if (!store.xrayInfo.installed && hops.some((h) => h && mockNodeRequiresXray(h))) {
+      return {
+        nodeId: `chain:${chainId}`,
+        kind: "real",
+        delayMs: -1,
+        error: "XRAY_NOT_INSTALLED",
+        exitIp: null,
+      };
+    }
+    const hopDelays = hops.map((h) => h?.realDelayMs ?? null);
     const hasFailedHop = hopDelays.some((d) => d != null && d < 0);
     const ms = hasFailedHop
       ? -1
       : hopDelays.reduce<number>((sum, d) => sum + (d && d > 0 ? d : 90), 0);
+    const exitHop = hops[hops.length - 1] ?? null;
+    const nextExitIp =
+      ms > 0 && store.settings.exitIpCheckEnabled
+        ? exitHop?.exitIp
+          ? { ...exitHop.exitIp, provider: store.settings.exitIpProvider, checkedAt: Math.floor(Date.now() / 1000) }
+          : buildMockExitIp(exitHop?.region, store.settings.exitIpProvider, 3)
+        : chain.exitIp ?? null;
     store.chains = store.chains.map((c) =>
-      c.id === chainId ? { ...c, realDelayMs: ms } : c,
+      c.id === chainId ? { ...c, realDelayMs: ms, exitIp: nextExitIp } : c,
     );
     return {
       nodeId: `chain:${chainId}`,
       kind: "real",
       delayMs: ms,
       error: ms < 0 ? "Hop unreachable" : null,
+      exitIp: nextExitIp,
     };
   },
 
@@ -3428,23 +3929,92 @@ export const mockBackend = {
     ensureInit();
     const ids = nodeIds.length > 0 ? nodeIds : store.nodes.map((n) => n.id);
     return ids.map((id, idx) => {
+      const target = store.nodes.find((n) => n.id === id);
+      if (target && !store.xrayInfo.installed && mockNodeRequiresXray(target)) {
+        store.nodes = store.nodes.map((n) => (n.id === id ? { ...n, realDelayMs: -1 } : n));
+        return {
+          nodeId: id,
+          kind: "real",
+          delayMs: -1,
+          error: "XRAY_NOT_INSTALLED",
+          exitIp: null,
+        };
+      }
       const ms = id === "n-uk-01" ? -1 : 54 + idx * 37;
+      const nextExitIp =
+        ms > 0 && store.settings.exitIpCheckEnabled && target
+          ? target.id === "n-tw-xhttp"
+            ? {
+                ...(target.exitIp ?? buildMockExitIp("JP", store.settings.exitIpProvider, idx)),
+                provider: store.settings.exitIpProvider,
+                checkedAt: Math.floor(Date.now() / 1000),
+              }
+            : buildMockExitIp(target.region, store.settings.exitIpProvider, idx)
+          : target?.exitIp ?? null;
       store.nodes = store.nodes.map((n) =>
-        n.id === id ? { ...n, realDelayMs: ms } : n,
+        n.id === id ? { ...n, realDelayMs: ms, exitIp: nextExitIp } : n,
       );
       return {
         nodeId: id,
         kind: "real",
         delayMs: ms,
         error: ms < 0 ? "Probe timed out" : null,
+        exitIp: nextExitIp,
       };
     });
+  },
+
+  probeSingleExitIp(targetId: string): ExitIpInfo {
+    ensureInit();
+    const prov = store.settings.exitIpProvider || "ipwho_is";
+    if (targetId.startsWith("chain:")) {
+      const cid = targetId.slice("chain:".length);
+      const chain = store.chains.find((c) => c.id === cid);
+      const lastHop = chain ? store.nodes.find((n) => n.id === chain.hops[chain.hops.length - 1]) : null;
+      const info =
+        lastHop?.id === "n-tw-xhttp"
+          ? {
+              ...(lastHop.exitIp ?? buildMockExitIp("JP", prov, 7)),
+              provider: prov,
+              checkedAt: Math.floor(Date.now() / 1000),
+            }
+          : buildMockExitIp(lastHop?.region ?? "US", prov, Date.now() % 50);
+      store.chains = store.chains.map((c) => (c.id === cid ? { ...c, exitIp: info } : c));
+      return info;
+    }
+    const node = store.nodes.find((n) => n.id === targetId);
+    const info =
+      node?.id === "n-tw-xhttp"
+        ? {
+            ...(node.exitIp ?? buildMockExitIp("JP", prov, 9)),
+            provider: prov,
+            checkedAt: Math.floor(Date.now() / 1000),
+          }
+        : buildMockExitIp(node?.region ?? "US", prov, Date.now() % 50);
+    store.nodes = store.nodes.map((n) => (n.id === targetId ? { ...n, exitIp: info } : n));
+    return info;
+  },
+
+  testExitIpProvider(
+    provider: string,
+    customUrl?: string | null,
+    _customAuth?: string | null,
+  ): ExitIpInfo {
+    ensureInit();
+    if (provider === "custom") {
+      const clean = (customUrl ?? "").trim();
+      if (!/^https?:\/\//i.test(clean)) {
+        throw new Error("Custom Exit IP URL must start with http:// or https://");
+      }
+    }
+    return buildMockExitIp("JP", provider || "ipwho_is", 5);
   },
 
   startCore(): [CoreInfo, PreflightReport] {
     ensureInit();
     store.coreInfo.installed = true;
     store.coreInfo.running = true;
+    buildCompiled();
     return [
       { ...store.coreInfo },
       { ok: true, exitCode: 0, stdout: "preflight ok", stderr: "", deprecatedWarnings: [] },
@@ -3455,12 +4025,121 @@ export const mockBackend = {
     ensureInit();
     store.coreInfo.running = false;
     store.coreInfo.netguardArmed = false;
+    store.xrayInfo.running = false;
     store.settings.systemProxyEnabled = false;
+    store.settings.appProxyEnabled = false;
+    store.settings.tunEnabled = false;
     store.captureMode = "off";
     store.serviceStatus.appProxyRunning = false;
     store.serviceStatus.tunRunning = false;
     store.appProxyStatus.running = false;
     return { ...store.coreInfo };
+  },
+
+  connectProxy(): ConnectProxyResult {
+    ensureInit();
+    if (!store.coreInfo.installed) {
+      throw new Error("CORE_NOT_INSTALLED");
+    }
+    if (store.nodes.length === 0) {
+      throw new Error("NO_NODES_CONFIGURED");
+    }
+    store.coreInfo.running = true;
+    const savedSys = store.settings.lastTakeoverSysProxy;
+    const savedCap = store.settings.lastTakeoverCaptureMode as CaptureMode | null | undefined;
+    let targetSys = savedSys ?? false;
+    let targetCap: CaptureMode =
+      savedCap === "apps" || savedCap === "tun" || savedCap === "off" ? savedCap : "off";
+    if (!targetSys && targetCap === "off") {
+      targetSys = true;
+    }
+
+    let needsAuthFor: CaptureMode | null = null;
+    if (targetCap !== "off" && (!store.serviceStatus.connected || store.serviceStatus.mode === "off")) {
+      needsAuthFor = targetCap;
+      targetCap = "off";
+    }
+
+    if (targetCap === "tun") {
+      targetSys = false;
+    }
+
+    store.captureMode = targetCap;
+    store.settings.systemProxyEnabled = targetSys;
+    store.settings.appProxyEnabled = targetCap === "apps";
+    store.settings.tunEnabled = targetCap === "tun";
+    store.coreInfo.netguardArmed = targetSys;
+    store.serviceStatus.appProxyRunning = targetCap === "apps";
+    store.serviceStatus.tunRunning = targetCap === "tun";
+    store.appProxyStatus.running = targetCap === "apps";
+    buildCompiled();
+
+    return {
+      coreInfo: { ...store.coreInfo },
+      settings: { ...store.settings },
+      captureMode: store.captureMode,
+      preflight: { ok: true, exitCode: 0, stdout: "preflight ok", stderr: "", deprecatedWarnings: [] },
+      needsAuthFor,
+    };
+  },
+
+  disconnectProxy(): CoreInfo {
+    ensureInit();
+    store.settings.lastTakeoverSysProxy = store.settings.systemProxyEnabled;
+    store.settings.lastTakeoverCaptureMode = store.captureMode;
+    return this.stopCore();
+  },
+
+  checkXrayUpdate(): CoreUpdateCheckReport {
+    ensureInit();
+    return {
+      installedVersion: store.xrayInfo.version,
+      latestVersion: "26.11.9",
+      latestTag: "v26.11.9",
+      updateAvailable: !store.xrayInfo.installed,
+      assetName: "Xray-windows-64.zip",
+      downloadUrl: "https://github.com/XTLS/Xray-core/releases",
+      checkedVia: "direct",
+    };
+  },
+
+  downloadOfficialXray(): XraySidecarInfo {
+    ensureInit();
+    store.xrayInfo = {
+      ...store.xrayInfo,
+      installed: true,
+      version: "26.11.9",
+      sha256: "8d969eef6ecad3c29a3a629280e686cf0c3f5d5a86aff3ca12020c923adc6c92",
+    };
+    buildCompiled();
+    return { ...store.xrayInfo };
+  },
+
+  importXrayBinary(path: string): XraySidecarInfo {
+    ensureInit();
+    store.xrayInfo = {
+      ...store.xrayInfo,
+      installed: true,
+      version: "26.11.9",
+      binaryPath: path || store.xrayInfo.binaryPath,
+      sha256: "8d969eef6ecad3c29a3a629280e686cf0c3f5d5a86aff3ca12020c923adc6c92",
+    };
+    buildCompiled();
+    return { ...store.xrayInfo };
+  },
+
+  uninstallXrayBinary(): XraySidecarInfo {
+    ensureInit();
+    store.xrayInfo = {
+      ...store.xrayInfo,
+      installed: false,
+      running: false,
+      version: null,
+      sha256: null,
+      activeBridges: 0,
+    };
+    buildCompiled();
+    return { ...store.xrayInfo };
   },
 
   downloadOfficialCore(): CoreInfo {

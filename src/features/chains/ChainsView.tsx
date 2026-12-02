@@ -50,11 +50,13 @@ import { FlowEdge, type BypaxFlowEdge } from "../../components/flow/FlowEdge";
 import { NodeLabel, RegionFlag } from "../../components/RegionFlag";
 import { SignalBars } from "../../components/SignalBars";
 import type { Dict } from "../../i18n";
-import type { NodeIR, ProxyChain } from "../../types";
+import type { NodeIR, ProxyChain, XraySidecarInfo } from "../../types";
 import {
   delayColorVar,
   formatLatency,
   middleTruncate,
+  nodeRequiresXraySidecar,
+  nodeXrayMicroTags,
   PROTO_BADGES,
   validateChainHops,
 } from "../../utils/nodes";
@@ -73,6 +75,7 @@ interface ChainsViewProps {
   dict: Dict;
   nodes: NodeIR[];
   chains: ProxyChain[];
+  xrayInfo: XraySidecarInfo;
   mainNodeId?: string | null;
   initialChainId?: string | null;
   testingChainId: string | null;
@@ -81,6 +84,7 @@ interface ChainsViewProps {
   onTestChainDelay: (chainId: string) => Promise<void>;
   onSelectMainChain: (chainId: string) => Promise<void>;
   onGoToNodes: () => void;
+  onOpenCoreView: () => void;
 }
 
 interface EndpointNodeData extends Record<string, unknown> {
@@ -221,9 +225,23 @@ function ChainHopCard({ data, selected }: NodeProps<Node<HopNodeData, "chainHop"
 
         <div className="flex shrink-0 items-center gap-1">
           {node && (
-            <span className="rounded-[5px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono text-[10.5px] font-medium text-[var(--text-secondary)]">
-              {PROTO_BADGES[node.protocol]}
-            </span>
+            <>
+              <span className="rounded-[5px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono text-[10.5px] font-medium text-[var(--text-secondary)]">
+                {PROTO_BADGES[node.protocol]}
+              </span>
+              {(() => {
+                const microTags = nodeXrayMicroTags(node);
+                if (microTags.length === 0) return null;
+                return (
+                  <span
+                    title={microTags.join(" / ")}
+                    className="rounded-[5px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1 py-0.5 font-mono text-[9.5px] text-[var(--accent-focus)]"
+                  >
+                    {microTags[0]}
+                  </span>
+                );
+              })()}
+            </>
           )}
           <button
             type="button"
@@ -494,6 +512,7 @@ function ChainsStudioInner({
   dict,
   nodes,
   chains,
+  xrayInfo,
   mainNodeId,
   initialChainId,
   testingChainId,
@@ -502,6 +521,7 @@ function ChainsStudioInner({
   onTestChainDelay,
   onSelectMainChain,
   onGoToNodes,
+  onOpenCoreView,
 }: ChainsViewProps) {
   const { fitView, screenToFlowPosition } = useReactFlow();
   const nodesInitialized = useNodesInitialized();
@@ -990,6 +1010,7 @@ function ChainsStudioInner({
         hops: pipeline.orderedHops,
         enabled: activeSavedChain?.enabled ?? true,
         realDelayMs: activeSavedChain?.realDelayMs ?? null,
+        exitIp: activeSavedChain?.exitIp ?? null,
         description: activeSavedChain?.description ?? null,
         createdAt: activeSavedChain?.createdAt ?? new Date().toISOString(),
       };
@@ -1038,6 +1059,14 @@ function ChainsStudioInner({
   const isMainExit = Boolean(activeChainTarget && mainNodeId === activeChainTarget);
   const canSave = Boolean(draftName.trim()) && validation.valid && !saving;
   const isTestingCurrent = Boolean(draftId && testingChainId === draftId);
+  const activeChainNeedsXray = useMemo(
+    () =>
+      pipeline.orderedHops.some((hopId) => {
+        const hopNode = nodeById.get(hopId);
+        return hopNode ? nodeRequiresXraySidecar(hopNode) : false;
+      }),
+    [nodeById, pipeline.orderedHops],
+  );
 
   return (
     <section className="flex min-h-0 flex-1 flex-col overflow-hidden">
@@ -1246,6 +1275,11 @@ function ChainsStudioInner({
                         </div>
                         <div className="flex items-center gap-1.5 font-mono text-[10.5px] text-[var(--text-secondary)] num-tabular">
                           <span>{PROTO_BADGES[n.protocol]}</span>
+                          {nodeXrayMicroTags(n)[0] && (
+                            <span className="rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-1 text-[9.5px] text-[var(--accent-focus)]">
+                              {nodeXrayMicroTags(n)[0]}
+                            </span>
+                          )}
                           <span>{"\u00b7"}</span>
                           <span style={{ color: delayColorVar(n.realDelayMs) }}>
                             {formatLatency(n.realDelayMs)}
@@ -1355,6 +1389,25 @@ function ChainsStudioInner({
                     placeholder={dict.chains.namePlaceholder}
                     className="w-64 bg-transparent text-[12.5px] font-semibold text-[var(--text-primary)] outline-none placeholder:font-normal placeholder:text-[var(--text-tertiary)]"
                   />
+                  {activeChainNeedsXray &&
+                    (xrayInfo.installed ? (
+                      <span className="shrink-0 rounded-[6px] border border-[var(--border-hairline)] bg-[var(--accent-soft)] px-1.5 py-0.5 font-mono text-[10.5px] font-medium text-[var(--accent-focus)]">
+                        {dict.chains.xrayBridgeBadge}
+                      </span>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={onOpenCoreView}
+                        className="shrink-0 rounded-[6px] border px-1.5 py-0.5 text-[10.5px] font-medium cursor-pointer"
+                        style={{
+                          borderColor: "var(--warning-border)",
+                          backgroundColor: "var(--warning-bg)",
+                          color: "var(--warning-text)",
+                        }}
+                      >
+                        {dict.nodes.needsXrayChip}
+                      </button>
+                    ))}
                 </div>
               </Panel>
 
@@ -1405,6 +1458,27 @@ function ChainsStudioInner({
                           .replace("{relay}", validation.httpOverUdpWarnings[0].relayRemark)
                           .replace("{next}", validation.httpOverUdpWarnings[0].nextRemark)}
                       </span>
+                    </div>
+                  )}
+
+                  {activeChainNeedsXray && !xrayInfo.installed && (
+                    <div
+                      className="flex flex-wrap items-center gap-2 rounded-[10px] border px-3 py-1.5 text-[11.5px] font-medium shadow-[var(--shadow-sm)]"
+                      style={{
+                        borderColor: "var(--warning-border)",
+                        backgroundColor: "var(--warning-bg)",
+                        color: "var(--warning-text)",
+                      }}
+                    >
+                      <AlertTriangle className="h-3.5 w-3.5 shrink-0" strokeWidth={1.6} />
+                      <span>{dict.chains.warnXrayMissing}</span>
+                      <button
+                        type="button"
+                        onClick={onOpenCoreView}
+                        className="ui-btn-secondary h-6 px-2 text-[11px]"
+                      >
+                        {dict.chains.installXrayBtn}
+                      </button>
                     </div>
                   )}
 
