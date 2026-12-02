@@ -1,7 +1,7 @@
 use crate::model::{NodeIR, Protocol, TlsConfig, TransportConfig};
 use crate::parser::{
-    first_port_from_ranges, normalize_hop_interval, normalize_port_ranges, parse_bandwidth_mbps,
-    ImportSummary,
+    first_port_from_ranges, normalize_extra_json, normalize_hop_interval, normalize_port_ranges,
+    normalize_vless_encryption, parse_bandwidth_mbps, ImportSummary,
 };
 use anyhow::{anyhow, Result};
 use saphyr::{LoadableYamlNode, Yaml};
@@ -98,6 +98,53 @@ fn yaml_str_list(node: &Yaml<'_>, key: &str) -> Vec<String> {
     }
 }
 
+fn yaml_to_json(node: &Yaml<'_>) -> Option<serde_json::Value> {
+    match node {
+        Yaml::Value(saphyr::Scalar::Null) => Some(serde_json::Value::Null),
+        Yaml::Value(saphyr::Scalar::Boolean(b)) => Some(serde_json::Value::Bool(*b)),
+        Yaml::Value(saphyr::Scalar::Integer(i)) => Some(serde_json::Value::Number((*i).into())),
+        Yaml::Value(saphyr::Scalar::FloatingPoint(f)) => {
+            serde_json::Number::from_f64(f.into_inner()).map(serde_json::Value::Number)
+        }
+        Yaml::Value(saphyr::Scalar::String(s)) => Some(serde_json::Value::String(s.to_string())),
+        Yaml::Sequence(seq) => {
+            let mut out = Vec::with_capacity(seq.len());
+            for item in seq {
+                if let Some(v) = yaml_to_json(item) {
+                    out.push(v);
+                }
+            }
+            Some(serde_json::Value::Array(out))
+        }
+        Yaml::Mapping(map) => {
+            let mut out = serde_json::Map::new();
+            for (k, v) in map {
+                let key = match k {
+                    Yaml::Value(saphyr::Scalar::String(s)) => s.to_string(),
+                    Yaml::Value(saphyr::Scalar::Integer(i)) => i.to_string(),
+                    _ => continue,
+                };
+                if let Some(jv) = yaml_to_json(v) {
+                    out.insert(key, jv);
+                }
+            }
+            Some(serde_json::Value::Object(out))
+        }
+        _ => None,
+    }
+}
+
+fn yaml_extra_json(node: &Yaml<'_>) -> Option<String> {
+    match node {
+        Yaml::Value(saphyr::Scalar::String(s)) => normalize_extra_json(s),
+        Yaml::Mapping(_) => {
+            let val = yaml_to_json(node)?;
+            serde_json::to_string(&val).ok()
+        }
+        _ => None,
+    }
+}
+
 fn parse_clash_proxy(p: &Yaml<'_>, group: &str) -> Option<NodeIR> {
     let ptype = yaml_str(p, "type")?.to_ascii_lowercase();
     let server = yaml_str(p, "server")?;
@@ -160,6 +207,11 @@ fn parse_clash_proxy(p: &Yaml<'_>, group: &str) -> Option<NodeIR> {
     }
     node.method = yaml_str(p, "cipher").or_else(|| yaml_str(p, "method"));
     node.flow = yaml_str(p, "flow");
+    if protocol == Protocol::Vless {
+        node.vless_encryption = yaml_str(p, "encryption")
+            .or_else(|| yaml_str(p, "vless-encryption"))
+            .and_then(|s| normalize_vless_encryption(&s));
+    }
     node.alter_id = yaml_u16(p, "alterId");
     node.congestion_control = yaml_str(p, "congestion-controller");
     if protocol == Protocol::Hysteria2 {
@@ -179,8 +231,47 @@ fn parse_clash_proxy(p: &Yaml<'_>, group: &str) -> Option<NodeIR> {
             .and_then(|s| normalize_hop_interval(&s));
     }
 
+    let ech_config_list = yaml_get(p, "ech-opts")
+        .and_then(|o| {
+            yaml_str(o, "config")
+                .or_else(|| yaml_str(o, "config-list"))
+                .or_else(|| yaml_str(o, "ech-config-list"))
+        })
+        .or_else(|| yaml_str(p, "ech"))
+        .or_else(|| yaml_str(p, "ech-config-list"))
+        .or_else(|| yaml_str(p, "echConfigList"))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let reality_opts = yaml_get(p, "reality-opts");
+    let reality_pub = reality_opts.and_then(|o| yaml_str(o, "public-key"));
+    let reality_sid = reality_opts.and_then(|o| yaml_str(o, "short-id"));
+    let reality_spx = reality_opts
+        .and_then(|o| {
+            yaml_str(o, "spider-x")
+                .or_else(|| yaml_str(o, "spiderX"))
+                .or_else(|| yaml_str(o, "spx"))
+        })
+        .or_else(|| yaml_str(p, "spx"))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let pinned_peer_cert_sha256 = yaml_str(p, "pinned-peer-cert-sha256")
+        .or_else(|| yaml_str(p, "pinned_peer_cert_sha256"))
+        .or_else(|| yaml_str(p, "pcs"))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let verify_peer_cert_by_name = yaml_str(p, "verify-peer-cert-by-name")
+        .or_else(|| yaml_str(p, "verify_peer_cert_by_name"))
+        .or_else(|| yaml_str(p, "vcn"))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
     let tls_flag = yaml_bool(p, "tls")
         || ptype == "https"
+        || reality_pub.is_some()
+        || ech_config_list.is_some()
         || matches!(
             protocol,
             Protocol::Trojan | Protocol::Hysteria2 | Protocol::Tuic | Protocol::Anytls
@@ -189,8 +280,6 @@ fn parse_clash_proxy(p: &Yaml<'_>, group: &str) -> Option<NodeIR> {
         let sni = yaml_str(p, "sni")
             .or_else(|| yaml_str(p, "servername"))
             .unwrap_or_else(|| server.clone());
-        let reality_pub = yaml_get(p, "reality-opts").and_then(|o| yaml_str(o, "public-key"));
-        let reality_sid = yaml_get(p, "reality-opts").and_then(|o| yaml_str(o, "short-id"));
         node.tls = Some(TlsConfig {
             enabled: true,
             server_name: Some(sni),
@@ -199,11 +288,46 @@ fn parse_clash_proxy(p: &Yaml<'_>, group: &str) -> Option<NodeIR> {
             fingerprint: yaml_str(p, "client-fingerprint"),
             reality_public_key: reality_pub,
             reality_short_id: reality_sid,
+            reality_spider_x: reality_spx,
+            ech_config_list,
+            pinned_peer_cert_sha256,
+            verify_peer_cert_by_name,
         });
     }
 
     if let Some(net) = yaml_str(p, "network") {
-        if net.eq_ignore_ascii_case("ws") {
+        if net.eq_ignore_ascii_case("xhttp") || net.eq_ignore_ascii_case("splithttp") {
+            let x_opts = yaml_get(p, "xhttp-opts").or_else(|| yaml_get(p, "splithttp-opts"));
+            let path = x_opts
+                .and_then(|o| yaml_str(o, "path"))
+                .or_else(|| yaml_str(p, "path"))
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .or_else(|| Some("/".to_string()));
+            let host = x_opts
+                .and_then(|o| yaml_str(o, "host"))
+                .or_else(|| yaml_str(p, "host"))
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let mode = x_opts
+                .and_then(|o| yaml_str(o, "mode"))
+                .or_else(|| yaml_str(p, "mode"))
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let extra = x_opts
+                .and_then(|o| yaml_get(o, "extra"))
+                .or_else(|| yaml_get(p, "extra"))
+                .and_then(yaml_extra_json);
+            node.transport = Some(TransportConfig {
+                transport_type: "xhttp".to_string(),
+                path,
+                host,
+                service_name: None,
+                headers: BTreeMap::new(),
+                mode,
+                extra,
+            });
+        } else if net.eq_ignore_ascii_case("ws") {
             let mut headers = BTreeMap::new();
             let ws_opts = yaml_get(p, "ws-opts");
             let path = ws_opts
@@ -221,6 +345,8 @@ fn parse_clash_proxy(p: &Yaml<'_>, group: &str) -> Option<NodeIR> {
                 host: headers.get("Host").cloned(),
                 service_name: None,
                 headers,
+                mode: None,
+                extra: None,
             });
         } else if net.eq_ignore_ascii_case("grpc") {
             node.transport = Some(TransportConfig {
@@ -230,6 +356,21 @@ fn parse_clash_proxy(p: &Yaml<'_>, group: &str) -> Option<NodeIR> {
                 service_name: yaml_get(p, "grpc-opts")
                     .and_then(|o| yaml_str(o, "grpc-service-name")),
                 headers: BTreeMap::new(),
+                mode: None,
+                extra: None,
+            });
+        } else if net.eq_ignore_ascii_case("httpupgrade") {
+            let hu_opts = yaml_get(p, "httpupgrade-opts");
+            node.transport = Some(TransportConfig {
+                transport_type: "httpupgrade".to_string(),
+                path: hu_opts
+                    .and_then(|o| yaml_str(o, "path"))
+                    .or_else(|| Some("/".to_string())),
+                host: hu_opts.and_then(|o| yaml_str(o, "host")),
+                service_name: None,
+                headers: BTreeMap::new(),
+                mode: None,
+                extra: None,
             });
         }
     }

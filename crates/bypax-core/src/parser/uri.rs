@@ -1,7 +1,7 @@
 use crate::model::{NodeIR, Protocol, TlsConfig, TransportConfig};
 use crate::parser::{
-    first_port_from_ranges, normalize_hop_interval, normalize_port_ranges, parse_bandwidth_mbps,
-    ImportSummary,
+    first_port_from_ranges, normalize_extra_json, normalize_hop_interval, normalize_port_ranges,
+    normalize_vless_encryption, parse_bandwidth_mbps, ImportSummary,
 };
 use anyhow::{anyhow, Context, Result};
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
@@ -93,6 +93,25 @@ fn build_transport(params: &HashMap<String, String>) -> Option<TransportConfig> 
         .map(|s| s.to_ascii_lowercase())
         .unwrap_or_default();
     match net_type.as_str() {
+        "xhttp" | "splithttp" => Some(TransportConfig {
+            transport_type: "xhttp".to_string(),
+            path: params
+                .get("path")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .or_else(|| Some("/".to_string())),
+            host: params
+                .get("host")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+            service_name: None,
+            headers: BTreeMap::new(),
+            mode: params
+                .get("mode")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+            extra: params.get("extra").and_then(|s| normalize_extra_json(s)),
+        }),
         "ws" | "websocket" => {
             let mut headers = BTreeMap::new();
             if let Some(host) = params.get("host").filter(|s| !s.is_empty()) {
@@ -104,6 +123,8 @@ fn build_transport(params: &HashMap<String, String>) -> Option<TransportConfig> 
                 host: params.get("host").cloned(),
                 service_name: None,
                 headers,
+                mode: None,
+                extra: None,
             })
         }
         "grpc" => Some(TransportConfig {
@@ -116,6 +137,8 @@ fn build_transport(params: &HashMap<String, String>) -> Option<TransportConfig> 
                 .or_else(|| params.get("path"))
                 .cloned(),
             headers: BTreeMap::new(),
+            mode: None,
+            extra: None,
         }),
         "httpupgrade" => Some(TransportConfig {
             transport_type: "httpupgrade".to_string(),
@@ -123,6 +146,8 @@ fn build_transport(params: &HashMap<String, String>) -> Option<TransportConfig> 
             host: params.get("host").cloned(),
             service_name: None,
             headers: BTreeMap::new(),
+            mode: None,
+            extra: None,
         }),
         _ => None,
     }
@@ -137,8 +162,14 @@ fn build_tls(params: &HashMap<String, String>, server: &str, force_tls: bool) ->
         .get("tls")
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
         .unwrap_or(false);
+    let ech_config_list = params
+        .get("ech")
+        .or_else(|| params.get("echconfiglist"))
+        .or_else(|| params.get("ech_config_list"))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
     let is_reality = sec == "reality" || params.contains_key("pbk");
-    let is_tls = force_tls || sec == "tls" || tls_flag || is_reality;
+    let is_tls = force_tls || sec == "tls" || tls_flag || is_reality || ech_config_list.is_some();
     if !is_tls {
         return None;
     }
@@ -174,6 +205,27 @@ fn build_tls(params: &HashMap<String, String>, server: &str, force_tls: bool) ->
         .cloned()
         .or_else(|| if is_reality { Some("chrome".to_string()) } else { None });
 
+    let reality_spider_x = params
+        .get("spx")
+        .or_else(|| params.get("spiderx"))
+        .or_else(|| params.get("spider_x"))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let pinned_peer_cert_sha256 = params
+        .get("pcs")
+        .or_else(|| params.get("pinnedpeercertsha256"))
+        .or_else(|| params.get("pinned_peer_cert_sha256"))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let verify_peer_cert_by_name = params
+        .get("vcn")
+        .or_else(|| params.get("verifypeercertbyname"))
+        .or_else(|| params.get("verify_peer_cert_by_name"))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
     Some(TlsConfig {
         enabled: true,
         server_name: Some(sni),
@@ -182,6 +234,10 @@ fn build_tls(params: &HashMap<String, String>, server: &str, force_tls: bool) ->
         fingerprint: fp,
         reality_public_key: params.get("pbk").filter(|s| !s.is_empty()).cloned(),
         reality_short_id: params.get("sid").cloned(),
+        reality_spider_x,
+        ech_config_list,
+        pinned_peer_cert_sha256,
+        verify_peer_cert_by_name,
     })
 }
 
@@ -263,6 +319,9 @@ fn parse_vless(uri: &str, group: &str) -> Result<NodeIR> {
     let mut node = NodeIR::new(next_node_id("vless"), Protocol::Vless, remark, &server, port, group);
     node.uuid = Some(uuid);
     node.flow = params.get("flow").filter(|s| !s.is_empty()).cloned();
+    node.vless_encryption = params
+        .get("encryption")
+        .and_then(|s| normalize_vless_encryption(s));
     node.tls = build_tls(&params, &server, false);
     node.transport = build_transport(&params);
     node.raw_uri = Some(uri.to_string());
@@ -321,6 +380,33 @@ fn parse_vmess(uri: &str, group: &str) -> Result<NodeIR> {
     }
     if let Some(sni) = v["sni"].as_str().filter(|s| !s.is_empty()) {
         params.insert("sni".to_string(), sni.to_string());
+    }
+    if let Some(mode) = v["mode"].as_str().filter(|s| !s.is_empty()) {
+        params.insert("mode".to_string(), mode.to_string());
+    }
+    if let Some(extra) = v.get("extra") {
+        if let Some(s) = extra.as_str() {
+            params.insert("extra".to_string(), s.to_string());
+        } else if extra.is_object() {
+            if let Ok(compact) = serde_json::to_string(extra) {
+                params.insert("extra".to_string(), compact);
+            }
+        }
+    }
+    if let Some(fp) = v["fp"].as_str().filter(|s| !s.is_empty()) {
+        params.insert("fp".to_string(), fp.to_string());
+    }
+    if let Some(alpn) = v["alpn"].as_str().filter(|s| !s.is_empty()) {
+        params.insert("alpn".to_string(), alpn.to_string());
+    }
+    if let Some(ech) = v["ech"].as_str().filter(|s| !s.is_empty()) {
+        params.insert("ech".to_string(), ech.to_string());
+    }
+    if let Some(pcs) = v["pcs"].as_str().filter(|s| !s.is_empty()) {
+        params.insert("pcs".to_string(), pcs.to_string());
+    }
+    if let Some(vcn) = v["vcn"].as_str().filter(|s| !s.is_empty()) {
+        params.insert("vcn".to_string(), vcn.to_string());
     }
     if v["tls"].as_str().map(|s| s.eq_ignore_ascii_case("tls")).unwrap_or(false) {
         params.insert("security".to_string(), "tls".to_string());

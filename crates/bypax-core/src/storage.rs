@@ -1,5 +1,5 @@
 use crate::model::{
-    AppProxyRule, AppSettings, ConnectionHistoryRecord, DomainOverride, InboundPort,
+    AppProxyRule, AppSettings, ConnectionHistoryRecord, DomainOverride, ExitIpInfo, InboundPort,
     LegacySubscriptionAmbiguity, LegacySubscriptionCandidate, NetworkSnapshot, NodeIR,
     OutboundGroup, PlatformTrafficStat, ProxyChain, RouteRegressionCase, RouteRegressionCaseResult,
     RulePresetSpec, SimpleRoutingRule, SubscriptionAffectedReference, SubscriptionCommitResult,
@@ -610,6 +610,12 @@ fn diff_node_parameters(old: &NodeIR, new: &NodeIR) -> Vec<SubscriptionFieldDiff
     );
     push_diff(
         &mut diffs,
+        "vlessEncryption",
+        opt_str_display(&old.vless_encryption),
+        opt_str_display(&new.vless_encryption),
+    );
+    push_diff(
+        &mut diffs,
         "security",
         opt_str_display(&old.security),
         opt_str_display(&new.security),
@@ -758,6 +764,50 @@ fn diff_node_parameters(old: &NodeIR, new: &NodeIR) -> Vec<SubscriptionFieldDiff
         opt_str_display(&old_sid),
         opt_str_display(&new_sid),
     );
+    let old_spx = old.tls.as_ref().and_then(|t| t.reality_spider_x.clone());
+    let new_spx = new.tls.as_ref().and_then(|t| t.reality_spider_x.clone());
+    push_diff(
+        &mut diffs,
+        "tls.realitySpiderX",
+        opt_str_display(&old_spx),
+        opt_str_display(&new_spx),
+    );
+    let old_ech = old.tls.as_ref().and_then(|t| t.ech_config_list.clone());
+    let new_ech = new.tls.as_ref().and_then(|t| t.ech_config_list.clone());
+    push_diff(
+        &mut diffs,
+        "tls.echConfigList",
+        opt_str_display(&old_ech),
+        opt_str_display(&new_ech),
+    );
+    let old_pcs = old
+        .tls
+        .as_ref()
+        .and_then(|t| t.pinned_peer_cert_sha256.clone());
+    let new_pcs = new
+        .tls
+        .as_ref()
+        .and_then(|t| t.pinned_peer_cert_sha256.clone());
+    push_diff(
+        &mut diffs,
+        "tls.pinnedPeerCertSha256",
+        opt_str_display(&old_pcs),
+        opt_str_display(&new_pcs),
+    );
+    let old_vcn = old
+        .tls
+        .as_ref()
+        .and_then(|t| t.verify_peer_cert_by_name.clone());
+    let new_vcn = new
+        .tls
+        .as_ref()
+        .and_then(|t| t.verify_peer_cert_by_name.clone());
+    push_diff(
+        &mut diffs,
+        "tls.verifyPeerCertByName",
+        opt_str_display(&old_vcn),
+        opt_str_display(&new_vcn),
+    );
 
     let old_tr_type = old.transport.as_ref().map(|t| t.transport_type.clone());
     let new_tr_type = new.transport.as_ref().map(|t| t.transport_type.clone());
@@ -790,6 +840,22 @@ fn diff_node_parameters(old: &NodeIR, new: &NodeIR) -> Vec<SubscriptionFieldDiff
         "transport.serviceName",
         opt_str_display(&old_tr_svc),
         opt_str_display(&new_tr_svc),
+    );
+    let old_tr_mode = old.transport.as_ref().and_then(|t| t.mode.clone());
+    let new_tr_mode = new.transport.as_ref().and_then(|t| t.mode.clone());
+    push_diff(
+        &mut diffs,
+        "transport.mode",
+        opt_str_display(&old_tr_mode),
+        opt_str_display(&new_tr_mode),
+    );
+    let old_tr_extra = old.transport.as_ref().and_then(|t| t.extra.clone());
+    let new_tr_extra = new.transport.as_ref().and_then(|t| t.extra.clone());
+    push_diff(
+        &mut diffs,
+        "transport.extra",
+        opt_str_display(&old_tr_extra),
+        opt_str_display(&new_tr_extra),
     );
     push_diff(
         &mut diffs,
@@ -927,6 +993,9 @@ fn match_subscription_nodes(
             node.id = old.id.clone();
             if node.real_delay_ms.is_none() {
                 node.real_delay_ms = old.real_delay_ms;
+            }
+            if node.exit_ip.is_none() {
+                node.exit_ip = old.exit_ip.clone();
             }
             let diffs = diff_node_parameters(old, &node);
             if diffs.is_empty() {
@@ -1091,6 +1160,14 @@ fn detect_legacy_subscription_ambiguity_conn(
         unowned_node_count: unowned_count as usize,
         candidates,
     }))
+}
+
+/// Returns a copy of `AppSettings` safe to expose via CLI / MCP / diagnostic exports,
+/// stripping sensitive credentials such as `exit_ip_custom_auth`.
+pub fn redact_settings_for_cli(settings: &AppSettings) -> AppSettings {
+    let mut clean = settings.clone();
+    clean.exit_ip_custom_auth = None;
+    clean
 }
 
 pub struct Store {
@@ -2565,6 +2642,15 @@ impl Store {
     }
 
     pub fn update_node_latency(&self, id: &str, real_delay_ms: Option<i32>) -> Result<()> {
+        self.update_node_latency_and_exit_ip(id, real_delay_ms, None)
+    }
+
+    pub fn update_node_latency_and_exit_ip(
+        &self,
+        id: &str,
+        real_delay_ms: Option<i32>,
+        exit_ip: Option<&ExitIpInfo>,
+    ) -> Result<()> {
         let existing: Option<String> = self
             .conn
             .query_row("SELECT payload FROM nodes WHERE id = ?1", params![id], |r| {
@@ -2575,6 +2661,9 @@ impl Store {
             let mut node: NodeIR = serde_json::from_str(&raw)?;
             if real_delay_ms.is_some() {
                 node.real_delay_ms = real_delay_ms;
+            }
+            if let Some(info) = exit_ip {
+                node.exit_ip = Some(info.clone());
             }
             let updated = serde_json::to_string(&node)?;
             self.conn.execute(
@@ -2588,26 +2677,17 @@ impl Store {
     pub fn record_latency_result(&self, res: &crate::model::LatencyResult) -> Result<()> {
         let effective_ms = res.delay_ms.unwrap_or(-1);
         if let Some(chain_id) = res.node_id.strip_prefix("chain:") {
-            return self.record_chain_latency(chain_id, effective_ms);
+            return self.update_chain_latency_and_exit_ip(
+                chain_id,
+                Some(effective_ms),
+                res.exit_ip.as_ref(),
+            );
         }
-        let existing: Option<String> = self
-            .conn
-            .query_row(
-                "SELECT payload FROM nodes WHERE id = ?1",
-                params![res.node_id],
-                |r| r.get(0),
-            )
-            .optional()?;
-        if let Some(raw) = existing {
-            let mut node: NodeIR = serde_json::from_str(&raw)?;
-            node.real_delay_ms = Some(effective_ms);
-            let updated = serde_json::to_string(&node)?;
-            self.conn.execute(
-                "UPDATE nodes SET payload = ?2 WHERE id = ?1",
-                params![res.node_id, updated],
-            )?;
-        }
-        Ok(())
+        self.update_node_latency_and_exit_ip(
+            &res.node_id,
+            Some(effective_ms),
+            res.exit_ip.as_ref(),
+        )
     }
 
     pub fn list_proxy_chains(&self) -> Result<Vec<ProxyChain>> {
@@ -2683,6 +2763,15 @@ impl Store {
     }
 
     pub fn record_chain_latency(&self, id: &str, delay_ms: i32) -> Result<()> {
+        self.update_chain_latency_and_exit_ip(id, Some(delay_ms), None)
+    }
+
+    pub fn update_chain_latency_and_exit_ip(
+        &self,
+        id: &str,
+        real_delay_ms: Option<i32>,
+        exit_ip: Option<&ExitIpInfo>,
+    ) -> Result<()> {
         let existing: Option<String> = self
             .conn
             .query_row(
@@ -2693,7 +2782,12 @@ impl Store {
             .optional()?;
         if let Some(raw) = existing {
             let mut chain: ProxyChain = serde_json::from_str(&raw)?;
-            chain.real_delay_ms = Some(delay_ms);
+            if real_delay_ms.is_some() {
+                chain.real_delay_ms = real_delay_ms;
+            }
+            if let Some(info) = exit_ip {
+                chain.exit_ip = Some(info.clone());
+            }
             let updated = serde_json::to_string(&chain)?;
             self.conn.execute(
                 "UPDATE proxy_chains SET payload = ?2 WHERE id = ?1",

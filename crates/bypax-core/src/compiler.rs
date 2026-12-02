@@ -4,6 +4,10 @@ use crate::model::{
     PreflightReport, Protocol, ProxyChain, SimpleRoutingRule,
 };
 use crate::rule_cache::RuleCache;
+use crate::xray_compiler::{
+    build_xray_sidecar_config, compile_xray_outbound, compile_xray_reverse_relay_outbound,
+    XrayBridgeAllocator, XrayBridgeInbound, XrayReverseRelayOutbound,
+};
 use anyhow::{anyhow, Context, Result};
 use bypax_ipc::AppProxyTargetBinding;
 use serde_json::{json, Map, Value};
@@ -263,12 +267,341 @@ pub fn build_app_proxy_target_bindings(
 
 pub struct SingBox114Compiler;
 
+pub(crate) struct XrayCompileAccumulator {
+    pub alloc: XrayBridgeAllocator,
+    pub inbounds: Vec<XrayBridgeInbound>,
+    pub outbounds: Vec<Value>,
+    pub bridged_node_ids: BTreeSet<String>,
+    pub probe_ports: Vec<u16>,
+    pub front_relay_port: Option<u16>,
+    pub reverse_relays: Vec<(String, String)>,
+}
+
+impl XrayCompileAccumulator {
+    pub fn new(alloc: XrayBridgeAllocator) -> Self {
+        Self {
+            alloc,
+            inbounds: Vec::new(),
+            outbounds: Vec::new(),
+            bridged_node_ids: BTreeSet::new(),
+            probe_ports: Vec::new(),
+            front_relay_port: None,
+            reverse_relays: Vec::new(),
+        }
+    }
+
+    pub fn add_bridge_to_singbox(
+        &mut self,
+        sb_outbounds: &mut Vec<Value>,
+        sb_tag: &str,
+        xray_out_tag: &str,
+    ) -> Result<u16> {
+        let idx = self.alloc.next_bridge_id();
+        let port = self.alloc.allocate_port()?;
+        let auth_user = format!("xb_{}", idx);
+        let auth_pass = self.alloc.secret().to_string();
+        let inbound_tag = format!("xr-in-{}", idx);
+        self.inbounds.push(XrayBridgeInbound {
+            inbound_tag,
+            listen_port: port,
+            auth_user: auth_user.clone(),
+            auth_pass: auth_pass.clone(),
+            target_outbound_tag: xray_out_tag.to_string(),
+        });
+        self.probe_ports.push(port);
+        sb_outbounds.push(json!({
+            "type": "socks",
+            "tag": sb_tag,
+            "server": "127.0.0.1",
+            "server_port": port,
+            "version": "5",
+            "username": auth_user,
+            "password": auth_pass,
+        }));
+        Ok(port)
+    }
+
+    pub fn add_reverse_relay(&mut self, singbox_front_tag: &str) -> Result<String> {
+        let relay_port = match self.front_relay_port {
+            Some(p) => p,
+            None => {
+                let p = self.alloc.allocate_port()?;
+                self.front_relay_port = Some(p);
+                p
+            }
+        };
+        let r_idx = self.reverse_relays.len();
+        let auth_user = format!("xf_{}", r_idx);
+        let xr_front_tag = format!("xr-front-{}", r_idx);
+        self.reverse_relays
+            .push((auth_user.clone(), singbox_front_tag.to_string()));
+        self.outbounds
+            .push(compile_xray_reverse_relay_outbound(&XrayReverseRelayOutbound {
+                tag: xr_front_tag.clone(),
+                singbox_relay_port: relay_port,
+                auth_user,
+                auth_pass: self.alloc.secret().to_string(),
+            }));
+        Ok(xr_front_tag)
+    }
+
+    pub fn has_xray_bridges(&self) -> bool {
+        !self.inbounds.is_empty()
+    }
+
+    pub fn build_singbox_front_relay_inbound(&self) -> Option<Value> {
+        let port = self.front_relay_port?;
+        if self.reverse_relays.is_empty() {
+            return None;
+        }
+        let secret = self.alloc.secret();
+        let users: Vec<Value> = self
+            .reverse_relays
+            .iter()
+            .map(|(user, _)| json!({ "username": user, "password": secret }))
+            .collect();
+        Some(json!({
+            "type": "socks",
+            "tag": "xray-front-relay",
+            "listen": "127.0.0.1",
+            "listen_port": port,
+            "users": users,
+        }))
+    }
+
+    pub fn build_singbox_front_relay_rules(&self) -> Vec<Value> {
+        self.reverse_relays
+            .iter()
+            .map(|(auth_user, front_tag)| {
+                json!({
+                    "inbound": ["xray-front-relay"],
+                    "auth_user": [auth_user],
+                    "outbound": front_tag,
+                })
+            })
+            .collect()
+    }
+}
+
+/// Inductive N-hop `ProxyChain` compiler supporting all 4 hop transitions:
+/// `Native -> Native`, `Native -> Xray` (via `xray-front-relay`), `Xray -> Xray` (in-process
+/// `sockopt.dialerProxy`), and `Xray -> Native` (via loopback SOCKS5 bridge).
+pub(crate) fn compile_chain_hops_inductive(
+    chain: &ProxyChain,
+    node_map: &HashMap<&str, &NodeIR>,
+    sb_outbounds: &mut Vec<Value>,
+    sb_endpoints: &mut Vec<Value>,
+    xray_acc: &mut XrayCompileAccumulator,
+) -> Result<()> {
+    enum PrevHop {
+        None,
+        Native {
+            sb_tag: String,
+        },
+        Xray {
+            xray_out_tag: String,
+            sb_bridge_tag: Option<String>,
+            hop_idx: usize,
+        },
+    }
+
+    let base_tag = chain_outbound_tag(&chain.id);
+    let hop_count = chain.hops.len();
+    let mut prev = PrevHop::None;
+
+    for (idx, hop_id) in chain.hops.iter().enumerate() {
+        let Some(node) = node_map.get(hop_id.as_str()) else {
+            continue;
+        };
+        let is_last = idx + 1 == hop_count;
+        let sb_tag = if is_last {
+            base_tag.clone()
+        } else {
+            format!("{}-hop-{}", base_tag, idx)
+        };
+
+        if !node.requires_xray_sidecar() {
+            let prev_detour = match prev {
+                PrevHop::None => None,
+                PrevHop::Native { sb_tag: prev_sb } => Some(prev_sb),
+                PrevHop::Xray {
+                    xray_out_tag,
+                    sb_bridge_tag,
+                    hop_idx,
+                } => {
+                    let bridge_tag = match sb_bridge_tag {
+                        Some(existing) => existing,
+                        None => {
+                            let tag = format!("{}-hop-{}", base_tag, hop_idx);
+                            xray_acc.add_bridge_to_singbox(sb_outbounds, &tag, &xray_out_tag)?;
+                            tag
+                        }
+                    };
+                    Some(bridge_tag)
+                }
+            };
+
+            if node.protocol == Protocol::Wireguard {
+                sb_endpoints.push(compile_wireguard_endpoint_with_overrides(
+                    node,
+                    Some(&sb_tag),
+                    prev_detour.as_deref(),
+                ));
+            } else {
+                sb_outbounds.push(compile_proxy_outbound_with_overrides(
+                    node,
+                    Some(&sb_tag),
+                    prev_detour.as_deref(),
+                ));
+            }
+            prev = PrevHop::Native { sb_tag };
+        } else {
+            let dialer_proxy = match prev {
+                PrevHop::None => None,
+                PrevHop::Native { sb_tag: prev_sb } => {
+                    Some(xray_acc.add_reverse_relay(&prev_sb)?)
+                }
+                PrevHop::Xray { xray_out_tag, .. } => Some(xray_out_tag),
+            };
+            let xr_out_tag = format!("xr-out-{}", xray_acc.alloc.next_bridge_id());
+            let compiled = compile_xray_outbound(node, &xr_out_tag, dialer_proxy.as_deref())?;
+            xray_acc.outbounds.push(compiled);
+            xray_acc.bridged_node_ids.insert(node.id.clone());
+
+            let sb_bridge_tag = if is_last {
+                xray_acc.add_bridge_to_singbox(sb_outbounds, &base_tag, &xr_out_tag)?;
+                Some(base_tag.clone())
+            } else {
+                None
+            };
+            prev = PrevHop::Xray {
+                xray_out_tag: xr_out_tag,
+                sb_bridge_tag,
+                hop_idx: idx,
+            };
+        }
+    }
+    Ok(())
+}
+
+fn has_detour_cycle(
+    start_id: &str,
+    node_map: &HashMap<&str, &NodeIR>,
+    reachable: &BTreeSet<String>,
+) -> bool {
+    let mut visited: HashSet<&str> = HashSet::new();
+    let mut cur = start_id;
+    while visited.insert(cur) {
+        let Some(node) = node_map.get(cur) else {
+            return false;
+        };
+        let Some(ref next_id) = node.detour else {
+            return false;
+        };
+        if !reachable.contains(next_id) {
+            return false;
+        }
+        if next_id == start_id {
+            return true;
+        }
+        cur = next_id.as_str();
+    }
+    false
+}
+
+/// Emits reachable standalone nodes (with transitive `node.detour` across native & Xray cores).
+pub(crate) fn compile_standalone_nodes_with_xray(
+    reachable: &BTreeSet<String>,
+    node_map: &HashMap<&str, &NodeIR>,
+    sb_outbounds: &mut Vec<Value>,
+    sb_endpoints: &mut Vec<Value>,
+    xray_acc: &mut XrayCompileAccumulator,
+) -> Result<()> {
+    let mut xray_node_tags: HashMap<String, String> = HashMap::new();
+    for id in reachable {
+        if let Some(node) = node_map.get(id.as_str()) {
+            if node.requires_xray_sidecar() {
+                let tag = format!("xr-node-{}", xray_acc.alloc.next_bridge_id());
+                xray_node_tags.insert(id.clone(), tag);
+            }
+        }
+    }
+
+    for id in reachable {
+        let Some(node) = node_map.get(id.as_str()) else {
+            continue;
+        };
+        if !node.requires_xray_sidecar() {
+            if node.protocol == Protocol::Wireguard {
+                sb_endpoints.push(compile_wireguard_endpoint(node));
+            } else {
+                sb_outbounds.push(compile_proxy_outbound(node));
+            }
+        } else {
+            let xr_tag = xray_node_tags
+                .get(id)
+                .cloned()
+                .unwrap_or_else(|| format!("xr-node-{}", xray_acc.alloc.next_bridge_id()));
+            let dialer_proxy = if has_detour_cycle(id, node_map, reachable) {
+                None
+            } else if let Some(ref detour_id) = node.detour {
+                if detour_id != id && reachable.contains(detour_id) {
+                    if let Some(dep_xr_tag) = xray_node_tags.get(detour_id) {
+                        Some(dep_xr_tag.clone())
+                    } else if node_map.contains_key(detour_id.as_str()) {
+                        Some(xray_acc.add_reverse_relay(detour_id)?)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            let compiled = compile_xray_outbound(node, &xr_tag, dialer_proxy.as_deref())?;
+            xray_acc.outbounds.push(compiled);
+            xray_acc.bridged_node_ids.insert(node.id.clone());
+            xray_acc.add_bridge_to_singbox(sb_outbounds, &node.id, &xr_tag)?;
+        }
+    }
+    Ok(())
+}
+
+fn pick_fallback_main_node(nodes: &[NodeIR], allow_xray: bool) -> Option<&NodeIR> {
+    if !allow_xray {
+        if let Some(native) = nodes.iter().find(|n| !n.requires_xray_sidecar()) {
+            return Some(native);
+        }
+    }
+    nodes.first()
+}
+
 impl SingBox114Compiler {
-    /// Compiles Bypax's plain-language model into a strict zero-deprecation
-    /// `sing-box v1.14+` configuration with reachability tree-shaking and
-    /// cross-platform App Proxy support (Windows Zero-TUN `app-proxy-in` mux,
-    /// macOS zero-cert `utun` `.app` path routing with nested `invert: true` gate).
+    /// Backward-compatible compilation entry point (compiles without an installed Xray binary).
     pub fn compile(input: &CompileInput<'_>) -> Result<CompileOutput> {
+        Self::compile_with_xray(input, None)
+    }
+
+    /// Compiles Bypax's plain-language model into a strict zero-deprecation
+    /// `sing-box v1.14+` configuration plus an optional stateless Xray v26 loopback
+    /// sidecar configuration whenever any reachable node or chain hop requires Xray.
+    pub fn compile_with_xray(
+        input: &CompileInput<'_>,
+        xray_binary_path: Option<&Path>,
+    ) -> Result<CompileOutput> {
+        let mut alloc = XrayBridgeAllocator::new();
+        Self::compile_with_xray_allocator(input, xray_binary_path, &mut alloc)
+    }
+
+    /// Deterministic test-friendly entry point accepting a caller-supplied `XrayBridgeAllocator`.
+    pub fn compile_with_xray_allocator(
+        input: &CompileInput<'_>,
+        xray_binary_path: Option<&Path>,
+        bridge_alloc: &mut XrayBridgeAllocator,
+    ) -> Result<CompileOutput> {
+        let allow_xray_in_auto = xray_binary_path.is_some();
         let node_map: HashMap<&str, &NodeIR> =
             input.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
         let chain_map: HashMap<&str, &ProxyChain> =
@@ -286,7 +619,7 @@ impl SingBox114Compiler {
         let mut missing_chain_warnings: Vec<MissingChainWarning> = Vec::new();
         let mut warned_chains: HashSet<String> = HashSet::new();
 
-        // Pick active main exit (supports `group:<id>`, `chain:<id>`, concrete node ID, or fallback).
+        // Pick active main exit (supports `group:<id>`, `chain:<id>`, concrete node ID, or first eligible fallback).
         let default_member: String = match input.settings.main_node_id.as_deref() {
             Some(raw) if raw.starts_with("group:") => {
                 let gid = raw.trim_start_matches("group:");
@@ -297,6 +630,7 @@ impl SingBox114Compiler {
                         &chain_map,
                         &group_map,
                         input.nodes,
+                        allow_xray_in_auto,
                         &mut needed_autos,
                         &mut reachable,
                         &mut reachable_chains,
@@ -306,7 +640,9 @@ impl SingBox114Compiler {
                         &mut warned_chains,
                     );
                     group_outbound_tag(gid)
-                } else if let Some(first) = input.nodes.first() {
+                } else if let Some(first) =
+                    pick_fallback_main_node(input.nodes, allow_xray_in_auto)
+                {
                     reachable.insert(first.id.clone());
                     first.id.clone()
                 } else {
@@ -329,7 +665,9 @@ impl SingBox114Compiler {
                                     missing_hop_ids: missing,
                                 });
                             }
-                            if let Some(first) = input.nodes.first() {
+                            if let Some(first) =
+                                pick_fallback_main_node(input.nodes, allow_xray_in_auto)
+                            {
                                 reachable.insert(first.id.clone());
                                 first.id.clone()
                             } else {
@@ -338,7 +676,9 @@ impl SingBox114Compiler {
                         }
                     },
                     None => {
-                        if let Some(first) = input.nodes.first() {
+                        if let Some(first) =
+                            pick_fallback_main_node(input.nodes, allow_xray_in_auto)
+                        {
                             reachable.insert(first.id.clone());
                             first.id.clone()
                         } else {
@@ -361,6 +701,7 @@ impl SingBox114Compiler {
                             &chain_map,
                             &group_map,
                             input.nodes,
+                            allow_xray_in_auto,
                             &mut needed_autos,
                             &mut reachable,
                             &mut reachable_chains,
@@ -370,13 +711,16 @@ impl SingBox114Compiler {
                             &mut warned_chains,
                         );
                         group_outbound_tag(&first_grp.id)
-                    } else if let Some(first) = input.nodes.first() {
+                    } else if let Some(first) =
+                        pick_fallback_main_node(input.nodes, allow_xray_in_auto)
+                    {
                         reachable.insert(first.id.clone());
                         first.id.clone()
                     } else {
                         "direct".to_string()
                     }
-                } else if let Some(first) = input.nodes.first() {
+                } else if let Some(first) = pick_fallback_main_node(input.nodes, allow_xray_in_auto)
+                {
                     reachable.insert(first.id.clone());
                     first.id.clone()
                 } else {
@@ -396,6 +740,7 @@ impl SingBox114Compiler {
                     &chain_map,
                     &group_map,
                     input.nodes,
+                    allow_xray_in_auto,
                     &mut needed_autos,
                     &mut reachable,
                     &mut reachable_chains,
@@ -416,6 +761,7 @@ impl SingBox114Compiler {
                 &chain_map,
                 &group_map,
                 input.nodes,
+                allow_xray_in_auto,
                 &mut needed_autos,
                 &mut reachable,
                 &mut reachable_chains,
@@ -432,6 +778,7 @@ impl SingBox114Compiler {
                 &chain_map,
                 &group_map,
                 input.nodes,
+                allow_xray_in_auto,
                 &mut needed_autos,
                 &mut reachable,
                 &mut reachable_chains,
@@ -453,6 +800,7 @@ impl SingBox114Compiler {
                     &chain_map,
                     &group_map,
                     input.nodes,
+                    allow_xray_in_auto,
                     &mut needed_autos,
                     &mut reachable,
                     &mut reachable_chains,
@@ -509,6 +857,7 @@ impl SingBox114Compiler {
             &chain_map,
             &group_map,
             input.nodes,
+            allow_xray_in_auto,
             &mut needed_autos,
             &mut reachable,
             &mut reachable_chains,
@@ -853,9 +1202,12 @@ impl SingBox114Compiler {
         };
         let urltest_tolerance = input.settings.urltest_tolerance.clamp(10, 2000);
         let mut auto_tag_map: HashMap<String, String> = HashMap::new();
+        let mut skipped_xray_auto_nodes: usize = 0;
         for auto_key in &needed_autos {
             let tag = auto_target_to_tag(auto_key);
-            let matched = match_auto_nodes(auto_key, input.nodes);
+            let (matched, skipped) =
+                match_auto_nodes_filtered(auto_key, input.nodes, allow_xray_in_auto);
+            skipped_xray_auto_nodes += skipped;
             let members: Vec<String> = if matched.is_empty() {
                 vec![effective_default_member.clone()]
             } else {
@@ -1002,61 +1354,62 @@ impl SingBox114Compiler {
             "tag": "direct"
         }));
 
-        // Emit only the reachable nodes (Tree-Shaking!).
-        for id in &reachable {
-            if let Some(node) = node_map.get(id.as_str()) {
-                if node.protocol == Protocol::Wireguard {
-                    endpoints.push(compile_wireguard_endpoint(node));
-                } else {
-                    outbounds.push(compile_proxy_outbound(node));
-                }
-            }
-        }
+        // Prepare Xray bridge accumulator using caller-provided allocator.
+        let mut xray_acc = XrayCompileAccumulator::new(std::mem::take(bridge_alloc));
 
-        // Synthesize isolated detour hop chains for every reachable ProxyChain.
-        // Traffic flows hops[0] (entry) -> ... -> hops[k-1] (landing exit tagged `chain-<id>`),
-        // so in sing-box schema hops[i] sets `detour` pointing back to hops[i-1].
+        // Emit only the reachable nodes (Tree-Shaking!) across native sing-box & Xray sidecar.
+        compile_standalone_nodes_with_xray(
+            &reachable,
+            &node_map,
+            &mut outbounds,
+            &mut endpoints,
+            &mut xray_acc,
+        )?;
+
+        // Synthesize isolated detour hop chains for every reachable ProxyChain (inductive N-hop
+        // across all 4 transitions: Native->Native, Native->Xray, Xray->Xray, Xray->Native).
         for cid in &reachable_chains {
             if let Some(chain) = chain_map.get(cid.as_str()) {
                 let base_tag = chain_outbound_tag(&chain.id);
-                let hop_count = chain.hops.len();
-                for (idx, hop_id) in chain.hops.iter().enumerate() {
-                    if let Some(node) = node_map.get(hop_id.as_str()) {
-                        let is_last = idx + 1 == hop_count;
-                        let hop_tag = if is_last {
-                            base_tag.clone()
-                        } else {
-                            format!("{}-hop-{}", base_tag, idx)
-                        };
-                        let prev_detour = if idx == 0 {
-                            None
-                        } else {
-                            Some(format!("{}-hop-{}", base_tag, idx - 1))
-                        };
-                        if node.protocol == Protocol::Wireguard {
-                            endpoints.push(compile_wireguard_endpoint_with_overrides(
-                                node,
-                                Some(&hop_tag),
-                                prev_detour.as_deref(),
-                            ));
-                        } else {
-                            outbounds.push(compile_proxy_outbound_with_overrides(
-                                node,
-                                Some(&hop_tag),
-                                prev_detour.as_deref(),
-                            ));
-                        }
-                    }
-                }
+                compile_chain_hops_inductive(
+                    chain,
+                    &node_map,
+                    &mut outbounds,
+                    &mut endpoints,
+                    &mut xray_acc,
+                )?;
                 synthesized_groups.push(base_tag);
             }
         }
 
+        let xray_required = xray_acc.has_xray_bridges();
+        let xray_missing = xray_required && xray_binary_path.is_none();
+        if let Some(relay_inbound) = xray_acc.build_singbox_front_relay_inbound() {
+            inbounds.push(relay_inbound);
+        }
+        let xray_config = if xray_required {
+            Some(build_xray_sidecar_config(
+                &xray_acc.inbounds,
+                xray_acc.outbounds.clone(),
+                &input.settings.dns_local_server,
+                &input.settings.dns_strategy,
+                &input.settings.log_level,
+            ))
+        } else {
+            None
+        };
+        let xray_bridged_node_ids: Vec<String> = xray_acc.bridged_node_ids.iter().cloned().collect();
+        let xray_probe_ports: Vec<u16> = xray_acc.probe_ports.clone();
+
         // Build route rules & optional local .srs rule sets (3-tier offline fallback).
-        // `clash_mode` rules sit immediately after sniff / hijack-dns / private LAN bypass and
-        // pinned dedicated ports so PATCH /configs {"mode":"direct"|"global"|"rule"} switches
-        // LAN/system traffic in 0ms without disrupting pinned machine-group ports.
-        let mut route_rules: Vec<Value> = Vec::new();
+        // 1. Reverse-relay rules (`xray-front-relay` -> front hop) MUST be placed FIRST,
+        //    BEFORE `sniff`, `hijack-dns`, `ip_is_private`, and `clash_mode`.
+        // 2. TUN/utun anti-loop rule for managed `xray` sits immediately after `hijack-dns`
+        //    and BEFORE `clash_mode` / `macos_app_proxy_active` / user rules.
+        // 3. `clash_mode` rules sit immediately after sniff / hijack-dns / private LAN bypass and
+        //    pinned dedicated ports so PATCH /configs {"mode":"direct"|"global"|"rule"} switches
+        //    LAN/system traffic in 0ms without disrupting pinned machine-group ports.
+        let mut route_rules: Vec<Value> = xray_acc.build_singbox_front_relay_rules();
         if input.settings.sniff_enabled {
             let timeout = input.settings.sniff_timeout.trim();
             if timeout.is_empty() {
@@ -1069,6 +1422,17 @@ impl SingBox114Compiler {
             route_rules.push(json!({ "inbound": ["dns-in"], "action": "hijack-dns" }));
         }
         route_rules.push(json!({ "protocol": "dns", "action": "hijack-dns" }));
+        let force_tun_xray_exempt = emit_tun_inbound && xray_required && xray_binary_path.is_some();
+        if force_tun_xray_exempt {
+            if let Some(xray_path) = xray_binary_path {
+                let raw_path = xray_path.to_string_lossy();
+                let clean_path = raw_path.strip_prefix(r"\\?\").unwrap_or(&raw_path);
+                route_rules.push(json!({
+                    "process_path": [clean_path],
+                    "outbound": "direct"
+                }));
+            }
+        }
         route_rules.push(json!({ "ip_is_private": true, "outbound": "direct" }));
         route_rules.push(json!({ "ip_cidr": CGNAT_MESH_CIDRS, "outbound": "direct" }));
         route_rules.push(json!({
@@ -1120,6 +1484,9 @@ impl SingBox114Compiler {
         }
 
         route_rules.push(json!({ "clash_mode": "direct", "outbound": "direct" }));
+
+        // Return allocator back to caller (dropping held listeners once compile finishes).
+        *bridge_alloc = xray_acc.alloc;
 
         // Windows App Proxy single-port SOCKS5 `auth_user` routing (explicit non-follow pins).
         // `bx_follow` intentionally falls through to clash_mode & standard routing rules.
@@ -1709,7 +2076,7 @@ impl SingBox114Compiler {
             json!(if router_active {
                 false
             } else {
-                input.settings.find_process || macos_app_proxy_active
+                input.settings.find_process || macos_app_proxy_active || force_tun_xray_exempt
             }),
         );
         if router_active
@@ -1807,6 +2174,12 @@ impl SingBox114Compiler {
             control_secret: input.control_secret.to_string(),
             missing_app_rule_targets,
             missing_chain_warnings,
+            xray_config,
+            xray_required,
+            xray_missing,
+            xray_bridged_node_ids,
+            xray_probe_ports,
+            skipped_xray_auto_nodes,
         })
     }
 
@@ -1866,6 +2239,7 @@ fn collect_target_reachability(
     chain_map: &HashMap<&str, &ProxyChain>,
     group_map: &HashMap<&str, &OutboundGroup>,
     all_nodes: &[NodeIR],
+    allow_xray_in_auto: bool,
     needed_autos: &mut BTreeSet<String>,
     reachable: &mut BTreeSet<String>,
     reachable_chains: &mut BTreeSet<String>,
@@ -1880,7 +2254,8 @@ fn collect_target_reachability(
     }
     if target.starts_with("auto:") {
         needed_autos.insert(target.to_string());
-        for id in match_auto_nodes(target, all_nodes) {
+        let (matched, _) = match_auto_nodes_filtered(target, all_nodes, allow_xray_in_auto);
+        for id in matched {
             reachable.insert(id);
         }
         return;
@@ -1896,6 +2271,7 @@ fn collect_target_reachability(
                         chain_map,
                         group_map,
                         all_nodes,
+                        allow_xray_in_auto,
                         needed_autos,
                         reachable,
                         reachable_chains,
@@ -1951,25 +2327,58 @@ pub fn auto_target_to_tag(target: &str) -> String {
 }
 
 pub fn match_auto_nodes(target: &str, nodes: &[NodeIR]) -> Vec<String> {
+    match_auto_nodes_filtered(target, nodes, true).0
+}
+
+pub fn match_auto_nodes_filtered(
+    target: &str,
+    nodes: &[NodeIR],
+    allow_xray: bool,
+) -> (Vec<String>, usize) {
     let key = target.strip_prefix("auto:").unwrap_or("ALL");
-    if key.eq_ignore_ascii_case("ALL") {
-        return nodes.iter().map(|n| n.id.clone()).collect();
-    }
-    if let Some(pattern) = key.strip_prefix("regex:") {
+    let matched_all: Vec<&NodeIR> = if key.eq_ignore_ascii_case("ALL") {
+        nodes.iter().collect()
+    } else if let Some(pattern) = key.strip_prefix("regex:") {
         if let Ok(re) = regex::RegexBuilder::new(pattern).case_insensitive(true).build() {
-            return nodes
+            nodes
                 .iter()
                 .filter(|n| re.is_match(&n.remark) || re.is_match(&n.group) || re.is_match(&n.region))
-                .map(|n| n.id.clone())
-                .collect();
+                .collect()
+        } else {
+            let upper = key.to_ascii_uppercase();
+            nodes
+                .iter()
+                .filter(|n| {
+                    n.region.eq_ignore_ascii_case(&upper)
+                        || n.remark.to_ascii_uppercase().contains(&upper)
+                })
+                .collect()
+        }
+    } else {
+        let upper = key.to_ascii_uppercase();
+        nodes
+            .iter()
+            .filter(|n| {
+                n.region.eq_ignore_ascii_case(&upper)
+                    || n.remark.to_ascii_uppercase().contains(&upper)
+            })
+            .collect()
+    };
+
+    if allow_xray {
+        return (matched_all.into_iter().map(|n| n.id.clone()).collect(), 0);
+    }
+
+    let mut kept = Vec::new();
+    let mut skipped = 0usize;
+    for n in matched_all {
+        if n.requires_xray_sidecar() {
+            skipped += 1;
+        } else {
+            kept.push(n.id.clone());
         }
     }
-    let upper = key.to_ascii_uppercase();
-    nodes
-        .iter()
-        .filter(|n| n.region.eq_ignore_ascii_case(&upper) || n.remark.to_ascii_uppercase().contains(&upper))
-        .map(|n| n.id.clone())
-        .collect()
+    (kept, skipped)
 }
 
 fn resolve_compiled_outbound(

@@ -1,6 +1,7 @@
 use crate::compiler::SingBox114Compiler;
 use crate::logging::RotatingLogFile;
 use crate::model::{LogEntry, PreflightReport};
+use crate::xray_compiler::preflight_check_xray;
 use anyhow::{anyhow, Context, Result};
 use serde_json::Value;
 use std::collections::VecDeque;
@@ -225,6 +226,263 @@ pub fn spawn_managed_process(sing_box_path: &Path, config_path: &Path) -> Result
         #[cfg(windows)]
         job,
     })
+}
+
+/// Spawns a non-elevated managed `xray` sidecar process (`xray run -c <config>`) bound to a
+/// Windows Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) for zero-orphan lifecycle guarantees.
+pub fn spawn_managed_xray_process(xray_path: &Path, config_path: &Path) -> Result<ManagedProcess> {
+    let mut cmd = Command::new(xray_path);
+    cmd.arg("run")
+        .arg("-c")
+        .arg(config_path)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let child = cmd
+        .spawn()
+        .with_context(|| format!("Failed to spawn {}", xray_path.display()))?;
+    #[cfg(windows)]
+    let job = attach_kill_on_close_job(&child);
+    Ok(ManagedProcess {
+        child,
+        #[cfg(windows)]
+        job,
+    })
+}
+
+/// Supervises the optional stateless `xray` outbound sidecar with preflight validation,
+/// `0600` config permissions on Unix, redacted `xray:` logs, loopback readiness probes,
+/// and automatic rollback on startup failure.
+pub struct XraySidecarSupervisor {
+    runtime_dir: PathBuf,
+    process: Option<ManagedProcess>,
+    active_config: Option<Value>,
+    active_probe_ports: Vec<u16>,
+    logs: Arc<Mutex<LogRing>>,
+}
+
+impl XraySidecarSupervisor {
+    pub fn new(runtime_dir: PathBuf, logs: Arc<Mutex<LogRing>>) -> Self {
+        let _ = std::fs::create_dir_all(&runtime_dir);
+        Self {
+            runtime_dir,
+            process: None,
+            active_config: None,
+            active_probe_ports: Vec::new(),
+            logs,
+        }
+    }
+
+    pub fn is_running(&mut self) -> bool {
+        match self.process.as_mut() {
+            Some(p) => p.is_running(),
+            None => false,
+        }
+    }
+
+    pub fn pid(&mut self) -> Option<u32> {
+        let p = self.process.as_mut()?;
+        if p.is_running() {
+            Some(p.pid())
+        } else {
+            None
+        }
+    }
+
+    pub fn active_config(&self) -> Option<&Value> {
+        self.active_config.as_ref()
+    }
+
+    pub fn active_bridge_count(&mut self) -> usize {
+        if self.is_running() {
+            self.active_probe_ports.len()
+        } else {
+            0
+        }
+    }
+
+    fn write_runtime_config(&self, config: &Value) -> Result<PathBuf> {
+        std::fs::create_dir_all(&self.runtime_dir)?;
+        let cfg_path = self.runtime_dir.join("xray-runtime.json");
+        let tmp_path = self.runtime_dir.join("xray-runtime.json.tmp");
+        std::fs::write(&tmp_path, serde_json::to_string_pretty(config)?)?;
+        set_owner_only_permissions(&tmp_path)?;
+        std::fs::rename(&tmp_path, &cfg_path)?;
+        set_owner_only_permissions(&cfg_path)?;
+        Ok(cfg_path)
+    }
+
+    fn spawn_and_attach(&self, xray_path: &Path, cfg_path: &Path) -> Result<ManagedProcess> {
+        let mut proc = spawn_managed_xray_process(xray_path, cfg_path)?;
+        let stdout = proc.child.stdout.take();
+        let stderr = proc.child.stderr.take();
+        spawn_xray_log_reader(stdout, Arc::clone(&self.logs));
+        spawn_xray_log_reader(stderr, Arc::clone(&self.logs));
+        Ok(proc)
+    }
+
+    fn verify_started_process(proc: &mut ManagedProcess, probe_ports: &[u16]) -> Result<()> {
+        let deadline = Instant::now() + Duration::from_millis(2000);
+        let min_liveness_check = Instant::now() + Duration::from_millis(180);
+        loop {
+            if !proc.is_running() {
+                return Err(anyhow!(
+                    "xray sidecar exited immediately after startup (check config or loopback ports)"
+                ));
+            }
+            if !probe_ports.is_empty() {
+                let all_ready = probe_ports.iter().all(|&port| {
+                    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+                    TcpStream::connect_timeout(&addr, Duration::from_millis(60)).is_ok()
+                });
+                if all_ready {
+                    return Ok(());
+                }
+            } else if Instant::now() >= min_liveness_check {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return if proc.is_running() {
+                    if probe_ports.is_empty() {
+                        Ok(())
+                    } else {
+                        Err(anyhow!(
+                            "xray sidecar started but loopback bridge ports did not become ready in time"
+                        ))
+                    }
+                } else {
+                    Err(anyhow!("xray sidecar exited before opening its listeners"))
+                };
+            }
+            std::thread::sleep(Duration::from_millis(40));
+        }
+    }
+
+    /// Runs `xray run -test -c` first, then swaps the running sidecar atomically with
+    /// TCP loopback readiness verification and rollback to the previous working config.
+    pub fn apply_config(
+        &mut self,
+        xray_path: &Path,
+        candidate_config: Value,
+        probe_ports: &[u16],
+    ) -> Result<PreflightReport> {
+        let report = preflight_check_xray(xray_path, &candidate_config)?;
+        if !report.ok {
+            self.push_log(
+                "ERROR",
+                format!(
+                    "xray: preflight blocked bad sidecar config (exit {}): {}",
+                    report.exit_code,
+                    redact_xray_log_text(first_line(&report.stderr))
+                ),
+            );
+            return Ok(report);
+        }
+
+        let was_running = self.is_running();
+        let prev_config = self.active_config.clone();
+        let prev_ports = self.active_probe_ports.clone();
+
+        let cfg_path = self.write_runtime_config(&candidate_config)?;
+
+        if let Some(mut old) = self.process.take() {
+            old.terminate();
+        }
+
+        let start_res = self
+            .spawn_and_attach(xray_path, &cfg_path)
+            .and_then(|mut proc| {
+                if let Err(err) = Self::verify_started_process(&mut proc, probe_ports) {
+                    proc.terminate();
+                    return Err(err);
+                }
+                Ok(proc)
+            });
+
+        match start_res {
+            Ok(proc) => {
+                self.push_log(
+                    "INFO",
+                    format!(
+                        "xray: started sidecar (pid {}, {} bridge(s))",
+                        proc.pid(),
+                        probe_ports.len()
+                    ),
+                );
+                self.process = Some(proc);
+                self.active_config = Some(candidate_config);
+                self.active_probe_ports = probe_ports.to_vec();
+                Ok(report)
+            }
+            Err(err) => {
+                self.push_log(
+                    "ERROR",
+                    format!(
+                        "xray: failed to start new sidecar config ({}); attempting rollback",
+                        err
+                    ),
+                );
+                if was_running {
+                    if let Some(old_cfg) = prev_config {
+                        if let Ok(old_path) = self.write_runtime_config(&old_cfg) {
+                            if let Ok(mut restored) = self.spawn_and_attach(xray_path, &old_path) {
+                                if Self::verify_started_process(&mut restored, &prev_ports).is_ok()
+                                {
+                                    self.push_log(
+                                        "WARN",
+                                        format!(
+                                            "xray: rolled back to previous sidecar config (pid {})",
+                                            restored.pid()
+                                        ),
+                                    );
+                                    self.process = Some(restored);
+                                    self.active_config = Some(old_cfg);
+                                    self.active_probe_ports = prev_ports;
+                                } else {
+                                    restored.terminate();
+                                }
+                            }
+                        }
+                    }
+                }
+                Err(err)
+            }
+        }
+    }
+
+    pub fn stop(&mut self) {
+        if let Some(mut proc) = self.process.take() {
+            let pid = proc.pid();
+            proc.terminate();
+            self.push_log("INFO", format!("xray: stopped sidecar (pid {})", pid));
+        }
+        self.active_config = None;
+        self.active_probe_ports.clear();
+    }
+
+    fn push_log(&self, level: &str, msg: String) {
+        if let Ok(mut guard) = self.logs.lock() {
+            guard.push(level, msg);
+        }
+    }
+}
+
+fn set_owner_only_permissions(_path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = std::fs::metadata(_path)?.permissions();
+        perms.set_mode(0o600);
+        std::fs::set_permissions(_path, perms)?;
+    }
+    Ok(())
 }
 
 /// Supervises the active runtime `sing-box` instance with preflight-before-swap rollback.
@@ -511,6 +769,83 @@ fn spawn_log_reader<R: std::io::Read + Send + 'static>(
             }
             if let Ok(mut guard) = logs.lock() {
                 guard.push_core_line(level, message);
+            }
+        }
+    });
+}
+
+pub fn parse_xray_log_line(raw: &str) -> (&'static str, String) {
+    let clean = strip_ansi_codes(raw);
+    let trimmed = clean.trim();
+    if trimmed.is_empty() {
+        return ("INFO", String::new());
+    }
+
+    // Xray format: "2026/12/03 00:50:00.123456 [Info] [1234] ..."
+    for (marker, level) in [
+        ("[Error]", "ERROR"),
+        ("[Warning]", "WARN"),
+        ("[Info]", "INFO"),
+        ("[Debug]", "DEBUG"),
+    ] {
+        if let Some(pos) = trimmed.find(marker) {
+            let msg = trimmed[pos + marker.len()..].trim();
+            return (level, redact_xray_log_text(msg));
+        }
+    }
+
+    let upper = trimmed.to_ascii_uppercase();
+    let level = if upper.contains("FAILED") || upper.contains("ERROR") || upper.contains("FATAL") {
+        "ERROR"
+    } else if upper.contains("WARN") {
+        "WARN"
+    } else if upper.contains("DEBUG") {
+        "DEBUG"
+    } else {
+        "INFO"
+    };
+    (level, redact_xray_log_text(trimmed))
+}
+
+fn redact_xray_log_text(input: &str) -> String {
+    let mut out = input.to_string();
+    for marker in ["password=", "pass=", "Bearer ", "Authorization: "] {
+        let mut search_from = 0usize;
+        while search_from < out.len() {
+            let Some(rel) = out[search_from..].find(marker) else {
+                break;
+            };
+            let val_start = search_from + rel + marker.len();
+            let rest = &out[val_start..];
+            let val_len = rest
+                .find(|c: char| c.is_whitespace() || c == ',' || c == ';' || c == '"' || c == '}')
+                .unwrap_or(rest.len());
+            out.replace_range(val_start..val_start + val_len, "<redacted>");
+            search_from = val_start + "<redacted>".len();
+        }
+    }
+    out
+}
+
+fn spawn_xray_log_reader<R: std::io::Read + Send + 'static>(
+    stream: Option<R>,
+    logs: Arc<Mutex<LogRing>>,
+) {
+    let Some(reader) = stream else {
+        return;
+    };
+    std::thread::spawn(move || {
+        let buf = BufReader::new(reader);
+        for line in buf.lines().map_while(Result::ok) {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let (level, message) = parse_xray_log_line(&line);
+            if message.is_empty() {
+                continue;
+            }
+            if let Ok(mut guard) = logs.lock() {
+                guard.push_core_line(level, format!("xray: {}", message));
             }
         }
     });

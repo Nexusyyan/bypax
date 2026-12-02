@@ -60,6 +60,10 @@ pub struct TransportConfig {
     pub service_name: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub headers: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extra: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -78,6 +82,38 @@ pub struct TlsConfig {
     pub reality_public_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reality_short_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reality_spider_x: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ech_config_list: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned_peer_cert_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verify_peer_cert_by_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ExitIpInfo {
+    pub ip: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub country_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub country: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub city: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isp: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asn: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub org: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ip_type: Option<String>,
+    pub provider: String,
+    pub checked_at: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -143,9 +179,13 @@ pub struct NodeIR {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transport: Option<TransportConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vless_encryption: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detour: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub real_delay_ms: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_ip: Option<ExitIpInfo>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub raw_uri: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -199,12 +239,44 @@ impl NodeIR {
             wg_reserved: None,
             tls: None,
             transport: None,
+            vless_encryption: None,
             detour: None,
             real_delay_ms: None,
+            exit_ip: None,
             raw_uri: None,
             managed_by: None,
             created_at: chrono::Utc::now().to_rfc3339(),
         }
+    }
+
+    /// Returns `true` if this node uses an Xray-native capability that `sing-box` cannot
+    /// natively dial (`xhttp`/`splithttp` transport, dynamic `echConfigList`, or non-`none`
+    /// VLESS `encryption`).
+    pub fn requires_xray_sidecar(&self) -> bool {
+        if let Some(ref tr) = self.transport {
+            let tt = tr.transport_type.trim().to_ascii_lowercase();
+            if tt == "xhttp" || tt == "splithttp" {
+                return true;
+            }
+        }
+        if let Some(ref tls) = self.tls {
+            if tls
+                .ech_config_list
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty())
+            {
+                return true;
+            }
+        }
+        if self.protocol == Protocol::Vless {
+            if let Some(enc) = self.vless_encryption.as_deref().map(str::trim) {
+                if !enc.is_empty() && !enc.eq_ignore_ascii_case("none") {
+                    return true;
+                }
+            }
+        }
+        false
     }
 }
 
@@ -259,6 +331,8 @@ pub struct ProxyChain {
     pub enabled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub real_delay_ms: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_ip: Option<ExitIpInfo>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
     pub created_at: String,
@@ -1040,6 +1114,10 @@ impl Default for RouterSettings {
     }
 }
 
+fn default_exit_ip_provider() -> String {
+    "ipwho_is".to_string()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
@@ -1141,6 +1219,18 @@ pub struct AppSettings {
     pub tun_route_exclude_cidrs: Vec<String>,
     #[serde(default)]
     pub router: RouterSettings,
+    #[serde(default = "default_true")]
+    pub exit_ip_check_enabled: bool,
+    #[serde(default = "default_exit_ip_provider")]
+    pub exit_ip_provider: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_ip_custom_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_ip_custom_auth: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_takeover_sys_proxy: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_takeover_capture_mode: Option<String>,
 }
 
 impl AppSettings {
@@ -1170,6 +1260,12 @@ impl AppSettings {
             s.router.proxy_router_self = false;
             s.router.tproxy_mark = 0;
             s.router.route_table = 0;
+            s.exit_ip_check_enabled = false;
+            s.exit_ip_provider.clear();
+            s.exit_ip_custom_url = None;
+            s.exit_ip_custom_auth = None;
+            s.last_takeover_sys_proxy = None;
+            s.last_takeover_capture_mode = None;
             s
         }
         strip_non_core(self.clone()) != strip_non_core(other.clone())
@@ -1242,6 +1338,12 @@ impl Default for AppSettings {
             service_mode: default_service_mode(),
             tun_route_exclude_cidrs: default_tun_route_exclude_cidrs(),
             router: RouterSettings::default(),
+            exit_ip_check_enabled: true,
+            exit_ip_provider: default_exit_ip_provider(),
+            exit_ip_custom_url: None,
+            exit_ip_custom_auth: None,
+            last_takeover_sys_proxy: None,
+            last_takeover_capture_mode: None,
         }
     }
 }
@@ -1287,6 +1389,8 @@ pub struct LatencyResult {
     pub delay_ms: Option<i32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_ip: Option<ExitIpInfo>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1352,6 +1456,17 @@ pub struct CoreInfo {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct XraySidecarInfo {
+    pub installed: bool,
+    pub running: bool,
+    pub version: Option<String>,
+    pub binary_path: String,
+    pub sha256: Option<String>,
+    pub active_bridges: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PreflightReport {
     pub ok: bool,
     pub exit_code: i32,
@@ -1373,6 +1488,18 @@ pub struct CompileOutput {
     pub missing_app_rule_targets: Vec<MissingAppTargetWarning>,
     #[serde(default)]
     pub missing_chain_warnings: Vec<MissingChainWarning>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub xray_config: Option<serde_json::Value>,
+    #[serde(default)]
+    pub xray_required: bool,
+    #[serde(default)]
+    pub xray_missing: bool,
+    #[serde(default)]
+    pub xray_bridged_node_ids: Vec<String>,
+    #[serde(default)]
+    pub xray_probe_ports: Vec<u16>,
+    #[serde(default)]
+    pub skipped_xray_auto_nodes: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
