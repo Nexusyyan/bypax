@@ -34,6 +34,14 @@ struct Cli {
     #[arg(long, global = true)]
     svc_endpoint: Option<String>,
 
+    /// Optional remote Bypax Router HTTP URL (or set BYPAX_REMOTE_URL)
+    #[arg(long, global = true)]
+    remote: Option<String>,
+
+    /// Bearer API token for remote Bypax Router control (or set BYPAX_REMOTE_TOKEN)
+    #[arg(long, global = true)]
+    token: Option<String>,
+
     #[command(subcommand)]
     command: Commands,
 }
@@ -131,10 +139,25 @@ enum CtlAction {
         /// Capture mode: off, apps, or tun
         mode: String,
     },
-    /// Manage proxy nodes (list, select, test)
+    /// Manage proxy nodes (list, select, test, import, delete)
     Node {
         #[command(subcommand)]
         action: NodeAction,
+    },
+    /// Manage OutboundGroups (machine direct pools, CDN Edge selectors)
+    Group {
+        #[command(subcommand)]
+        action: GroupAction,
+    },
+    /// Manage dedicated inbound proxy ports (e.g. paired 789x / 1081x / 10808)
+    Port {
+        #[command(subcommand)]
+        action: PortAction,
+    },
+    /// Manage headless Bypax Router transparent gateway and geo data
+    Gateway {
+        #[command(subcommand)]
+        action: GatewayAction,
     },
     /// Manage subscription groups
     Sub {
@@ -196,6 +219,98 @@ enum NodeAction {
         #[arg(long = "node-id")]
         node_ids: Vec<String>,
     },
+    /// Import nodes from URI/Base64/JSON/YAML file (pass '-' for stdin)
+    Import {
+        #[arg(long)]
+        file: String,
+        #[arg(long, default_value = "Manual")]
+        group: String,
+    },
+    /// Delete a proxy node by ID
+    Delete { node_id: String },
+}
+
+#[derive(Subcommand, Debug)]
+enum GroupAction {
+    /// List configured OutboundGroups
+    List,
+    /// Create or update an OutboundGroup
+    Upsert {
+        #[arg(long)]
+        id: String,
+        #[arg(long)]
+        name: String,
+        #[arg(long, default_value = "auto_selector")]
+        kind: String,
+        #[arg(long = "member")]
+        members: Vec<String>,
+        #[arg(long)]
+        default_member: Option<String>,
+        #[arg(long)]
+        machine: Option<String>,
+        #[arg(long)]
+        lane: Option<String>,
+        #[arg(long)]
+        region: Option<String>,
+    },
+    /// Delete an OutboundGroup by ID
+    Delete { id: String },
+    /// Hot-switch active member inside a selector OutboundGroup in 0ms
+    Select { group_id: String, member: String },
+}
+
+#[derive(Subcommand, Debug)]
+enum PortAction {
+    /// List configured dedicated inbound ports
+    List,
+    /// Create or update a dedicated inbound port
+    Upsert {
+        #[arg(long)]
+        id: Option<String>,
+        #[arg(long)]
+        port: u16,
+        #[arg(long)]
+        target: String,
+        #[arg(long, default_value = "")]
+        note: String,
+        #[arg(long)]
+        listen: Option<String>,
+        #[arg(long, default_value = "mixed")]
+        protocol: String,
+        #[arg(long)]
+        auth_user: Option<String>,
+        #[arg(long)]
+        auth_pass: Option<String>,
+        #[arg(long)]
+        machine: Option<String>,
+        #[arg(long)]
+        lane: Option<String>,
+        #[arg(long)]
+        no_export: bool,
+        #[arg(long)]
+        follow_mode: bool,
+        #[arg(long)]
+        disabled: bool,
+    },
+    /// Delete a dedicated inbound port by ID
+    Delete { id: String },
+    /// Print the authenticated client subscription export URL for Mac/desktop Bypax
+    ExportUrl {
+        #[arg(long)]
+        host: Option<String>,
+        #[arg(long, default_value = "base64")]
+        format: String,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum GatewayAction {
+    /// Show transparent gateway, firewall counters, and group status
+    Status,
+    /// Force preflight check, core reload, and atomic nftables reapply
+    Reload,
+    /// Refresh China IPv4/IPv6 CIDR lists and binary .srs rule-sets
+    SyncGeo,
 }
 
 #[derive(Subcommand, Debug)]
@@ -332,7 +447,14 @@ async fn main() -> Result<()> {
                 println!("{}", serde_json::to_string_pretty(&capability_schema())?);
                 return Ok(());
             }
-            let client = AgentClient::new(cli.ctl_endpoint, cli.svc_endpoint, cli.data_dir)?;
+            let remote_url = cli
+                .remote
+                .or_else(|| std::env::var("BYPAX_REMOTE_URL").ok());
+            let remote_token = cli
+                .token
+                .or_else(|| std::env::var("BYPAX_REMOTE_TOKEN").ok());
+            let client = AgentClient::new(cli.ctl_endpoint, cli.svc_endpoint, cli.data_dir)?
+                .with_remote(remote_url, remote_token);
             let req = ctl_action_to_request(*action)?;
             let is_doctor = matches!(req, CtlRequest::Doctor);
             let is_ps = matches!(req, CtlRequest::ListProcesses { .. });
@@ -427,6 +549,103 @@ fn ctl_action_to_request(action: CtlAction) -> Result<CtlRequest> {
             },
             NodeAction::Select { node_id } => CtlRequest::SelectNode { node_id },
             NodeAction::Test { kind, node_ids } => CtlRequest::TestLatency { node_ids, kind },
+            NodeAction::Import { file, group } => {
+                let payload = if file == "-" {
+                    use std::io::Read;
+                    let mut buf = String::new();
+                    std::io::stdin().read_to_string(&mut buf)?;
+                    buf
+                } else {
+                    std::fs::read_to_string(&file)?
+                };
+                CtlRequest::ImportNodes {
+                    payload,
+                    group_name: Some(group),
+                }
+            }
+            NodeAction::Delete { node_id } => CtlRequest::DeleteNode { id: node_id },
+        },
+        CtlAction::Group { action } => match action {
+            GroupAction::List => CtlRequest::ListGroups,
+            GroupAction::Upsert {
+                id,
+                name,
+                kind,
+                members,
+                default_member,
+                machine,
+                lane,
+                region,
+            } => CtlRequest::UpsertGroup {
+                group: json!({
+                    "id": id,
+                    "name": name,
+                    "kind": kind,
+                    "members": members,
+                    "defaultMember": default_member,
+                    "machineId": machine,
+                    "lane": lane,
+                    "region": region,
+                }),
+            },
+            GroupAction::Delete { id } => CtlRequest::DeleteGroup { id },
+            GroupAction::Select { group_id, member } => {
+                CtlRequest::SelectGroupMember { group_id, member }
+            }
+        },
+        CtlAction::Port { action } => match action {
+            PortAction::List => CtlRequest::ListPorts,
+            PortAction::Upsert {
+                id,
+                port,
+                target,
+                note,
+                listen,
+                protocol,
+                auth_user,
+                auth_pass,
+                machine,
+                lane,
+                no_export,
+                follow_mode,
+                disabled,
+            } => {
+                let port_id = id.unwrap_or_else(|| format!("port-{}", port));
+                let note_clean = if note.trim().is_empty() {
+                    format!("Port {}", port)
+                } else {
+                    note
+                };
+                CtlRequest::UpsertPort {
+                    port: json!({
+                        "id": port_id,
+                        "port": port,
+                        "note": note_clean,
+                        "noteEn": note_clean,
+                        "target": target,
+                        "enabled": !disabled,
+                        "allowLan": true,
+                        "listenAddr": listen,
+                        "protocol": protocol,
+                        "username": auth_user,
+                        "password": auth_pass,
+                        "bypassRouteMode": !follow_mode,
+                        "exportToClients": !no_export,
+                        "machineId": machine,
+                        "lane": lane,
+                    }),
+                }
+            }
+            PortAction::Delete { id } => CtlRequest::DeletePort { id },
+            PortAction::ExportUrl { host, format } => CtlRequest::ExportSubscriptionUrl {
+                host,
+                format: Some(format),
+            },
+        },
+        CtlAction::Gateway { action } => match action {
+            GatewayAction::Status => CtlRequest::GatewayStatus,
+            GatewayAction::Reload => CtlRequest::ReloadGateway,
+            GatewayAction::SyncGeo => CtlRequest::SyncGeo,
         },
         CtlAction::Sub { action } => match action {
             SubAction::Refresh { id } => CtlRequest::RefreshSubscriptions {

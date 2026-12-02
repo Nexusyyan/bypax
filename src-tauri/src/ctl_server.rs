@@ -942,6 +942,141 @@ async fn dispatch_ctl_request(
                 false,
             ))
         }
+
+        CtlRequest::ImportNodes {
+            payload,
+            group_name,
+        } => {
+            let summary = parse_payload(&payload, group_name.as_deref().unwrap_or("Manual"))
+                .map_err(|e| e.to_string())?;
+            if !summary.nodes.is_empty() {
+                let mut store = state
+                    .store
+                    .lock()
+                    .map_err(|_| "store lock poisoned".to_string())?;
+                store
+                    .upsert_nodes(&summary.nodes)
+                    .map_err(|e| e.to_string())?;
+            }
+            let _ = state.reload_core_if_running_async().await?;
+            Ok((serde_json::to_value(summary).map_err(|e| e.to_string())?, true))
+        }
+
+        CtlRequest::DeleteNode { id } => {
+            let removed = {
+                let store = state
+                    .store
+                    .lock()
+                    .map_err(|_| "store lock poisoned".to_string())?;
+                store.delete_node(&id).map_err(|e| e.to_string())?
+            };
+            let _ = state.reload_core_if_running_async().await?;
+            Ok((json!({ "deleted": removed, "id": id }), true))
+        }
+
+        CtlRequest::ListGroups => {
+            let groups = state
+                .store
+                .lock()
+                .map_err(|_| "store lock poisoned".to_string())?
+                .list_groups()
+                .map_err(|e| e.to_string())?;
+            Ok((json!({ "groups": groups }), false))
+        }
+
+        CtlRequest::UpsertGroup { group } => {
+            let parsed: bypax_core::model::OutboundGroup =
+                serde_json::from_value(group).map_err(|e| e.to_string())?;
+            {
+                let store = state
+                    .store
+                    .lock()
+                    .map_err(|_| "store lock poisoned".to_string())?;
+                store.upsert_group(&parsed).map_err(|e| e.to_string())?;
+            }
+            let _ = state.reload_core_if_running_async().await?;
+            Ok((serde_json::to_value(parsed).map_err(|e| e.to_string())?, true))
+        }
+
+        CtlRequest::DeleteGroup { id } => {
+            let removed = {
+                let store = state
+                    .store
+                    .lock()
+                    .map_err(|_| "store lock poisoned".to_string())?;
+                store.delete_group(&id).map_err(|e| e.to_string())?
+            };
+            let _ = state.reload_core_if_running_async().await?;
+            Ok((json!({ "deleted": removed, "id": id }), true))
+        }
+
+        CtlRequest::SelectGroupMember { group_id, member } => {
+            let control_port = state
+                .store
+                .lock()
+                .map_err(|_| "store lock poisoned".to_string())?
+                .load_settings()
+                .map_err(|e| e.to_string())?
+                .control_port;
+            let tag = bypax_core::compiler::group_outbound_tag(&group_id);
+            let client = ControlClient::new(control_port, &state.control_secret)
+                .map_err(|e| e.to_string())?;
+            client
+                .select_proxy(&tag, &member)
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok((
+                json!({ "groupId": group_id, "outboundTag": tag, "selected": member }),
+                true,
+            ))
+        }
+
+        CtlRequest::ListPorts => {
+            let ports = state
+                .store
+                .lock()
+                .map_err(|_| "store lock poisoned".to_string())?
+                .list_inbound_ports()
+                .map_err(|e| e.to_string())?;
+            Ok((json!({ "ports": ports }), false))
+        }
+
+        CtlRequest::UpsertPort { port } => {
+            let parsed: bypax_core::model::InboundPort =
+                serde_json::from_value(port).map_err(|e| e.to_string())?;
+            {
+                let store = state
+                    .store
+                    .lock()
+                    .map_err(|_| "store lock poisoned".to_string())?;
+                store
+                    .upsert_inbound_port(&parsed)
+                    .map_err(|e| e.to_string())?;
+            }
+            let _ = state.reload_core_if_running_async().await?;
+            Ok((serde_json::to_value(parsed).map_err(|e| e.to_string())?, true))
+        }
+
+        CtlRequest::DeletePort { id } => {
+            let removed = {
+                let store = state
+                    .store
+                    .lock()
+                    .map_err(|_| "store lock poisoned".to_string())?;
+                store
+                    .delete_inbound_port(&id)
+                    .map_err(|e| e.to_string())?
+            };
+            let _ = state.reload_core_if_running_async().await?;
+            Ok((json!({ "deleted": removed, "id": id }), true))
+        }
+
+        CtlRequest::GatewayStatus
+        | CtlRequest::ReloadGateway
+        | CtlRequest::SyncGeo
+        | CtlRequest::ExportSubscriptionUrl { .. } => {
+            Err("Router gateway commands require connecting to bypax-routerd (--remote or router socket)".to_string())
+        }
     }
 }
 

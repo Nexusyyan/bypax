@@ -16,6 +16,7 @@ bypax-ipc = { path = "../bypax-ipc" }
 bypax-windivert = { path = "../bypax-windivert" }
 chrono.workspace = true
 clap.workspace = true
+reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
