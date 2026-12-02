@@ -22,7 +22,9 @@ import {
   useReactFlow,
   type Connection,
   type Edge,
+  type EdgeChange,
   type Node,
+  type NodeChange,
   type NodeProps,
 } from "@xyflow/react";
 import {
@@ -56,10 +58,16 @@ import {
   PROTO_BADGES,
   validateChainHops,
 } from "../../utils/nodes";
+import {
+  extractRemovableChainHopIds,
+  stripEdgeRemoveChanges,
+  stripNodeRemoveChanges,
+} from "../../utils/flowCanvas";
 
 const SOURCE_ID = "chain-source";
 const SINK_ID = "chain-sink";
 const HOP_PREFIX = "hop:";
+const PROTECTED_ENDPOINT_IDS: ReadonlySet<string> = new Set([SOURCE_ID, SINK_ID]);
 
 interface ChainsViewProps {
   dict: Dict;
@@ -436,6 +444,7 @@ function buildInitialChainGraph(
       position: positions.get(SOURCE_ID) ?? { x: 24, y: 182 },
       draggable: true,
       selectable: false,
+      deletable: false,
       data: {
         kind: "source",
         title: dict.chains.nodeLocal,
@@ -469,6 +478,7 @@ function buildInitialChainGraph(
       position: positions.get(SINK_ID) ?? { x: 826, y: 182 },
       draggable: true,
       selectable: false,
+      deletable: false,
       data: {
         kind: "sink",
         title: dict.chains.nodeInternet,
@@ -647,6 +657,58 @@ function ChainsStudioInner({
       setDirty(true);
     },
     [setRfEdges, setRfNodes],
+  );
+
+  const handleNodesChange = useCallback(
+    (changes: NodeChange<ChainCanvasNode>[]) => {
+      const safe = stripNodeRemoveChanges(changes);
+      if (safe.length > 0) {
+        onNodesChange(safe);
+      }
+    },
+    [onNodesChange],
+  );
+
+  const handleEdgesChange = useCallback(
+    (changes: EdgeChange<BypaxFlowEdge>[]) => {
+      const safe = stripEdgeRemoveChanges(changes);
+      if (safe.length > 0) {
+        onEdgesChange(safe);
+      }
+    },
+    [onEdgesChange],
+  );
+
+  const handleBeforeDelete = useCallback(
+    async ({
+      nodes: nodesToDelete,
+      edges: edgesToDelete,
+    }: {
+      nodes: ChainCanvasNode[];
+      edges: BypaxFlowEdge[];
+    }) => {
+      const hopIds = extractRemovableChainHopIds(
+        nodesToDelete,
+        HOP_PREFIX,
+        PROTECTED_ENDPOINT_IDS,
+      );
+      const removedCanvasIds = new Set(hopIds.map((id) => `${HOP_PREFIX}${id}`));
+      for (const hopId of hopIds) {
+        handleRemoveHop(hopId);
+      }
+      for (const edge of edgesToDelete) {
+        if (
+          removedCanvasIds.has(edge.source) ||
+          removedCanvasIds.has(edge.target)
+        ) {
+          continue;
+        }
+        handleRemoveEdge(edge.id);
+      }
+      // Always return false so ReactFlow never desyncs rfNodes/rfEdges from placedNodeIds.
+      return false;
+    },
+    [handleRemoveEdge, handleRemoveHop],
   );
 
   const connectPair = useCallback(
@@ -1231,8 +1293,9 @@ function ChainsStudioInner({
               edges={renderedEdges}
               nodeTypes={NODE_TYPES}
               edgeTypes={EDGE_TYPES}
-              onNodesChange={onNodesChange}
-              onEdgesChange={onEdgesChange}
+              onNodesChange={handleNodesChange}
+              onEdgesChange={handleEdgesChange}
+              onBeforeDelete={handleBeforeDelete}
               onConnect={onConnect}
               isValidConnection={isValidConnection}
               onPaneClick={() => setWireSourceId(null)}
