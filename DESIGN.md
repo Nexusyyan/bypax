@@ -241,56 +241,69 @@ Groups are separated by `12px` spacing and a `1px` hairline divider (no uppercas
   - `1000px - 1199px`: `188px` compact sidebar + bottom card
   - `< 1000px`: `64px` icon rail (tooltips on hover/focus; bottom card condenses to status dot + core toggle)
 
-### 5.2 Orthogonal Takeover Mental Model (TitleBar & Tray Popover)
-Users answer exactly two orthogonal questions:
+### 5.2 Unified Plain-Language Takeover Mental Model (TitleBar, Sidebar & Tray Popover)
+Users answer two clean questions without seeing technical implementation jargon:
 1. **Mode (`Rule | Global | Direct`):** How captured traffic is routed.
-2. **Takeover:** Which traffic enters Bypax:
-   - **System Proxy** (independent switch pill): Proxy-aware apps (browsers). Coexists with transparent takeover.
-   - **App Proxy / TUN (`Off | App Proxy | TUN`)** (mutually exclusive 3-way segmented control, no redundant "Capture" prefix in TitleBar; labeled `App Proxy / TUN` in Tray Popover & Compact popover): Structural mutual exclusion between `App Proxy` and `TUN`.
-     - Switching shows `switching` spinner (`12px`) and locks sibling options.
-     - Failure snaps the slider **back** to its prior position, shows an inline error link, and emits a danger Toast.
-     - Selecting `App Proxy` with 0 enabled rules is permitted and displays an amber hint dot linking to the Preset App Wall.
-     - Selecting `App Proxy` or `TUN` while no session helper is connected opens an anchored `320px` **Inline Auth Popover** (Windows: single GUI-bound `Authorize for this session (UAC)` option with zero background service registration; macOS: `Install background helper` via `launchd`) and resumes the toggle after approval.
+2. **Traffic Takeover (`Takeover Status Pill` -> `344px` Takeover Popover):** Which apps enter Bypax:
+   - **Master Power (`Connect` / `Disconnect`):** Sidebar footer and Tray header expose a single `Power` action (`Connect` / `Disconnect`). Connecting starts the proxy core and restores the user's last active takeover profile (defaulting to System Proxy on first use); disconnecting cleanly stops the core, disarms System Proxy via NetGuard, and releases any privileged capture session.
+   - **Lightweight On-Demand Takeover:**
+     - **System Proxy** switch: Proxy-aware apps (browsers, terminals). Coexists with App Proxy.
+     - **App Proxy** switch (with active rule count + quick link to `Apps`): Transparent per-app capture for IDEs, CLIs, and non-proxy-aware apps.
+   - **TUN All-Traffic** switch: Whole-device virtual network interface. Mutually exclusive with `App Proxy`, and automatically disarms redundant `System Proxy` when enabled so browser traffic is never double-proxied.
+   - **Local Port Only (`:10808`)** row: Runs the local HTTP/SOCKS5 inbound port with zero OS-level takeover, with 1-click copy address.
+   - **Inline Auth Popover (`320px`):** Enabling `App Proxy` or `TUN` while no privileged helper session is connected closes the Takeover Popover and opens the anchored Auth Popover (Windows: single GUI-bound `Authorize for this session (UAC)` with zero background service registration; macOS: `Install background helper` via `launchd`), resuming automatically after approval.
 
 ### 5.3 Frameless TitleBar (`44px`) Responsive Ladder
 
-- **Platform Chrome Alignment:** Windows places native window controls (`46x44`, close hover `#C42B1C` white glyph) on the far right and renders the monochrome brand tile + wordmark on the left. macOS uses native `Overlay` traffic lights (`x: 16, y: 22`) on the far left and omits the duplicate top-left brand tile/wordmark (since macOS displays the app title in the global menu bar), leaving the traffic-light inset clean (`padding-left: 82px`). The TitleBar never displays the underlying core version number (`v1.14.x`) to avoid confusion with Bypax's own app version (only showing a missing-core indicator when no core binary is installed, or an app update pill when relevant).
+- **Platform Chrome Alignment:** Windows places native window controls (`46x44`, close hover `#C42B1C` white glyph) on the far right and renders the monochrome brand tile + wordmark on the left. macOS uses native `Overlay` traffic lights (`x: 16, y: 22`) on the far left and omits the duplicate top-left brand tile/wordmark, leaving the traffic-light inset clean (`padding-left: 82px`). The TitleBar never displays underlying engine version numbers.
+- **Calm Center Discipline:** Across ALL window widths (`940px - 1920px`), the center region contains **ONLY 2 controls**: `[Rule | Global | Direct]` + ONE unified **Takeover Status Pill** (`Proxy off`, `Local :10808`, `System Proxy`, `App Proxy (N)`, `Sys + Apps (N)`, `TUN All-Traffic`, amber dot on recovery fault, spinner while switching).
 
 | Window Width | TitleBar Composition |
 | :--- | :--- |
-| `>= 1280px` | Mode segmented + hairline divider + System Proxy switch + `Off\|App Proxy\|TUN` segmented + Down/Up throughput + Locale + Theme (+ Windows brand mark & window controls on Windows) |
-| `1100px - 1279px` | Hide Windows wordmark text; keep both Down/Up throughput visible; Locale + Theme merge into a single Appearance menu button |
-| `940px - 1099px` | System Proxy + `Off\|App Proxy\|TUN` collapse into a single `Takeover` summary button (opens anchored panel identical to Tray controls); keep both Down/Up throughput visible |
+| `>= 1280px` | Mode segmented + hairline divider + Unified Takeover Status Pill (`w-[344px]` popover) + Down/Up throughput + Locale + Theme (+ Windows brand mark & window controls on Windows) |
+| `1100px - 1279px` | Hide Windows wordmark text; keep Mode + Takeover Status Pill + Down/Up throughput visible; Locale + Theme merge into a single Appearance menu button |
+| `940px - 1099px` | Keep Mode + Takeover Status Pill + Down/Up throughput visible with zero wrapping or clipping |
 
 ### 5.4 Custom Tray Popover (`304 x 456`)
 - **Surface Hierarchy (Contrast Guard):** Root container MUST use `--bg-surface` (`#FFFFFF` Light / `#161B22` Dark) and inner cards (Main Exit card, Takeover group) MUST use `--bg-subtle` (`#F8FAFC` Light / `#1C2128` Dark) -- NEVER `--bg-chrome` -- so metadata labels meet WCAG AA contrast.
 - `16px` radius, `var(--shadow-card-lg)`, strictly clamped inside the current monitor work area (including 720p @ 150% DPI).
-- Vertical sections: (1) Header with monochrome mark, `Bypax`, one-line takeover summary (truncated with `title`), and Core toggle; (2) Main Exit card (SVG flag, node name, latency, up/down speed, protocol badge); (3) Mode segmented (`Rule | Global | Direct`); (4) Takeover block (`System Proxy` switch + `App Proxy / TUN` 3-way segmented); (5) Active Apps quick-link row (`N apps proxied >`, shown when `App Proxy` is active); (6) Footer actions (Open Window, Copy Proxy Address `:10808`, Restore Network, Quit with hover-only danger styling).
+- Vertical sections: (1) Header with monochrome mark, `Bypax`, one-line takeover summary (truncated with `title`), and single `Connect` / `Disconnect` (`Power` icon) toggle; (2) Main Exit card (SVG flag, node name, latency, up/down speed, protocol badge); (3) Mode segmented (`Rule | Global | Direct`); (4) Takeover block (`System Proxy` switch + `App Proxy / TUN` 3-way segmented, auto-disarming System Proxy when TUN is enabled); (5) Active Apps quick-link row (`N apps proxied >`, shown when `App Proxy` is active); (6) Footer actions (Open Window, Copy Proxy Address `:10808`, Restore Network, Quit with hover-only danger styling).
 - Cross-window theme and locale synchronization via `bypax-state-sync` + `storage` events.
 
 ### 5.5 Core View Specifications
+- **`NodesView`:**
+  1. Top-right header keeps strictly **2 action buttons**: `Test Latency` (runs Real-Delay + optional integrated Exit IP verification over the warm keep-alive tunnel) and `+ Add Node` (opens unified `DraggableDialog` with `Links / Base64 / JSON / YAML`, `Add by Parameters`, and `Subscription URL`).
+  2. Every subscription always renders in the group tab strip (even 0-node or failed-sync subscriptions), with subtle `Link2` icon, inline hover/active `Refresh` + `Edit Card` micro-buttons, and right-click context menu.
+  3. Search bar uses responsive width (`w-[220px] sm:w-[244px] xl:w-[268px]`) with inline `X` clear button and non-truncating placeholder across `940px - 1440px` in EN & zh-CN.
+  4. Locked 7-column resizable table (`Node Name | Proto | Address | Rules | Exit | Latency | Action`) with strict header-cell alignment parity, `ResizeObserver`-driven scrollbar-gutter sync (`paddingRight` on header), clickable sort on `Node Name` & `Latency`, drag-to-resize column dividers persisted to `localStorage` (`bypax-nodes-col-widths-v2`), and `Auto-Fit Columns` via divider double-click, header right-click menu, or compact toolbar button.
+  5. Dedicated `Exit` column displays clickable verified country flag + 2-letter ISO code pill (with subtle amber mismatch dot when verified country differs from remark flag), opening a `w-[292px]` Exit IP Details Popover with location, IP + copy + IPv4/IPv6 badge, ISP/ASN, source timestamp, `Re-check`, and `Change API` shortcut.
+  6. Nodes requiring Xray outbound features (`XHTTP`, `ECH`, `VLESS Encryption`) display compact `XHTTP`/`ECH` micro-tags and clickable amber `Needs Xray` guidance when the optional plugin is not installed.
+- **`CoreView`:**
+  1. Primary Proxy Core Binary banner keeps strictly **2 visible labeled buttons** (`Check Update` + `Download Core` / `Update to {tag}`) plus a quiet `...` overflow menu (`Import Binary`, `Restart Core`, `Start / Stop Core`, `Open Data & Logs Folder`, `Copy Binary Path`).
+  2. Optional **Xray Outbound Plugin** card directly below uses the exact same lean **2 visible labeled buttons** (`Check Update` + `Download Plugin` / `Update to {tag}` + streaming progress bar) plus `...` overflow menu (`Import Local Binary...`, `Copy Binary Path`, `Uninstall Plugin`).
+  3. `Compiled JSON` tab includes a segmented `Primary Config | Xray Sidecar` switcher whenever `compiled.xrayConfig` is active.
 - **`AppsView`:**
   1. Single-row `48px` **Engine & Status Strip** (`--bg-surface` card): engine status + platform subtitle (`WinDivert . Zero-TUN` on Windows, `utun . Path Routing` on macOS), a direct App Proxy toggle switch synced 1:1 with the TitleBar (or `Switch to App Proxy` CTA while TUN is active; macOS shows `launchd Daemon` Install CTA until installed), and overflow menu (`...`) with stop-helper, 1-click legacy service/driver cleanup, driver diagnostics, live logs shortcut, and native `logs/` folder launcher.
-  2. **Quiet Recovery Banner** (rendered ONLY on real faults -- legacy service/driver conflict, HVCI block, missing driver, signature failure, helper timeout; NEVER on healthy standby). Legacy conflicts surface even in standby with 1-click `Clean Up & Repair`; HVCI block MUST provide a one-click `Use all-traffic mode (TUN) instead` fallback. Fault raises amber dots in Sidebar `Apps`, TitleBar `Capture: Apps`, and Tray icon.
+  2. **Quiet Recovery Banner** (rendered ONLY on real faults -- legacy service/driver conflict, HVCI block, missing driver, signature failure, helper timeout; NEVER on healthy standby). Legacy conflicts surface even in standby with 1-click `Clean Up & Repair`; HVCI block MUST provide a one-click `Use all-traffic mode (TUN) instead` fallback. Fault raises amber dots in Sidebar `Apps`, TitleBar Takeover Pill, and Tray icon.
   3. **Quick Presets Strip** (`grid-template-columns: repeat(auto-fill, minmax(196px, 1fr))`, `gap: 8px`): 7 compact one-click template tiles (`Antigravity`, `Cursor`, `VS Code`, `Git & SSH`, `Discord`, `Telegram`, `Steam`), neutral initial monogram fallback (zero emojis), live detection status dot, and a single state badge (`+ Add` -> appends rule below; `Added` / `Paused` -> smoothly scrolls to and highlights the linked rule row). Zero duplicate switches or outbound selectors above the table.
   4. **Unified App Rules Table** (`52px` rows): single source of truth for ALL rules (preset-originated with a quiet `Preset` pill + custom rules), drag + `Alt+Up/Down` keyboard priority reorder, unified 6-option **Target Selector** (`Follow Routing` / `Main Exit` / `Auto Region` / `Specific Node` / `Direct` / `Reject`) with amber fallback chip on deleted nodes, `+N` overflow process counter with full hover list, inline expandable L4 process + L7 3-state domain override editor (icon + text + color triple-encoding), and macOS external child process 1-click `Include` / `Ignore` inline prompt bar.
   5. **Running Process / macOS `.app` Picker Modal (`640px`):** Running Processes + Installed Apps tabs, expandable ancestor process tree (`Antigravity.exe -> language_server -> node.exe`), middle-truncated paths with `title`.
   6. **Dry-Run Tester Drawer (`400px` right slide-over):** 3-step vertical routing timeline (`Process match` -> `Domain override` -> `Final exit`).
 - **`MonitorView`:** Real ancestor-attributed Process column (`Antigravity > node.exe`, fallback `App Proxy (origin expired)` -- never exposing `bypax-service.exe`), plain-language `Source` column + filter (`System Proxy` / `App Proxy` / `TUN`), deduplication KPI tooltip + separate `Local direct` / `Local block` sub-counter.
-- **`SettingsView`:** Preserves full native self-update card (check, changelog, streaming progress, cancel, restart-to-update) and autostart controls; adds **AI Agent Integration** card (`bypax-cli` status, tabbed `MCP Config | CLI Examples` with escaped absolute paths and copy confirmation) and **About Bypax** card featuring `>= 48px` `<BrandLogo variant="color" />`.
+- **`SettingsView`:** Preserves full native self-update card (check, changelog, streaming progress, cancel, restart-to-update) and autostart controls; includes **Exit IP Detection** controls inside Network & Ports (auto-detect toggle, 5 built-in providers + Custom API URL/masked Authorization header + live `Test API` probe), **AI Agent Integration** card (`bypax-cli` status, tabbed `MCP Config | CLI Examples` with escaped absolute paths and copy confirmation), and **About Bypax** card featuring `>= 48px` `<BrandLogo variant="color" />`.
 
 ---
 
 ## 6. Zero-Overflow `@container` Layout Rules (G1 & G2)
 
 - **Window Bounds:** Default `1180 x 760`; Tauri `minWidth: 940`, `minHeight: 620`. Content floor = `720px` (verified in **English**, which is 1.6x-2.2x longer than zh-CN).
-- **Hard Table Rule:** Fixed `min-width` on any `<table>` or table wrapper is **STRICTLY BANNED**. Every table MUST use `width: 100%; table-layout: fixed`, primary name column `minmax(0, 1fr)` with ellipsis truncation + `title` attribute (G3), and CSS container queries (`container-type: inline-size`) to collapse P4 -> P3 -> P2 columns while keeping all P1 columns visible at `940x620` EN.
+- **Hard Table Rule:** Fixed `min-width` on any `<table>` or table wrapper is **STRICTLY BANNED**. Every table MUST use `width: 100%; table-layout: fixed`, primary name column `minmax(0, 1fr)` (or `minmax(160px, 1fr)` with fixed columns clamped to container width via `ResizeObserver`) with ellipsis truncation + `title` attribute (G3), and CSS container queries (`container-type: inline-size`) to collapse P4 -> P3 -> P2 columns while keeping all P1 columns visible at `940x620` EN.
 
 ### Column Priority Matrices (`@container`)
 
 | Table | P1 (Always Visible) | P2 (`>= 600px` or condensed) | P3 (`>= 760px`) | P4 (`>= 960px`) |
 | :--- | :--- | :--- | :--- | :--- |
-| **NodesView** | Name (Flag + Remark), Latency (Signal + ms) | Protocol (`72px`), Actions (hover overlay `< 600px`) | Address `server:port` (folds into Name subline `760-959px`) | Rule Ref (`120px`, tooltip `< 960px`) |
+| **NodesView** | Name (Flag + Remark, `1fr`), Exit (Verified Flag + ISO), Latency (Signal + ms, right) | Protocol (`132px` resizable), Actions (`116px` resizable; hover overlay `< 600px`) | Address `server:port` (`168px` resizable, folds into Name subline `760-959px`) | Rule Ref (`112px` resizable, tooltip `< 960px`) |
 | **AppsView Rules** | Order/Drag (`44px`), Name + Match Summary (`1fr`), Target (`140px`), Enabled (`56px`) | Actions (`96px` -> `...` menu when narrow) | Domain Overrides (`140px` -> folds into subline) | -- |
 | **MonitorView** | Process (`Antigravity > node.exe`), Target Host, Traffic | Source (`System Proxy / App Proxy / TUN`), Rule chip | Duration / Chain | Start Time / Inbound Tag |
 | **Process Picker** | Ancestor Tree + Name, Checkbox | PID (`mono`) | Middle-truncated Path (`title` full) | -- |

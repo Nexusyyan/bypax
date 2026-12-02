@@ -39,6 +39,10 @@ export interface TlsConfig {
   fingerprint?: string;
   realityPublicKey?: string;
   realityShortId?: string;
+  realitySpiderX?: string | null;
+  echConfigList?: string | null;
+  pinnedPeerCertSha256?: string | null;
+  verifyPeerCertByName?: string | null;
 }
 
 export interface TransportConfig {
@@ -46,7 +50,23 @@ export interface TransportConfig {
   path?: string;
   host?: string;
   serviceName?: string;
+  mode?: string | null;
+  extra?: string | null;
   headers: Record<string, string>;
+}
+
+export interface ExitIpInfo {
+  ip: string;
+  countryCode?: string | null;
+  country?: string | null;
+  region?: string | null;
+  city?: string | null;
+  isp?: string | null;
+  asn?: string | null;
+  org?: string | null;
+  ipType?: string | null;
+  provider: string;
+  checkedAt: number;
 }
 
 export interface NodeIR {
@@ -66,6 +86,7 @@ export interface NodeIR {
   httpHeaders?: Record<string, string>;
   method?: string;
   flow?: string;
+  vlessEncryption?: string | null;
   alterId?: number;
   security?: string;
   congestionControl?: string;
@@ -85,6 +106,7 @@ export interface NodeIR {
   transport?: TransportConfig;
   detour?: string;
   realDelayMs?: number | null;
+  exitIp?: ExitIpInfo | null;
   rawUri?: string;
   managedBy?: string | null;
   createdAt: string;
@@ -116,6 +138,7 @@ export interface ProxyChain {
   hops: string[];
   enabled: boolean;
   realDelayMs?: number | null;
+  exitIp?: ExitIpInfo | null;
   description?: string | null;
   createdAt: string;
 }
@@ -705,6 +728,12 @@ export interface AppSettings {
   appProxyWindivertDir?: string | null;
   serviceMode: ServiceMode | string;
   tunRouteExcludeCidrs: string[];
+  exitIpCheckEnabled: boolean;
+  exitIpProvider: string;
+  exitIpCustomUrl?: string | null;
+  exitIpCustomAuth?: string | null;
+  lastTakeoverSysProxy?: boolean | null;
+  lastTakeoverCaptureMode?: string | null;
   router?: RouterSettings;
 }
 
@@ -720,6 +749,23 @@ export interface CoreInfo {
   netguardRecoveredFromCrash: boolean;
 }
 
+export interface XraySidecarInfo {
+  installed: boolean;
+  running: boolean;
+  version?: string | null;
+  binaryPath: string;
+  sha256?: string | null;
+  activeBridges: number;
+}
+
+export interface ConnectProxyResult {
+  coreInfo: CoreInfo;
+  settings: AppSettings;
+  captureMode: CaptureMode;
+  preflight: PreflightReport;
+  needsAuthFor?: CaptureMode | null;
+}
+
 export interface CompileOutput {
   config: Record<string, unknown>;
   totalNodes: number;
@@ -729,6 +775,12 @@ export interface CompileOutput {
   controlSecret: string;
   missingAppRuleTargets?: MissingAppTargetWarning[];
   missingChainWarnings?: MissingChainWarning[];
+  xrayConfig?: Record<string, unknown> | null;
+  xrayRequired?: boolean;
+  xrayMissing?: boolean;
+  xrayBridgedNodeIds?: string[];
+  xrayProbePorts?: number[];
+  skippedXrayAutoNodes?: number;
 }
 
 export interface PreflightReport {
@@ -744,6 +796,7 @@ export interface LatencyResult {
   kind: string;
   delayMs?: number | null;
   error?: string | null;
+  exitIp?: ExitIpInfo | null;
 }
 
 export interface LatencyProgressEvent {
@@ -925,6 +978,7 @@ export interface BootstrapPayload {
   runtimeKind?: RuntimeKind | string;
   captureMode?: CaptureMode;
   coreInfo: CoreInfo;
+  xrayInfo?: XraySidecarInfo;
   settings: AppSettings;
   nodes: NodeIR[];
   chains: ProxyChain[];

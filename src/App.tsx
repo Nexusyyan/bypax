@@ -39,6 +39,7 @@ import type {
   CoreInfo,
   CoreUpdateCheckReport,
   DriverProbeDto,
+  ExitIpInfo,
   ExternalChildAlert,
   GatewayStatusDto,
   ImportSummary,
@@ -69,6 +70,7 @@ import type {
   ThemeMode,
   ToastMessage,
   TrafficSample,
+  XraySidecarInfo,
 } from "./types";
 import { buildTakeoverSummary, resolveActiveRecoveryFault } from "./utils/nodes";
 
@@ -89,6 +91,15 @@ const DEFAULT_CORE_INFO: CoreInfo = {
   dataDir: "",
   netguardArmed: false,
   netguardRecoveredFromCrash: false,
+};
+
+const DEFAULT_XRAY_INFO: XraySidecarInfo = {
+  installed: false,
+  running: false,
+  version: null,
+  binaryPath: "",
+  sha256: null,
+  activeBridges: 0,
 };
 
 const DEFAULT_SERVICE_STATUS: PrivilegedServiceStatus = {
@@ -167,6 +178,12 @@ const DEFAULT_SETTINGS: AppSettings = {
     "192.168.0.0/16",
     "100.64.0.0/10",
   ],
+  exitIpCheckEnabled: true,
+  exitIpProvider: "ipwho_is",
+  exitIpCustomUrl: null,
+  exitIpCustomAuth: null,
+  lastTakeoverSysProxy: null,
+  lastTakeoverCaptureMode: null,
 };
 
 const EMPTY_COMPILED: CompileOutput = {
@@ -272,12 +289,17 @@ export default function App() {
   const [syncingGeo, setSyncingGeo] = useState(false);
   const [captureMode, setCaptureMode] = useState<CaptureMode>("off");
   const [captureSwitching, setCaptureSwitching] = useState(false);
-  const [capturePendingTarget, setCapturePendingTarget] = useState<CaptureMode | null>(null);
   const [captureError, setCaptureError] = useState<string | null>(null);
   const [authPromptTarget, setAuthPromptTarget] = useState<CaptureMode | null>(null);
   const [authBusyLabel, setAuthBusyLabel] = useState<string | null>(null);
+  const [takeoverOpenNonce, setTakeoverOpenNonce] = useState<number>(0);
+  const [settingsFocusReq, setSettingsFocusReq] = useState<{
+    section: "exitIp";
+    nonce: number;
+  } | null>(null);
 
   const [coreInfo, setCoreInfo] = useState<CoreInfo>(DEFAULT_CORE_INFO);
+  const [xrayInfo, setXrayInfo] = useState<XraySidecarInfo>(DEFAULT_XRAY_INFO);
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
   const [nodes, setNodes] = useState<NodeIR[]>([]);
   const [chains, setChains] = useState<ProxyChain[]>([]);
@@ -326,6 +348,15 @@ export default function App() {
     useState<CoreDownloadProgressEvent | null>(null);
   const [coreUpdateReport, setCoreUpdateReport] = useState<CoreUpdateCheckReport | null>(null);
   const [checkingCoreUpdate, setCheckingCoreUpdate] = useState(false);
+  const [downloadingXray, setDownloadingXray] = useState(false);
+  const [xrayDownloadProgress, setXrayDownloadProgress] =
+    useState<CoreDownloadProgressEvent | null>(null);
+  const [xrayUpdateReport, setXrayUpdateReport] = useState<CoreUpdateCheckReport | null>(null);
+  const [checkingXrayUpdate, setCheckingXrayUpdate] = useState(false);
+  const [probingExitTargetId, setProbingExitTargetId] = useState<string | null>(null);
+  const [testingExitApi, setTestingExitApi] = useState(false);
+  const [exitApiPreview, setExitApiPreview] = useState<ExitIpInfo | null>(null);
+  const [exitApiError, setExitApiError] = useState<string | null>(null);
 
   const [appUpdateReport, setAppUpdateReport] = useState<AppUpdateCheckReport | null>(null);
   const [appUpdateState, setAppUpdateState] = useState<AppUpdateState>(DEFAULT_APP_UPDATE_STATE);
@@ -415,6 +446,7 @@ export default function App() {
         }
       }
       setCoreInfo(data.coreInfo);
+      if (data.xrayInfo) setXrayInfo(data.xrayInfo);
       setSettings({ ...DEFAULT_SETTINGS, ...data.settings });
       setNodes(data.nodes);
       setChains(data.chains ?? []);
@@ -502,6 +534,7 @@ export default function App() {
     let unlistenConflict: (() => void) | undefined;
     let unlistenAppUpdate: (() => void) | undefined;
     let unlistenCoreProg: (() => void) | undefined;
+    let unlistenXrayProg: (() => void) | undefined;
 
     void api.onStateSync(() => void reloadBootstrap()).then((fn) => {
       if (!active) fn();
@@ -533,6 +566,12 @@ export default function App() {
       if (!active) fn();
       else unlistenCoreProg = fn;
     });
+    void api.onXrayDownloadProgress((ev) => {
+      setXrayDownloadProgress(ev);
+    }).then((fn) => {
+      if (!active) fn();
+      else unlistenXrayProg = fn;
+    });
 
     return () => {
       active = false;
@@ -540,6 +579,7 @@ export default function App() {
       if (unlistenConflict) unlistenConflict();
       if (unlistenAppUpdate) unlistenAppUpdate();
       if (unlistenCoreProg) unlistenCoreProg();
+      if (unlistenXrayProg) unlistenXrayProg();
     };
   }, [pushToast, reloadBootstrap, webAuthRequired]);
 
@@ -561,7 +601,11 @@ export default function App() {
           setNodes((prev) =>
             prev.map((n) => {
               if (n.id !== latest.nodeId) return n;
-              return { ...n, realDelayMs: latest.delayMs ?? -1 };
+              return {
+                ...n,
+                realDelayMs: latest.delayMs ?? -1,
+                exitIp: latest.exitIp !== undefined ? latest.exitIp : n.exitIp,
+              };
             }),
           );
         }
@@ -731,7 +775,6 @@ export default function App() {
   const executeCaptureSwitch = async (next: CaptureMode) => {
     setCaptureError(null);
     setCaptureSwitching(true);
-    setCapturePendingTarget(next);
     try {
       const res = await api.setCaptureMode(next);
       setCaptureMode(res.captureMode);
@@ -741,6 +784,7 @@ export default function App() {
       setCompiled(res.compiled);
       setSettings((prev) => ({
         ...prev,
+        systemProxyEnabled: res.captureMode === "tun" ? false : prev.systemProxyEnabled,
         appProxyEnabled: res.captureMode === "apps",
         tunEnabled: res.captureMode === "tun",
       }));
@@ -758,7 +802,6 @@ export default function App() {
       void reloadBootstrap();
     } finally {
       setCaptureSwitching(false);
-      setCapturePendingTarget(null);
     }
   };
 
@@ -836,6 +879,123 @@ export default function App() {
     }
   };
 
+  const handleToggleProxyPower = async () => {
+    if (runtimeKind === "router") {
+      await handleToggleCore();
+      return;
+    }
+    setCoreBusy(true);
+    try {
+      if (coreInfo.running) {
+        const info = await api.disconnectProxy();
+        setCoreInfo(info);
+        setCaptureMode("off");
+        setSettings((prev) => ({
+          ...prev,
+          systemProxyEnabled: false,
+          appProxyEnabled: false,
+          tunEnabled: false,
+        }));
+        await reloadBootstrap();
+        pushToast(dict.toast.proxyDisconnected, "neutral");
+      } else {
+        const res = await api.connectProxy();
+        setCoreInfo(res.coreInfo);
+        setSettings((prev) => ({ ...prev, ...res.settings }));
+        setCaptureMode(res.captureMode);
+        setPreflight(res.preflight);
+        if (res.needsAuthFor) {
+          setAuthPromptTarget(res.needsAuthFor);
+        } else {
+          pushToast(
+            res.preflight.ok ? dict.toast.proxyConnected : dict.toast.preflightBlocked,
+            res.preflight.ok ? "ok" : "err",
+          );
+        }
+        void reloadBootstrap();
+      }
+    } catch (err) {
+      const msg = String(err);
+      if (msg.includes("NO_NODES_CONFIGURED")) {
+        pushToast(dict.toast.noNodesSysProxy, "warn", 4500);
+        setActiveTab("nodes");
+      } else if (msg.includes("XRAY_NOT_INSTALLED")) {
+        pushToast(dict.toast.xrayNotInstalled, "warn", 5000);
+        setActiveTab("core");
+      } else if (msg.includes("CORE_NOT_INSTALLED")) {
+        pushToast(dict.toast.coreMissingAction, "err");
+      } else {
+        pushToast(msg, "err");
+      }
+      void reloadBootstrap();
+    } finally {
+      setCoreBusy(false);
+    }
+  };
+
+  const handleSelectLocalOnly = async () => {
+    setCoreBusy(true);
+    try {
+      if (settings.systemProxyEnabled) {
+        const info = await api.toggleSystemProxy(false);
+        setCoreInfo(info);
+      }
+      if (captureMode !== "off") {
+        const res = await api.setCaptureMode("off");
+        setCaptureMode(res.captureMode);
+        setCoreInfo(res.coreInfo);
+        setServiceStatus(res.serviceStatus);
+        setAppProxyStatus(res.appProxyStatus);
+        setCompiled(res.compiled);
+      }
+      if (!coreInfo.running) {
+        const [info, report] = await api.startCore();
+        setCoreInfo(info);
+        setPreflight(report);
+      }
+      setSettings((prev) => ({
+        ...prev,
+        systemProxyEnabled: false,
+        appProxyEnabled: false,
+        tunEnabled: false,
+      }));
+      await reloadBootstrap();
+      pushToast(
+        dict.takeover.pillLocalOnly.replace("{port}", String(settings.mixedPort)),
+        "ok",
+      );
+    } catch (err) {
+      const msg = String(err);
+      pushToast(msg.includes("CORE_NOT_INSTALLED") ? dict.toast.coreMissingAction : msg, "err");
+      void reloadBootstrap();
+    } finally {
+      setCoreBusy(false);
+    }
+  };
+
+  const handleRestartCore = async () => {
+    setCoreBusy(true);
+    try {
+      if (coreInfo.running) {
+        await api.stopCore();
+      }
+      const [info, report] = await api.startCore();
+      setCoreInfo(info);
+      setPreflight(report);
+      await reloadBootstrap();
+      pushToast(
+        report.ok ? dict.toast.coreStarted : dict.toast.preflightBlocked,
+        report.ok ? "ok" : "err",
+      );
+    } catch (err) {
+      const msg = String(err);
+      pushToast(msg.includes("CORE_NOT_INSTALLED") ? dict.toast.coreMissingAction : msg, "err");
+      void reloadBootstrap();
+    } finally {
+      setCoreBusy(false);
+    }
+  };
+
   const handleToggleCore = async () => {
     setCoreBusy(true);
     try {
@@ -876,7 +1036,15 @@ export default function App() {
           const cid = targetId.slice("chain:".length);
           const res = await api.testProxyChainDelay(cid);
           setChains((prev) =>
-            prev.map((c) => (c.id === cid ? { ...c, realDelayMs: res.delayMs ?? -1 } : c)),
+            prev.map((c) =>
+              c.id === cid
+                ? {
+                    ...c,
+                    realDelayMs: res.delayMs ?? -1,
+                    exitIp: res.exitIp !== undefined ? res.exitIp : c.exitIp,
+                  }
+                : c,
+            ),
           );
         } else {
           const results = await api.runBatchRealDelay([targetId]);
@@ -885,7 +1053,11 @@ export default function App() {
             setNodes((prev) =>
               prev.map((n) => {
                 if (n.id !== targetId) return n;
-                return { ...n, realDelayMs: hit.delayMs ?? -1 };
+                return {
+                  ...n,
+                  realDelayMs: hit.delayMs ?? -1,
+                  exitIp: hit.exitIp !== undefined ? hit.exitIp : n.exitIp,
+                };
               }),
             );
           }
@@ -910,7 +1082,62 @@ export default function App() {
       pushToast(res.hotSwitched ? dict.toast.hotSwitched : dict.toast.nodeSelected);
       void handleProbeMainNode(id);
     } catch (err) {
-      pushToast(String(err), "err");
+      const msg = String(err);
+      if (msg.includes("XRAY_NOT_INSTALLED")) {
+        pushToast(dict.toast.xrayNotInstalled, "warn", 5000);
+        void reloadBootstrap();
+      } else {
+        pushToast(msg, "err");
+      }
+    }
+  };
+
+  const handleProbeSingleExitIp = async (targetId: string) => {
+    setProbingExitTargetId(targetId);
+    try {
+      const info = await api.probeSingleExitIp(targetId);
+      if (targetId.startsWith("chain:")) {
+        const cid = targetId.slice("chain:".length);
+        setChains((prev) => prev.map((c) => (c.id === cid ? { ...c, exitIp: info } : c)));
+      } else {
+        setNodes((prev) => prev.map((n) => (n.id === targetId ? { ...n, exitIp: info } : n)));
+      }
+      pushToast(
+        dict.toast.exitIpUpdated
+          .replace("{code}", info.countryCode ?? "--")
+          .replace("{ip}", info.ip),
+        "ok",
+      );
+    } catch (err) {
+      const msg = String(err);
+      if (msg.includes("XRAY_NOT_INSTALLED")) {
+        pushToast(dict.toast.xrayNotInstalled, "warn", 5000);
+      } else if (msg.includes("CORE_NOT_INSTALLED")) {
+        pushToast(dict.toast.coreMissingAction, "err");
+      } else {
+        pushToast(msg, "err");
+      }
+    } finally {
+      setProbingExitTargetId(null);
+    }
+  };
+
+  const handleTestExitIpProvider = async (
+    provider: string,
+    customUrl?: string | null,
+    customAuth?: string | null,
+  ) => {
+    setTestingExitApi(true);
+    setExitApiError(null);
+    try {
+      const info = await api.testExitIpProvider(provider, customUrl, customAuth);
+      setExitApiPreview(info);
+      pushToast(dict.toast.exitIpApiVerified.replace("{ip}", info.ip), "ok");
+    } catch (err) {
+      setExitApiPreview(null);
+      setExitApiError(String(err));
+    } finally {
+      setTestingExitApi(false);
     }
   };
 
@@ -1185,7 +1412,15 @@ export default function App() {
       try {
         const res = await api.testProxyChainDelay(cid);
         setChains((prev) =>
-          prev.map((c) => (c.id === cid ? { ...c, realDelayMs: res.delayMs ?? -1 } : c)),
+          prev.map((c) =>
+            c.id === cid
+              ? {
+                  ...c,
+                  realDelayMs: res.delayMs ?? -1,
+                  exitIp: res.exitIp !== undefined ? res.exitIp : c.exitIp,
+                }
+              : c,
+          ),
         );
       } catch (err) {
         const msg = String(err);
@@ -1236,7 +1471,15 @@ export default function App() {
     try {
       const res = await api.testProxyChainDelay(chainId);
       setChains((prev) =>
-        prev.map((c) => (c.id === chainId ? { ...c, realDelayMs: res.delayMs ?? -1 } : c)),
+        prev.map((c) =>
+          c.id === chainId
+            ? {
+                ...c,
+                realDelayMs: res.delayMs ?? -1,
+                exitIp: res.exitIp !== undefined ? res.exitIp : c.exitIp,
+              }
+            : c,
+        ),
       );
     } catch (err) {
       const msg = String(err);
@@ -1621,6 +1864,73 @@ export default function App() {
     }
   };
 
+  const handleCheckXrayUpdate = async () => {
+    setCheckingXrayUpdate(true);
+    try {
+      const report = await api.checkXrayUpdate();
+      setXrayUpdateReport(report);
+      if (report.updateAvailable) {
+        pushToast(dict.toast.xrayUpdateFound.replace("{tag}", report.latestTag), "ok");
+      } else {
+        pushToast(dict.toast.xrayUpToDate.replace("{tag}", report.latestTag), "neutral");
+      }
+    } catch (err) {
+      pushToast(String(err), "err");
+    } finally {
+      setCheckingXrayUpdate(false);
+    }
+  };
+
+  const handleDownloadXray = async () => {
+    setDownloadingXray(true);
+    setXrayDownloadProgress({ phase: "checking", downloadedBytes: 0 });
+    try {
+      const info = await api.downloadOfficialXray();
+      setXrayInfo(info);
+      setXrayUpdateReport((prev) =>
+        prev
+          ? {
+              ...prev,
+              installedVersion: info.version ?? prev.installedVersion,
+              updateAvailable: false,
+            }
+          : null,
+      );
+      await reloadBootstrap();
+      pushToast(dict.toast.xrayInstalled);
+    } catch (err) {
+      pushToast(String(err), "err");
+    } finally {
+      setDownloadingXray(false);
+      setXrayDownloadProgress(null);
+    }
+  };
+
+  const handleImportXrayBinary = async () => {
+    try {
+      const path = await api.pickBinaryFile();
+      if (!path) return;
+      const info = await api.importXrayBinary(path);
+      setXrayInfo(info);
+      await reloadBootstrap();
+      pushToast(dict.toast.xrayInstalled);
+    } catch (err) {
+      pushToast(String(err), "err");
+    }
+  };
+
+  const handleUninstallXrayBinary = async () => {
+    try {
+      const info = await api.uninstallXrayBinary();
+      setXrayInfo(info);
+      setXrayUpdateReport(null);
+      await reloadBootstrap();
+      pushToast(dict.toast.xrayUninstalled, "neutral");
+    } catch (err) {
+      pushToast(String(err), "err");
+    }
+  };
+
   const handleUpdateSettings = async (next: AppSettings) => {
     const prevSettings = settings;
     setSettings(next);
@@ -1807,15 +2117,17 @@ export default function App() {
         locale={locale}
         theme={theme}
         coreInfo={coreInfo}
+        coreBusy={coreBusy}
+        mixedPort={settings.mixedPort}
         routeMode={settings.routeMode}
         sysProxyEnabled={settings.systemProxyEnabled}
         captureMode={captureMode}
         captureSwitching={captureSwitching}
-        capturePendingTarget={capturePendingTarget}
         captureError={captureError}
         enabledAppCount={enabledAppCount}
         hasRecoveryFault={hasRecoveryFault}
         takeoverSummary={routerSummary}
+        takeoverOpenNonce={takeoverOpenNonce}
         authPromptTarget={authPromptTarget}
         authBusyLabel={authBusyLabel}
         traffic={traffic}
@@ -1824,6 +2136,9 @@ export default function App() {
         onSelectMode={(m) => void handleSelectMode(m)}
         onToggleSysProxy={() => void handleToggleSysProxy()}
         onSelectCapture={(m) => void handleSelectCapture(m)}
+        onSelectLocalOnly={() => void handleSelectLocalOnly()}
+        onToggleProxyPower={() => void handleToggleProxyPower()}
+        onCopyProxyAddress={() => handleCopyText(`http://127.0.0.1:${settings.mixedPort}`)}
         onAuthOnce={() => void handleAuthAction("once")}
         onAuthInstall={() => void handleAuthAction("install")}
         onAuthCancel={() => {
@@ -1878,7 +2193,9 @@ export default function App() {
           mixedPort={settings.mixedPort}
           coreInfo={coreInfo}
           coreBusy={coreBusy}
-          onToggleCore={() => void handleToggleCore()}
+          onToggleProxyPower={() => void handleToggleProxyPower()}
+          onCopyProxyAddress={() => handleCopyText(`http://127.0.0.1:${settings.mixedPort}`)}
+          onOpenTakeoverPopover={() => setTakeoverOpenNonce((n) => n + 1)}
         />
 
         {/* Mandatory 1px hairline border separating L-chrome (#0B1120/#F6F7F9) from inset canvas (#0D1117/#FFFFFF) */}
@@ -1912,6 +2229,7 @@ export default function App() {
             <NodesView
               dict={dict}
               coreInfo={coreInfo}
+              xrayInfo={xrayInfo}
               nodes={nodes}
               chains={chains}
               outboundGroups={groups}
@@ -1922,6 +2240,8 @@ export default function App() {
               extraPorts={extraPorts}
               mainNodeId={settings.mainNodeId}
               dnsRemoteDetour={settings.dnsRemoteDetour}
+              exitIpCheckEnabled={settings.exitIpCheckEnabled}
+              probingExitTargetId={probingExitTargetId}
               testingLatency={testingLatency}
               testingChainId={testingChainId}
               testProgress={testProgress}
@@ -1943,6 +2263,15 @@ export default function App() {
                 setActiveTab("chains");
               }}
               onTestChainDelay={(id) => void handleTestChainDelay(id)}
+              onProbeSingleExitIp={handleProbeSingleExitIp}
+              onOpenCoreView={() => setActiveTab("core")}
+              onOpenExitIpSettings={() => {
+                setSettingsFocusReq((prev) => ({
+                  section: "exitIp",
+                  nonce: (prev?.nonce ?? 0) + 1,
+                }));
+                setActiveTab("settings");
+              }}
               onCopyText={handleCopyText}
               onRunRealDelayTest={(ids, cids) => void handleRunRealDelayTest(ids, cids)}
               onImportPayload={handleImportPayload}
@@ -1955,7 +2284,6 @@ export default function App() {
               onUpdateSubscription={handleUpdateSubscription}
               onDeleteSubscription={handleDeleteSubscription}
               onBatchAssignRouting={handleBatchAssignRouting}
-              onCheckExitIp={handleOpenExitIp}
             />
           )}
 
@@ -1964,6 +2292,7 @@ export default function App() {
               dict={dict}
               nodes={nodes}
               chains={chains}
+              xrayInfo={xrayInfo}
               mainNodeId={settings.mainNodeId}
               initialChainId={selectedChainEditId}
               testingChainId={testingChainId}
@@ -1972,6 +2301,7 @@ export default function App() {
               onTestChainDelay={handleTestChainDelay}
               onSelectMainChain={(cid) => handleSelectMainNode(`chain:${cid}`)}
               onGoToNodes={() => setActiveTab("nodes")}
+              onOpenCoreView={() => setActiveTab("core")}
             />
           )}
 
@@ -2087,7 +2417,7 @@ export default function App() {
               localRejectCount={localRejectCount}
               downHistory={downHistory}
               upHistory={upHistory}
-              onStartCore={() => void handleToggleCore()}
+              onStartCore={() => void handleToggleProxyPower()}
               onFetchHistory={handleFetchHistory}
               onFetchPlatforms={handleFetchPlatforms}
               onClearHistory={handleClearHistory}
@@ -2111,6 +2441,7 @@ export default function App() {
             <CoreView
               dict={dict}
               coreInfo={coreInfo}
+              xrayInfo={xrayInfo}
               settings={settings}
               compiled={compiled}
               preflight={preflight}
@@ -2119,12 +2450,22 @@ export default function App() {
               coreDownloadProgress={coreDownloadProgress}
               coreUpdateReport={coreUpdateReport}
               checkingCoreUpdate={checkingCoreUpdate}
+              downloadingXray={downloadingXray}
+              xrayDownloadProgress={xrayDownloadProgress}
+              xrayUpdateReport={xrayUpdateReport}
+              checkingXrayUpdate={checkingXrayUpdate}
               onUpdateSettings={(s) => void handleUpdateSettings(s)}
               onRunPreflight={handleRunPreflight}
               onCheckCoreUpdate={handleCheckCoreUpdate}
               onDownloadCore={handleDownloadCore}
               onImportCoreBinary={handleImportCoreBinary}
               onToggleCore={handleToggleCore}
+              onRestartCore={handleRestartCore}
+              onOpenLogsDir={() => void handleOpenLogsDir()}
+              onCheckXrayUpdate={handleCheckXrayUpdate}
+              onDownloadXray={handleDownloadXray}
+              onImportXrayBinary={handleImportXrayBinary}
+              onUninstallXrayBinary={handleUninstallXrayBinary}
               onCopyJson={handleCopyText}
             />
           )}
@@ -2144,9 +2485,15 @@ export default function App() {
               appUpdateState={appUpdateState}
               checkingAppUpdate={checkingAppUpdate}
               appUpdateError={appUpdateError}
+              focusSection={settingsFocusReq?.section ?? null}
+              focusSectionNonce={settingsFocusReq?.nonce ?? 0}
+              testingExitApi={testingExitApi}
+              exitApiPreview={exitApiPreview}
+              exitApiError={exitApiError}
               onChangeLocale={handleChangeLocale}
               onChangeTheme={handleChangeTheme}
               onUpdateSettings={(s) => void handleUpdateSettings(s)}
+              onTestExitIpProvider={handleTestExitIpProvider}
               onRestoreNetguard={() => void handleRestoreNetguard()}
               onCleanupLegacy={() => handleServiceAction("cleanup_legacy")}
               onOpenLogsDir={() => void handleOpenLogsDir()}

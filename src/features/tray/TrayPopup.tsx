@@ -8,10 +8,8 @@ import {
   ChevronRight,
   Copy,
   ExternalLink,
-  Play,
   Power,
   ShieldCheck,
-  Square,
   Waypoints,
 } from "lucide-react";
 import { api } from "../../api/client";
@@ -238,22 +236,36 @@ export function TrayPopup() {
     [routeMode, sysProxy, captureMode, enabledAppCount, dict],
   );
 
-  const handleToggleCore = async () => {
+  const handleToggleProxyPower = async () => {
     if (busy || !coreInfo?.installed) return;
     setBusy(true);
     setCaptureErr(null);
     try {
       if (running) {
-        const info = await api.stopCore();
+        const info = await api.disconnectProxy();
         setCoreInfo(info);
         setCaptureMode("off");
         setSettings((prev) =>
-          prev ? { ...prev, systemProxyEnabled: info.netguardArmed } : prev,
+          prev
+            ? {
+                ...prev,
+                systemProxyEnabled: false,
+                appProxyEnabled: false,
+                tunEnabled: false,
+              }
+            : prev,
         );
         await refreshAll();
       } else {
-        const [info] = await api.startCore();
-        setCoreInfo(info);
+        const res = await api.connectProxy();
+        setCoreInfo(res.coreInfo);
+        setSettings(res.settings);
+        setCaptureMode(res.captureMode);
+        if (res.needsAuthFor) {
+          await api.showMainWindow();
+        } else {
+          await refreshAll();
+        }
       }
     } catch (err) {
       setCaptureErr(String(err));
@@ -304,6 +316,17 @@ export function TrayPopup() {
       setCaptureMode(res.captureMode);
       setCoreInfo(res.coreInfo);
       setServiceStatus(res.serviceStatus);
+      setSettings((prev) =>
+        prev
+          ? {
+              ...prev,
+              appProxyEnabled: res.captureMode === "apps",
+              tunEnabled: res.captureMode === "tun",
+              systemProxyEnabled:
+                res.captureMode === "tun" ? false : prev.systemProxyEnabled,
+            }
+          : prev,
+      );
     } catch (err) {
       setCaptureErr(String(err));
     } finally {
@@ -387,22 +410,13 @@ export function TrayPopup() {
           <button
             type="button"
             disabled={busy || !coreInfo?.installed}
-            onClick={() => void handleToggleCore()}
+            onClick={() => void handleToggleProxyPower()}
             className={`${
               running ? "ui-btn-secondary" : "ui-btn-primary"
             } h-7 shrink-0 px-2.5 text-[11.5px]`}
           >
-            {running ? (
-              <>
-                <Square className="h-3 w-3" strokeWidth={1.6} />
-                {dict.nav.stopCore}
-              </>
-            ) : (
-              <>
-                <Play className="h-3 w-3" strokeWidth={1.6} />
-                {dict.nav.startCore}
-              </>
-            )}
+            <Power className="h-3 w-3" strokeWidth={1.7} />
+            {running ? dict.nav.disconnectProxy : dict.nav.connectProxy}
           </button>
         </div>
 

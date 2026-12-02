@@ -74,6 +74,7 @@ export function NodeParamForm({
   const [httpPath, setHttpPath] = useState(initialNode?.httpPath ?? "");
   const [method, setMethod] = useState(initialNode?.method ?? "aes-256-gcm");
   const [flow, setFlow] = useState(initialNode?.flow ?? "");
+  const [vlessEncryption, setVlessEncryption] = useState(initialNode?.vlessEncryption ?? "");
   const [security, setSecurity] = useState(initialNode?.security ?? "auto");
   const [alterId, setAlterId] = useState(String(initialNode?.alterId ?? 0));
   const [congestionControl, setCongestionControl] = useState(initialNode?.congestionControl ?? "bbr");
@@ -103,14 +104,25 @@ export function NodeParamForm({
   const [fingerprint, setFingerprint] = useState(initialNode?.tls?.fingerprint ?? "");
   const [realityPbk, setRealityPbk] = useState(initialNode?.tls?.realityPublicKey ?? "");
   const [realitySid, setRealitySid] = useState(initialNode?.tls?.realityShortId ?? "");
+  const [realitySpiderX, setRealitySpiderX] = useState(initialNode?.tls?.realitySpiderX ?? "");
+  const [echConfigList, setEchConfigList] = useState(initialNode?.tls?.echConfigList ?? "");
+  const [pinnedCertSha256, setPinnedCertSha256] = useState(
+    initialNode?.tls?.pinnedPeerCertSha256 ?? "",
+  );
+  const [verifyPeerCertByName, setVerifyPeerCertByName] = useState(
+    initialNode?.tls?.verifyPeerCertByName ?? "",
+  );
 
   // Transport fields
+  const rawInitTransport = (initialNode?.transport?.transportType ?? "tcp").toLowerCase();
   const [transportType, setTransportType] = useState(
-    initialNode?.transport?.transportType ?? "tcp",
+    rawInitTransport === "splithttp" ? "xhttp" : rawInitTransport,
   );
   const [transportPath, setTransportPath] = useState(initialNode?.transport?.path ?? "/");
   const [transportHost, setTransportHost] = useState(initialNode?.transport?.host ?? "");
   const [serviceName, setServiceName] = useState(initialNode?.transport?.serviceName ?? "");
+  const [xhttpMode, setXhttpMode] = useState(initialNode?.transport?.mode ?? "auto");
+  const [xhttpExtra, setXhttpExtra] = useState(initialNode?.transport?.extra ?? "");
 
   // Validation after interaction (never red on pristine initial mount)
   const [touched, setTouched] = useState<Record<string, boolean>>({});
@@ -157,8 +169,30 @@ export function NodeParamForm({
       if (!wgPrivateKey.trim()) map.wgPrivateKey = dict.nodes.manualErrWgKey;
       if (!wgPeerPublicKey.trim()) map.wgPeerPublicKey = dict.nodes.manualErrWgKey;
     }
+    if (protocolSupportsTransport(protocol) && transportType === "xhttp" && xhttpExtra.trim()) {
+      try {
+        const parsed = JSON.parse(xhttpExtra.trim()) as unknown;
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+          map.xhttpExtra = dict.nodes.manualXhttpExtraErr;
+        }
+      } catch {
+        map.xhttpExtra = dict.nodes.manualXhttpExtraErr;
+      }
+    }
     return map;
-  }, [dict.nodes, password, port, protocol, server, serverPorts, uuid, wgPeerPublicKey, wgPrivateKey]);
+  }, [
+    dict.nodes,
+    password,
+    port,
+    protocol,
+    server,
+    serverPorts,
+    transportType,
+    uuid,
+    wgPeerPublicKey,
+    wgPrivateKey,
+    xhttpExtra,
+  ]);
 
   const showError = (field: string) => Boolean((submitted || touched[field]) && errors[field]);
 
@@ -174,7 +208,10 @@ export function NodeParamForm({
     const cleanGroup = group.trim() || dict.nodes.manualDefaultGroup;
 
     let tls: TlsConfig | undefined;
-    if (protocolSupportsTls(protocol) && (tlsEnabled || protocolRequiresTls(protocol) || realityPbk.trim())) {
+    if (
+      protocolSupportsTls(protocol) &&
+      (tlsEnabled || protocolRequiresTls(protocol) || realityPbk.trim() || echConfigList.trim())
+    ) {
       const alpnList = alpn
         .split(",")
         .map((s) => s.trim())
@@ -187,6 +224,10 @@ export function NodeParamForm({
         fingerprint: fingerprint.trim() || undefined,
         realityPublicKey: realityPbk.trim() || undefined,
         realityShortId: realitySid.trim() || undefined,
+        realitySpiderX: realitySpiderX.trim() || null,
+        echConfigList: echConfigList.trim() || null,
+        pinnedPeerCertSha256: pinnedCertSha256.trim() || null,
+        verifyPeerCertByName: verifyPeerCertByName.trim() || null,
       };
     }
 
@@ -196,11 +237,21 @@ export function NodeParamForm({
       if (transportType === "ws" && transportHost.trim()) {
         headers.Host = transportHost.trim();
       }
+      let canonicalExtra: string | null = null;
+      if (transportType === "xhttp" && xhttpExtra.trim()) {
+        try {
+          canonicalExtra = JSON.stringify(JSON.parse(xhttpExtra.trim()));
+        } catch {
+          canonicalExtra = xhttpExtra.trim();
+        }
+      }
       transport = {
         transportType,
         path: transportType === "grpc" ? undefined : transportPath.trim() || "/",
         host: transportHost.trim() || undefined,
         serviceName: transportType === "grpc" ? serviceName.trim() || undefined : undefined,
+        mode: transportType === "xhttp" ? xhttpMode.trim() || "auto" : null,
+        extra: canonicalExtra,
         headers,
       };
     }
@@ -234,6 +285,12 @@ export function NodeParamForm({
       httpHeaders: initialNode?.httpHeaders,
       method: protocol === "shadowsocks" ? method : undefined,
       flow: protocol === "vless" ? flow.trim() || undefined : undefined,
+      vlessEncryption:
+        protocol === "vless" &&
+        vlessEncryption.trim() &&
+        vlessEncryption.trim().toLowerCase() !== "none"
+          ? vlessEncryption.trim()
+          : null,
       alterId: protocol === "vmess" && Number.isFinite(parsedAlter) ? parsedAlter : undefined,
       security: protocol === "vmess" ? security : undefined,
       congestionControl: protocol === "tuic" ? congestionControl : undefined,
@@ -260,6 +317,7 @@ export function NodeParamForm({
       transport,
       detour: initialNode?.detour,
       realDelayMs: initialNode?.realDelayMs ?? null,
+      exitIp: initialNode?.exitIp ?? null,
       rawUri: undefined,
       createdAt: initialNode?.createdAt ?? "",
     };
@@ -468,18 +526,32 @@ export function NodeParamForm({
           </div>
 
           {protocol === "vless" && (
-            <div className="space-y-1 sm:col-span-2">
-              <label className="block text-[11.5px] font-medium text-[var(--text-primary)]">
-                Flow
-              </label>
-              <input
-                type="text"
-                value={flow}
-                onChange={(e) => setFlow(e.target.value)}
-                placeholder="xtls-rprx-vision (optional)"
-                className="ui-input h-8 w-full px-2.5 font-mono text-[12px]"
-              />
-            </div>
+            <>
+              <div className="space-y-1">
+                <label className="block text-[11.5px] font-medium text-[var(--text-primary)]">
+                  Flow
+                </label>
+                <input
+                  type="text"
+                  value={flow}
+                  onChange={(e) => setFlow(e.target.value)}
+                  placeholder="xtls-rprx-vision (optional)"
+                  className="ui-input h-8 w-full px-2.5 font-mono text-[12px]"
+                />
+              </div>
+              <div className="space-y-1">
+                <label className="block text-[11.5px] font-medium text-[var(--text-primary)]">
+                  {dict.nodes.manualVlessEnc}
+                </label>
+                <input
+                  type="text"
+                  value={vlessEncryption}
+                  onChange={(e) => setVlessEncryption(e.target.value)}
+                  placeholder="none (optional)"
+                  className="ui-input h-8 w-full px-2.5 font-mono text-[12px]"
+                />
+              </div>
+            </>
           )}
 
           {protocol === "vmess" && (
@@ -748,6 +820,7 @@ export function NodeParamForm({
               <option value="ws">WebSocket (ws)</option>
               <option value="grpc">gRPC</option>
               <option value="httpupgrade">HTTPUpgrade</option>
+              <option value="xhttp">XHTTP (SplitHTTP)</option>
             </select>
           </div>
           {transportType !== "tcp" && transportType !== "grpc" && (
@@ -760,7 +833,7 @@ export function NodeParamForm({
                   type="text"
                   value={transportPath}
                   onChange={(e) => setTransportPath(e.target.value)}
-                  placeholder="/ws"
+                  placeholder={transportType === "xhttp" ? "/xhttp" : "/ws"}
                   className="ui-input h-8 w-full px-2.5 font-mono text-[12px]"
                 />
               </div>
@@ -775,6 +848,41 @@ export function NodeParamForm({
                   placeholder="cdn.example.com"
                   className="ui-input h-8 w-full px-2.5 font-mono text-[12px]"
                 />
+              </div>
+            </>
+          )}
+          {transportType === "xhttp" && (
+            <>
+              <div className="space-y-1">
+                <label className="block text-[11.5px] font-medium text-[var(--text-primary)]">
+                  {dict.nodes.manualXhttpMode}
+                </label>
+                <select
+                  value={xhttpMode}
+                  onChange={(e) => setXhttpMode(e.target.value)}
+                  className="ui-select h-8 w-full px-2.5 font-mono text-[12px]"
+                >
+                  <option value="auto">auto</option>
+                  <option value="packet-up">packet-up</option>
+                  <option value="stream-up">stream-up</option>
+                  <option value="stream-one">stream-one</option>
+                </select>
+              </div>
+              <div className="space-y-1 sm:col-span-2">
+                <label className="block text-[11.5px] font-medium text-[var(--text-primary)]">
+                  {dict.nodes.manualXhttpExtra}
+                </label>
+                <input
+                  type="text"
+                  value={xhttpExtra}
+                  onChange={(e) => setXhttpExtra(e.target.value)}
+                  onBlur={() => markTouched("xhttpExtra")}
+                  aria-invalid={showError("xhttpExtra")}
+                  aria-describedby={showError("xhttpExtra") ? "err-xhttpExtra" : undefined}
+                  placeholder='{"noGRPCHeader":true}'
+                  className="ui-input h-8 w-full px-2.5 font-mono text-[11.5px]"
+                />
+                {renderFieldError("xhttpExtra")}
               </div>
             </>
           )}
@@ -885,10 +993,68 @@ export function NodeParamForm({
                       className="ui-input h-8 w-full px-2.5 font-mono text-[11.5px]"
                     />
                   </div>
+                  <div className="space-y-1 sm:col-span-2">
+                    <label className="block text-[11px] font-medium text-[var(--text-secondary)]">
+                      {dict.nodes.manualSpiderX}
+                    </label>
+                    <input
+                      type="text"
+                      value={realitySpiderX}
+                      onChange={(e) => setRealitySpiderX(e.target.value)}
+                      placeholder="/ (optional)"
+                      className="ui-input h-8 w-full px-2.5 font-mono text-[11.5px]"
+                    />
+                  </div>
                 </>
               )}
+              <div className="space-y-1 sm:col-span-2">
+                <label className="block text-[11px] font-medium text-[var(--text-secondary)]">
+                  {dict.nodes.manualEchConfig}
+                </label>
+                <input
+                  type="text"
+                  value={echConfigList}
+                  onChange={(e) => setEchConfigList(e.target.value)}
+                  placeholder="cloudflare-ech.com+https://1.1.1.1/dns-query"
+                  className="ui-input h-8 w-full px-2.5 font-mono text-[11.5px]"
+                />
+              </div>
+              <div className="space-y-1">
+                <label className="block text-[11px] font-medium text-[var(--text-secondary)]">
+                  {dict.nodes.manualCertPin}
+                </label>
+                <input
+                  type="text"
+                  value={pinnedCertSha256}
+                  onChange={(e) => setPinnedCertSha256(e.target.value)}
+                  placeholder={dict.nodes.manualOptional}
+                  className="ui-input h-8 w-full px-2.5 font-mono text-[11.5px]"
+                />
+              </div>
+              <div className="space-y-1">
+                <label className="block text-[11px] font-medium text-[var(--text-secondary)]">
+                  {dict.nodes.manualVerifyCertName}
+                </label>
+                <input
+                  type="text"
+                  value={verifyPeerCertByName}
+                  onChange={(e) => setVerifyPeerCertByName(e.target.value)}
+                  placeholder={dict.nodes.manualOptional}
+                  className="ui-input h-8 w-full px-2.5 font-mono text-[11.5px]"
+                />
+              </div>
             </div>
           )}
+        </div>
+      )}
+
+      {(transportType === "xhttp" ||
+        echConfigList.trim().length > 0 ||
+        (protocol === "vless" &&
+          vlessEncryption.trim().length > 0 &&
+          vlessEncryption.trim().toLowerCase() !== "none")) && (
+        <div className="flex items-center gap-2 rounded-[9px] border border-[var(--border-hairline)] bg-[var(--accent-soft)] px-3 py-1.5 text-[11.5px] font-medium text-[var(--accent-focus)]">
+          <span>{dict.nodes.manualXrayBadgeHint}</span>
         </div>
       )}
 

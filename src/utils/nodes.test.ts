@@ -5,6 +5,7 @@ import type { NodeIR, ProxyChain, SimpleRoutingRule } from "../types";
 import {
   buildTakeoverSummary,
   CHAINS_GROUP_ID,
+  chainRequiresXraySidecar,
   computeAvailableRegions,
   delayColorVar,
   evaluateRouteSimulation,
@@ -14,9 +15,12 @@ import {
   formatConnectionExit,
   formatConnectionRule,
   formatLatency,
+  formatRelativeCheckedAt,
   humanizeLogMessage,
   latencySortKey,
   middleTruncate,
+  nodeRequiresXraySidecar,
+  nodeXrayMicroTags,
   normalizeRecoveryFaultKind,
   PROTO_BADGES,
   pushRingBuffer,
@@ -1022,5 +1026,126 @@ describe("Bypax frontend utilities, brand hygiene & i18n parity", () => {
     expect(run3.failed).toBe(0);
     expect(run3.results.find((r) => r.caseId === "rc-antigravity-main")?.status).toBe("pass");
     expect(run3.results.find((r) => r.caseId === "rc-antigravity-main")?.changed).toBe(true);
+  });
+
+  it("detects Xray sidecar requirements, serializes XHTTP/ECH URIs, and formats relative timestamps", () => {
+    const xhttpNode: NodeIR = {
+      ...SAMPLE_NODES[0],
+      id: "n-xhttp-1",
+      protocol: "vless",
+      uuid: "33333333-3333-3333-3333-333333333333",
+      remark: "TW XHTTP ECH",
+      server: "edge.fastok.example",
+      port: 443,
+      vlessEncryption: "mlkem768x25519plus.native.0rtt.sample",
+      tls: {
+        enabled: true,
+        serverName: "edge.fastok.example",
+        insecure: false,
+        alpn: ["h2"],
+        fingerprint: "chrome",
+        realityPublicKey: "PUBKEY123",
+        realityShortId: "ab12",
+        realitySpiderX: "/spider",
+        echConfigList: "cloudflare-ech.com+https://1.1.1.1/dns-query",
+        pinnedPeerCertSha256: "deadbeef",
+        verifyPeerCertByName: "edge.fastok.example",
+      },
+      transport: {
+        transportType: "xhttp",
+        path: "/xhttp-edge",
+        host: "edge.fastok.example",
+        mode: "auto",
+        extra: '{"noGRPCHeader":true}',
+        headers: {},
+      },
+      rawUri: undefined,
+    };
+
+    expect(nodeRequiresXraySidecar(SAMPLE_NODES[0])).toBe(false);
+    expect(nodeRequiresXraySidecar(xhttpNode)).toBe(true);
+    expect(nodeXrayMicroTags(xhttpNode)).toEqual(["XHTTP", "ECH"]);
+
+    const nodeMap = new Map<string, NodeIR>([
+      ...SAMPLE_NODES.map((n) => [n.id, n] as const),
+      [xhttpNode.id, xhttpNode],
+    ]);
+    const nativeChain: ProxyChain = {
+      id: "c-native",
+      name: "Native",
+      hops: ["n-hk-1", "n-us-1"],
+      enabled: true,
+      createdAt: "2026-11-28T00:00:00Z",
+    };
+    const mixedChain: ProxyChain = {
+      id: "c-mixed",
+      name: "Mixed",
+      hops: ["n-hk-1", "n-xhttp-1"],
+      enabled: true,
+      createdAt: "2026-11-28T00:00:00Z",
+    };
+    expect(chainRequiresXraySidecar(nativeChain, nodeMap)).toBe(false);
+    expect(chainRequiresXraySidecar(mixedChain, nodeMap)).toBe(true);
+
+    const uri = buildNodeShareUri(xhttpNode);
+    expect(uri).not.toBeNull();
+    const parsed = new URL(uri!);
+    expect(parsed.protocol).toBe("vless:");
+    expect(parsed.searchParams.get("type")).toBe("xhttp");
+    expect(parsed.searchParams.get("mode")).toBe("auto");
+    expect(parsed.searchParams.get("extra")).toBe('{"noGRPCHeader":true}');
+    expect(parsed.searchParams.get("ech")).toBe("cloudflare-ech.com+https://1.1.1.1/dns-query");
+    expect(parsed.searchParams.get("spx")).toBe("/spider");
+    expect(parsed.searchParams.get("pcs")).toBe("deadbeef");
+    expect(parsed.searchParams.get("vcn")).toBe("edge.fastok.example");
+    expect(parsed.searchParams.get("encryption")).toBe("mlkem768x25519plus.native.0rtt.sample");
+
+    const nowMs = 1_765_000_000_000;
+    const labels = {
+      justNow: "Just now",
+      minutesAgo: "{n}m ago",
+      hoursAgo: "{n}h ago",
+      daysAgo: "{n}d ago",
+    };
+    expect(formatRelativeCheckedAt(Math.floor(nowMs / 1000) - 20, labels, nowMs)).toBe("Just now");
+    expect(formatRelativeCheckedAt(Math.floor(nowMs / 1000) - 300, labels, nowMs)).toBe("5m ago");
+    expect(formatRelativeCheckedAt(nowMs - 7_200_000, labels, nowMs)).toBe("2h ago");
+  });
+
+  it("handles master connect/disconnect memory, TUN auto-disarming System Proxy, Exit IP probes, and Xray lifecycle in mockBackend", () => {
+    const boot = mockBackend.getBootstrapState();
+    expect(boot.xrayInfo?.installed).toBe(true);
+    expect(boot.compiled.xrayRequired).toBe(true);
+    expect(boot.compiled.xrayConfig).not.toBeNull();
+
+    // Switching to TUN automatically disarms System Proxy
+    const tunRes = mockBackend.setCaptureMode("tun");
+    expect(tunRes.captureMode).toBe("tun");
+    expect(mockBackend.getBootstrapState().settings.systemProxyEnabled).toBe(false);
+
+    // Disconnect remembers TUN, Connect restores TUN
+    const disc = mockBackend.disconnectProxy();
+    expect(disc.running).toBe(false);
+    const reconnected = mockBackend.connectProxy();
+    expect(reconnected.coreInfo.running).toBe(true);
+    expect(reconnected.captureMode).toBe("tun");
+    expect(reconnected.settings.systemProxyEnabled).toBe(false);
+
+    // Single Exit IP probe + custom API validation
+    const probed = mockBackend.probeSingleExitIp("n-jp-02");
+    expect(probed.ip.length).toBeGreaterThan(0);
+    expect(() => mockBackend.testExitIpProvider("custom", "ftp://bad")).toThrow();
+    const okApi = mockBackend.testExitIpProvider("ipwho_is", null, null);
+    expect(okApi.countryCode).toBe("JP");
+
+    // Xray uninstall -> re-install transitions
+    const uninstalled = mockBackend.uninstallXrayBinary();
+    expect(uninstalled.installed).toBe(false);
+    expect(mockBackend.getBootstrapState().compiled.xrayMissing).toBe(true);
+    expect(() => mockBackend.selectMainNode("n-tw-xhttp")).toThrow(/XRAY_NOT_INSTALLED/);
+
+    const installed = mockBackend.downloadOfficialXray();
+    expect(installed.installed).toBe(true);
+    expect(mockBackend.getBootstrapState().compiled.xrayMissing).toBe(false);
   });
 });

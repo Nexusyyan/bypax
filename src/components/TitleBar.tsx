@@ -5,8 +5,11 @@ import {
   ArrowUp,
   ArrowUpCircle,
   ChevronDown,
+  ChevronRight,
+  Copy,
   Globe,
   Languages,
+  Loader2,
   LogOut,
   Maximize2,
   Minimize2,
@@ -14,8 +17,9 @@ import {
   Monitor,
   Moon,
   Network,
+  Power,
   RotateCw,
-  Shield,
+  ShieldCheck,
   SlidersHorizontal,
   Sun,
   X,
@@ -48,15 +52,17 @@ interface TitleBarProps {
   locale: Locale;
   theme: ThemeMode;
   coreInfo: CoreInfo;
+  coreBusy: boolean;
+  mixedPort: number;
   routeMode: RouteMode;
   sysProxyEnabled: boolean;
   captureMode: CaptureMode;
   captureSwitching: boolean;
-  capturePendingTarget: CaptureMode | null;
   captureError: string | null;
   enabledAppCount: number;
   hasRecoveryFault: boolean;
   takeoverSummary: string;
+  takeoverOpenNonce?: number;
   authPromptTarget: CaptureMode | null;
   authBusyLabel: string | null;
   traffic: TrafficSample;
@@ -65,6 +71,9 @@ interface TitleBarProps {
   onSelectMode: (mode: RouteMode) => void;
   onToggleSysProxy: () => void;
   onSelectCapture: (mode: CaptureMode) => void;
+  onSelectLocalOnly: () => void;
+  onToggleProxyPower: () => void;
+  onCopyProxyAddress: () => void;
   onAuthOnce: () => void;
   onAuthInstall: () => void;
   onAuthCancel: () => void;
@@ -97,15 +106,17 @@ export function TitleBar({
   locale,
   theme,
   coreInfo,
+  coreBusy,
+  mixedPort,
   routeMode,
   sysProxyEnabled,
   captureMode,
   captureSwitching,
-  capturePendingTarget,
   captureError,
   enabledAppCount,
   hasRecoveryFault,
   takeoverSummary,
+  takeoverOpenNonce = 0,
   authPromptTarget,
   authBusyLabel,
   traffic,
@@ -114,6 +125,9 @@ export function TitleBar({
   onSelectMode,
   onToggleSysProxy,
   onSelectCapture,
+  onSelectLocalOnly,
+  onToggleProxyPower,
+  onCopyProxyAddress,
   onAuthOnce,
   onAuthInstall,
   onAuthCancel,
@@ -135,9 +149,27 @@ export function TitleBar({
 
   const takeoverRef = useRef<HTMLDivElement | null>(null);
   const appearanceRef = useRef<HTMLDivElement | null>(null);
+  const lastNonceRef = useRef(takeoverOpenNonce);
   const isRouter = runtimeKind === "router";
   const isMac = platform === "macos" && !isRouter && !api.isWeb();
   const showWindowControls = !isMac && !isRouter && !api.isWeb();
+
+  // Allow Sidebar takeover summary click to toggle the unified Takeover Popover
+  useEffect(() => {
+    if (takeoverOpenNonce !== lastNonceRef.current) {
+      lastNonceRef.current = takeoverOpenNonce;
+      if (!isRouter) {
+        setTakeoverOpen((v) => !v);
+      }
+    }
+  }, [takeoverOpenNonce, isRouter]);
+
+  // Keep AuthPopover non-overlapping with the Takeover Popover
+  useEffect(() => {
+    if (authPromptTarget) {
+      setTakeoverOpen(false);
+    }
+  }, [authPromptTarget]);
 
   useEffect(() => {
     const syncMax = () => {
@@ -188,30 +220,28 @@ export function TitleBar({
     { value: "direct" as RouteMode, label: dict.titlebar.modeDirect },
   ];
 
+  const isRunning = coreInfo.running;
+  const isLocalOnly = isRunning && !sysProxyEnabled && captureMode === "off";
   const appsNeedsHint =
-    hasRecoveryFault || (captureMode === "apps" && enabledAppCount === 0);
+    hasRecoveryFault || (isRunning && captureMode === "apps" && enabledAppCount === 0);
 
-  const captureOptions = [
-    {
-      value: "off" as CaptureMode,
-      label: dict.capture.off,
-      title: dict.capture.offHint,
-    },
-    {
-      value: "apps" as CaptureMode,
-      label: dict.capture.apps,
-      title: isMac ? dict.apps.engineMac : dict.apps.engineWin,
-      dotColor: appsNeedsHint ? "var(--warning-dot)" : undefined,
-    },
-    {
-      value: "tun" as CaptureMode,
-      label: dict.capture.tun,
-      title: dict.capture.tunHint,
-    },
-  ];
+  const pillLabel = !isRunning
+    ? dict.takeover.pillDisconnected
+    : captureMode === "tun"
+      ? dict.takeover.pillTun
+      : sysProxyEnabled && captureMode === "apps"
+        ? dict.takeover.pillSysAndApps.replace("{count}", String(enabledAppCount))
+        : captureMode === "apps"
+          ? dict.takeover.pillApps.replace("{count}", String(enabledAppCount))
+          : sysProxyEnabled
+            ? dict.takeover.pillSysProxy
+            : dict.takeover.pillLocalOnly.replace("{port}", String(mixedPort));
 
-  const activeTakeoverCount =
-    (sysProxyEnabled ? 1 : 0) + (captureMode !== "off" ? 1 : 0);
+  const pillDotColor = !isRunning
+    ? null
+    : appsNeedsHint
+      ? "var(--warning-dot)"
+      : "var(--success-dot)";
 
   return (
     <header
@@ -220,7 +250,7 @@ export function TitleBar({
         isMac ? "pr-3 pl-[82px]" : showWindowControls ? "pr-0 pl-3" : "px-3"
       }`}
     >
-      {/* Left: Brand Mark (non-macOS or Router Web) + Router Badge + Core Status Pill */}
+      {/* Left: Brand Mark (non-macOS or Router Web) + Router Badge + Core Missing Pill + Update Pill */}
       <div data-tauri-drag-region className="flex min-w-0 items-center gap-2">
         {!isMac && (
           <>
@@ -311,7 +341,7 @@ export function TitleBar({
         ) : null}
       </div>
 
-      {/* Center: Mode Segmented + Orthogonal Takeover Controls */}
+      {/* Center: Strictly 2 Calm Controls -- Mode Segmented + Unified Takeover Pill (or Gateway Pill in Router Mode) */}
       <div className="flex shrink-0 items-center gap-2">
         <SegmentedControl
           value={routeMode}
@@ -352,41 +382,243 @@ export function TitleBar({
               )}
             </button>
           )
-        ) : tier !== "compact" ? (
-          <div className="relative flex items-center gap-2">
+        ) : (
+          <>
             <div className="h-4 w-px bg-[var(--border-hairline)]" />
 
-            {/* System Proxy switch pill (30px high, inner 32x18 switch) */}
-            <div
-              className="inline-flex h-[30px] items-center gap-2 rounded-[9px] border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 shadow-[var(--shadow-sm)]"
-              title={dict.takeover.sysProxyHint}
-            >
-              <span className="text-[12px] font-medium text-[var(--text-primary)]">
-                {dict.takeover.sysProxy}
-              </span>
+            <div ref={takeoverRef} className="relative">
               <button
                 type="button"
-                role="switch"
-                aria-checked={sysProxyEnabled}
-                aria-label={dict.takeover.sysProxy}
-                onClick={onToggleSysProxy}
-                className="ui-switch"
+                aria-expanded={takeoverOpen}
+                aria-label={`${dict.takeover.panelTitle}: ${pillLabel}`}
+                title={takeoverSummary}
+                onClick={() => setTakeoverOpen((v) => !v)}
+                className="inline-flex h-[30px] items-center gap-2 rounded-[9px] border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 text-[12px] font-medium text-[var(--text-primary)] shadow-[var(--shadow-sm)] transition-colors hover:bg-[var(--bg-subtle)] cursor-pointer"
               >
-                <span className="ui-switch-knob" />
+                {captureSwitching || coreBusy ? (
+                  <Loader2
+                    className="h-3 w-3 shrink-0 animate-spin text-[var(--accent-focus)]"
+                    strokeWidth={2}
+                  />
+                ) : pillDotColor ? (
+                  <span
+                    aria-hidden="true"
+                    className="h-2 w-2 shrink-0 rounded-full"
+                    style={{ backgroundColor: pillDotColor }}
+                  />
+                ) : (
+                  <span
+                    aria-hidden="true"
+                    className="h-2 w-2 shrink-0 rounded-full border-[1.5px] border-[var(--text-secondary)]"
+                  />
+                )}
+                <span className="max-w-[168px] truncate num-tabular">{pillLabel}</span>
+                <ChevronDown
+                  className={`h-3 w-3 shrink-0 text-[var(--text-secondary)] transition-transform ${
+                    takeoverOpen ? "rotate-180" : ""
+                  }`}
+                  strokeWidth={1.6}
+                />
               </button>
-            </div>
 
-            {/* Transparent takeover 3-way segmented control: Off | App Proxy | TUN */}
-            <div className="relative flex items-center">
-              <SegmentedControl
-                value={captureMode}
-                options={captureOptions}
-                onChange={onSelectCapture}
-                ariaLabel={dict.capture.label}
-                surface="chrome"
-                switching={captureSwitching}
-                switchingTarget={capturePendingTarget}
-              />
+              {/* Plain-Language Traffic Takeover Popover (w-[344px]) */}
+              {takeoverOpen && !authPromptTarget && (
+                <div
+                  role="dialog"
+                  aria-label={dict.takeover.panelTitle}
+                  onMouseDown={(e) => e.stopPropagation()}
+                  className="ui-popover absolute top-full left-1/2 z-50 mt-2 w-[344px] max-w-[calc(100vw-24px)] -translate-x-1/2 space-y-3 p-3.5 text-left"
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="text-[13px] font-semibold text-[var(--text-primary)]">
+                        {dict.takeover.panelTitle}
+                      </div>
+                      <div
+                        className="mt-0.5 truncate text-[11.5px] text-[var(--text-secondary)]"
+                        title={takeoverSummary}
+                      >
+                        {takeoverSummary}
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Group A: Lightweight On-Demand (Recommended) */}
+                  <div className="space-y-1.5">
+                    <div className="text-[11px] font-medium text-[var(--text-secondary)]">
+                      {dict.takeover.secLightweight}
+                    </div>
+                    <div className="divide-y divide-[var(--border-hairline)] rounded-[12px] border border-[var(--border-hairline)] bg-[var(--bg-subtle)]">
+                      {/* System Proxy Row */}
+                      <div className="flex items-center justify-between gap-3 px-3 py-2.5">
+                        <div className="min-w-0">
+                          <div className="text-[12.5px] font-medium text-[var(--text-primary)]">
+                            {dict.takeover.sysProxy}
+                          </div>
+                          <div className="mt-0.5 text-[11px] leading-snug text-[var(--text-secondary)]">
+                            {dict.takeover.sysProxyPlainDesc}
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          role="switch"
+                          disabled={captureSwitching || coreBusy}
+                          aria-checked={sysProxyEnabled}
+                          aria-label={dict.takeover.sysProxy}
+                          onClick={onToggleSysProxy}
+                          className="ui-switch shrink-0"
+                        >
+                          <span className="ui-switch-knob" />
+                        </button>
+                      </div>
+
+                      {/* App Proxy Row */}
+                      <div className="flex items-center justify-between gap-3 px-3 py-2.5">
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-1.5">
+                            <span className="text-[12.5px] font-medium text-[var(--text-primary)]">
+                              {dict.takeover.appsTitle}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setTakeoverOpen(false);
+                                onOpenApps();
+                              }}
+                              className="inline-flex items-center gap-0.5 rounded-[5px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 py-0.5 text-[10.5px] font-medium text-[var(--text-secondary)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--text-primary)] cursor-pointer num-tabular"
+                            >
+                              <span>
+                                {dict.takeover.appsCountLink.replace(
+                                  "{count}",
+                                  String(enabledAppCount),
+                                )}
+                              </span>
+                              <ChevronRight className="h-2.5 w-2.5" strokeWidth={1.7} />
+                            </button>
+                          </div>
+                          <div className="mt-0.5 text-[11px] leading-snug text-[var(--text-secondary)]">
+                            {dict.takeover.appsPlainDesc}
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          role="switch"
+                          disabled={captureSwitching || coreBusy}
+                          aria-checked={captureMode === "apps"}
+                          aria-label={dict.takeover.appsTitle}
+                          onClick={() => onSelectCapture(captureMode === "apps" ? "off" : "apps")}
+                          className="ui-switch shrink-0"
+                        >
+                          <span className="ui-switch-knob" />
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Group B: TUN All-Traffic Takeover */}
+                  <div className="space-y-1.5">
+                    <div className="text-[11px] font-medium text-[var(--text-secondary)]">
+                      {dict.takeover.secTun}
+                    </div>
+                    <div className="flex items-center justify-between gap-3 rounded-[12px] border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-3 py-2.5">
+                      <div className="min-w-0">
+                        <div className="text-[12.5px] font-medium text-[var(--text-primary)]">
+                          {dict.takeover.tunTitle}
+                        </div>
+                        <div className="mt-0.5 text-[11px] leading-snug text-[var(--text-secondary)]">
+                          {dict.takeover.tunPlainDesc}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        role="switch"
+                        disabled={captureSwitching || coreBusy}
+                        aria-checked={captureMode === "tun"}
+                        aria-label={dict.takeover.tunTitle}
+                        onClick={() => onSelectCapture(captureMode === "tun" ? "off" : "tun")}
+                        className="ui-switch shrink-0"
+                      >
+                        <span className="ui-switch-knob" />
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Group C: Local Port Only */}
+                  <div className="flex items-center justify-between gap-2 rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3 py-2">
+                    <div className="min-w-0">
+                      <div className="font-mono text-[12px] font-medium num-tabular text-[var(--text-primary)]">
+                        {dict.takeover.localOnlyTitle.replace("{port}", String(mixedPort))}
+                      </div>
+                      <div className="mt-0.5 text-[11px] leading-snug text-[var(--text-secondary)]">
+                        {dict.takeover.localOnlyDesc}
+                      </div>
+                    </div>
+                    <div className="flex shrink-0 items-center gap-1">
+                      <button
+                        type="button"
+                        onClick={onCopyProxyAddress}
+                        title={`http://127.0.0.1:${mixedPort}`}
+                        aria-label={dict.takeover.copyAddr}
+                        className="ui-btn-ghost h-7 px-2 text-[11px]"
+                      >
+                        <Copy className="h-3 w-3" strokeWidth={1.6} />
+                      </button>
+                      {isLocalOnly ? (
+                        <span
+                          className="rounded-[6px] border px-2 py-0.5 text-[11px] font-medium"
+                          style={{
+                            borderColor: "var(--success-border)",
+                            backgroundColor: "var(--success-bg)",
+                            color: "var(--success-text)",
+                          }}
+                        >
+                          {dict.takeover.localOnlyActive}
+                        </span>
+                      ) : (
+                        <button
+                          type="button"
+                          disabled={captureSwitching || coreBusy}
+                          onClick={onSelectLocalOnly}
+                          className="ui-btn-secondary h-7 px-2 text-[11px]"
+                        >
+                          {dict.takeover.localOnlySelect}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Footer: NetGuard status + Master Connect / Disconnect */}
+                  <div className="flex items-center justify-between gap-2 border-t border-[var(--border-hairline)] pt-2.5">
+                    <span className="inline-flex items-center gap-1.5 text-[11.5px] text-[var(--text-secondary)]">
+                      <ShieldCheck className="h-3.5 w-3.5 shrink-0" strokeWidth={1.5} />
+                      <span>{dict.nav.netguard}:</span>
+                      <span
+                        className="font-medium"
+                        style={{
+                          color: coreInfo.netguardArmed
+                            ? "var(--success-text)"
+                            : "var(--text-secondary)",
+                        }}
+                      >
+                        {coreInfo.netguardArmed ? dict.nav.netguardArmed : dict.nav.netguardReady}
+                      </span>
+                    </span>
+
+                    <button
+                      type="button"
+                      disabled={coreBusy || captureSwitching}
+                      onClick={() => {
+                        onToggleProxyPower();
+                        setTakeoverOpen(false);
+                      }}
+                      className={`${isRunning ? "ui-btn-secondary" : "ui-btn-primary"} h-7 px-2.5 text-[11.5px]`}
+                    >
+                      <Power className="h-3 w-3" strokeWidth={1.7} />
+                      {isRunning ? dict.nav.disconnectProxy : dict.nav.connectProxy}
+                    </button>
+                  </div>
+                </div>
+              )}
 
               {authPromptTarget && (
                 <AuthPopover
@@ -401,7 +633,7 @@ export function TitleBar({
                 />
               )}
 
-              {captureError && !authPromptTarget && (
+              {captureError && !authPromptTarget && !takeoverOpen && (
                 <div
                   role="alert"
                   onMouseDown={(e) => e.stopPropagation()}
@@ -434,116 +666,11 @@ export function TitleBar({
                 </div>
               )}
             </div>
-          </div>
-        ) : (
-          /* 940-1099px Compact Tier: Single Collapsed Takeover Button */
-          <div ref={takeoverRef} className="relative">
-            <button
-              type="button"
-              aria-expanded={takeoverOpen}
-              aria-label={`${dict.takeover.collapsed}: ${takeoverSummary}`}
-              title={takeoverSummary}
-              onClick={() => setTakeoverOpen((v) => !v)}
-              className="inline-flex h-[30px] items-center gap-1.5 rounded-[9px] border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 text-[12px] font-medium text-[var(--text-primary)] shadow-[var(--shadow-sm)] transition-colors hover:bg-[var(--bg-subtle)] cursor-pointer"
-            >
-              <Shield className="h-3.5 w-3.5 text-[var(--text-secondary)]" strokeWidth={1.6} />
-              <span>{dict.takeover.collapsed}</span>
-              <span
-                aria-hidden="true"
-                className="h-2 w-2 rounded-full"
-                style={{
-                  backgroundColor: hasRecoveryFault
-                    ? "var(--warning-dot)"
-                    : activeTakeoverCount > 0
-                      ? "var(--success-dot)"
-                      : "var(--text-secondary)",
-                }}
-              />
-              <ChevronDown className="h-3 w-3 text-[var(--text-secondary)]" strokeWidth={1.6} />
-            </button>
-
-            {takeoverOpen && (
-              <div className="ui-popover absolute top-full right-0 z-50 mt-2 w-[304px] space-y-3 p-3.5">
-                <div className="space-y-0.5">
-                  <div className="text-[12.5px] font-semibold text-[var(--text-primary)]">
-                    {dict.takeover.panelTitle}
-                  </div>
-                  <div
-                    className="truncate text-[11.5px] text-[var(--text-secondary)]"
-                    title={takeoverSummary}
-                  >
-                    {takeoverSummary}
-                  </div>
-                </div>
-
-                <div className="flex items-center justify-between rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-3 py-2">
-                  <div>
-                    <div className="text-[12.5px] font-medium text-[var(--text-primary)]">
-                      {dict.takeover.sysProxy}
-                    </div>
-                    <div className="text-[11px] text-[var(--text-secondary)]">
-                      {dict.takeover.sysProxyHint}
-                    </div>
-                  </div>
-                  <button
-                    type="button"
-                    role="switch"
-                    aria-checked={sysProxyEnabled}
-                    aria-label={dict.takeover.sysProxy}
-                    onClick={onToggleSysProxy}
-                    className="ui-switch"
-                  >
-                    <span className="ui-switch-knob" />
-                  </button>
-                </div>
-
-                <div className="space-y-1.5">
-                  <div className="flex items-center justify-between text-[11.5px] text-[var(--text-secondary)]">
-                    <span>{dict.capture.label}</span>
-                    {captureMode === "apps" && enabledAppCount === 0 && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setTakeoverOpen(false);
-                          onOpenApps();
-                        }}
-                        className="font-medium underline cursor-pointer"
-                        style={{ color: "var(--warning-text)" }}
-                      >
-                        {dict.capture.noAppsHint}
-                      </button>
-                    )}
-                  </div>
-                  <SegmentedControl
-                    value={captureMode}
-                    options={captureOptions}
-                    onChange={onSelectCapture}
-                    ariaLabel={dict.capture.label}
-                    fullWidth
-                    switching={captureSwitching}
-                    switchingTarget={capturePendingTarget}
-                  />
-                </div>
-              </div>
-            )}
-
-            {authPromptTarget && (
-              <AuthPopover
-                dict={dict}
-                platform={platform}
-                targetMode={authPromptTarget}
-                busyLabel={authBusyLabel}
-                onSelectOnce={onAuthOnce}
-                onSelectInstall={onAuthInstall}
-                onCancel={onAuthCancel}
-                align="right"
-              />
-            )}
-          </div>
+          </>
         )}
       </div>
 
-      {/* Right: Throughput (Down + Up) + Locale/Theme (or merged Appearance) + Native Window Controls */}
+      {/* Right: Throughput (Down + Up) + Locale/Theme (or merged Appearance) + Web Logout + Native Window Controls */}
       <div className="flex shrink-0 items-center gap-0.5">
         <div className="mr-2 hidden items-center gap-2.5 whitespace-nowrap font-mono text-[11.5px] num-tabular text-[var(--text-secondary)] sm:flex">
           <span
@@ -598,7 +725,6 @@ export function TitleBar({
             </button>
           </>
         ) : (
-          /* Medium & Compact Tiers: Combined Appearance (Locale + Theme) Popover */
           <div ref={appearanceRef} className="relative">
             <button
               type="button"
