@@ -96,6 +96,13 @@ impl AppProxyHandle {
             .unwrap_or_default()
     }
 
+    pub fn exempt_exe_paths(&self) -> Vec<String> {
+        self.runtime
+            .read()
+            .map(|r| r.rules.exempt_exe_paths().to_vec())
+            .unwrap_or_default()
+    }
+
     /// Registers a PID as exempt from WinDivert interception (e.g., a reloaded `sing-box` core).
     pub fn add_exempt_pid(&self, pid: u32) {
         if let Ok(rt) = self.runtime.read() {
@@ -295,12 +302,15 @@ fn build_runtime_snapshot(
     cfg: &AppProxyStartConfig,
     capture: &dyn CaptureEngine,
 ) -> Result<RuntimeSnapshot> {
-    let rules = Arc::new(RuleEngine::from_wire(
-        &cfg.rules,
-        &cfg.target_bindings,
-        cfg.bypass_lan,
-        &cfg.exempt_pids,
-    )?);
+    let rules = Arc::new(
+        RuleEngine::from_wire(
+            &cfg.rules,
+            &cfg.target_bindings,
+            cfg.bypass_lan,
+            &cfg.exempt_pids,
+        )?
+        .with_exempt_exe_paths(cfg.exempt_exe_paths.clone()),
+    );
     if let Some(listener_pid) = capture.find_local_tcp_listener_pid(cfg.app_proxy_port) {
         rules.add_exempt_pid(listener_pid);
     }
@@ -557,5 +567,131 @@ fn apply_decision(
                 });
             }
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::capture::{CapturedPacket, PacketMeta};
+    use crate::process::{MockProcessTracker, ProcessInfo};
+    use bypax_ipc::{AppProxyRuleWire, AppProxyTargetBinding};
+    use std::net::{IpAddr, Ipv4Addr};
+
+    struct NoopCapture;
+
+    impl CaptureEngine for NoopCapture {
+        fn start(&self, _tx: mpsc::Sender<CapturedPacket>) -> Result<()> {
+            Ok(())
+        }
+        fn inject(&self, _packet: &[u8], _meta: &PacketMeta) -> Result<()> {
+            Ok(())
+        }
+        fn lookup_pid(&self, _tuple: &FiveTuple) -> Option<u32> {
+            None
+        }
+        fn find_local_tcp_listener_pid(&self, _port: u16) -> Option<u32> {
+            None
+        }
+        fn shutdown(&self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn engine_wires_exempt_exe_paths_on_start_and_reload() {
+        let initial_exe = if cfg!(windows) {
+            r"C:\Bypax\core\sing-box.exe"
+        } else {
+            "/opt/bypax/core/sing-box"
+        };
+        let xray_exe = if cfg!(windows) {
+            r"C:\Bypax\core\xray.exe"
+        } else {
+            "/opt/bypax/core/xray"
+        };
+        let rule = AppProxyRuleWire {
+            id: "r-ide".into(),
+            name: "IDE".into(),
+            enabled: true,
+            priority: 1,
+            preset_id: None,
+            process_names: vec!["Antigravity.exe".into()],
+            path_prefixes: vec![],
+            path_contains: vec![],
+            mac_bundle_paths: vec![],
+            ignored_external_children: vec![],
+            include_children: true,
+            domains: vec![],
+            dst_cidrs: vec![],
+            dst_ports: vec![],
+            protocols: vec!["tcp".into()],
+            target: "main".into(),
+        };
+        let binding = AppProxyTargetBinding {
+            target: "main".into(),
+            auth_user: "bx_main".into(),
+            local_action: None,
+        };
+        let mut cfg = AppProxyStartConfig {
+            app_proxy_port: 10818,
+            control_secret: "secret".into(),
+            bypass_lan: true,
+            block_quic_when_needed: true,
+            windivert_dir: None,
+            gui_pid: None,
+            sing_box_pid: None,
+            exempt_pids: vec![],
+            exempt_exe_paths: vec![initial_exe.to_string()],
+            rules: vec![rule],
+            target_bindings: vec![binding],
+        };
+
+        let tracker = Arc::new(MockProcessTracker::with_processes([
+            ProcessInfo {
+                pid: 1000,
+                parent_pid: 4,
+                name: "Antigravity.exe".into(),
+                exe_path: Some("/opt/apps/Antigravity.exe".into()),
+            },
+            ProcessInfo {
+                pid: 1001,
+                parent_pid: 1000,
+                name: "xray".into(),
+                exe_path: Some(xray_exe.to_string()),
+            },
+        ]));
+        let engine = AppProxyEngine::new(&cfg, Arc::new(NoopCapture), tracker.clone()).unwrap();
+        let handle = engine.handle();
+        let tuple = FiveTuple {
+            protocol: TransportProtocol::Tcp,
+            src_ip: IpAddr::V4(Ipv4Addr::new(192, 168, 1, 5)),
+            src_port: 55000,
+            dst_ip: IpAddr::V4(Ipv4Addr::new(142, 250, 190, 78)),
+            dst_port: 443,
+        };
+
+        // Initially only sing-box is exempted, so xray under Antigravity matches the proxy rule.
+        assert_eq!(handle.exempt_exe_paths().len(), 1);
+        let initial_decision = {
+            let rt = handle.runtime.read().unwrap();
+            rt.rules.evaluate_l4(Some(1001), &tuple, tracker.as_ref())
+        };
+        assert!(matches!(initial_decision, L4RouteDecision::Proxy { .. }));
+
+        // Reload with xray added to exempt_exe_paths -> xray immediately evaluates Direct.
+        cfg.exempt_exe_paths.push(xray_exe.to_string());
+        handle.reload_config(&cfg).unwrap();
+        assert_eq!(handle.exempt_exe_paths().len(), 2);
+        let reloaded_decision = {
+            let rt = handle.runtime.read().unwrap();
+            rt.rules.evaluate_l4(Some(1001), &tuple, tracker.as_ref())
+        };
+        assert_eq!(
+            reloaded_decision,
+            L4RouteDecision::Direct {
+                reason: "exempt_exe_path",
+            }
+        );
     }
 }
