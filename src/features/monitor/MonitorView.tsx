@@ -805,13 +805,13 @@ export function MonitorView({
             </div>
           ) : (
             <div>
-              <div className="monitor-conns-grid sticky top-0 z-10 border-b border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-4 py-2 text-[11.5px] font-medium text-[var(--text-secondary)] lg:px-5">
-                <div>{dict.monitor.colProcess}</div>
-                <div>{dict.monitor.colDest}</div>
-                <div>{dict.monitor.colSource}</div>
-                <div className="mon-col-rule">{dict.monitor.colRule}</div>
-                <div className="mon-col-exit">{dict.monitor.colExit}</div>
-                <div className="flex justify-end">
+              <div className="monitor-conns-grid sticky top-0 z-10 border-b border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-4 py-2 text-center text-[11.5px] font-medium text-[var(--text-secondary)] lg:px-5">
+                <div className="text-center">{dict.monitor.colProcess}</div>
+                <div className="text-center">{dict.monitor.colDest}</div>
+                <div className="text-center">{dict.monitor.colSource}</div>
+                <div className="mon-col-rule text-center">{dict.monitor.colRule}</div>
+                <div className="mon-col-exit text-center">{dict.monitor.colExit}</div>
+                <div className="flex justify-center">
                   <button
                     type="button"
                     title={dict.monitor.sortTrafficTooltip}
@@ -993,8 +993,8 @@ export function MonitorView({
             </div>
           ) : (
             <div>
-              <div className="monitor-hist-grid sticky top-0 z-10 border-b border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-4 py-2 text-[11.5px] font-medium text-[var(--text-secondary)] lg:px-5">
-                <div className="mon-hist-time">
+              <div className="monitor-hist-grid sticky top-0 z-10 border-b border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-4 py-2 text-center text-[11.5px] font-medium text-[var(--text-secondary)] lg:px-5">
+                <div className="mon-hist-time flex justify-center">
                   <button
                     type="button"
                     title={dict.monitor.sortTimeTooltip}
@@ -1017,11 +1017,11 @@ export function MonitorView({
                     )}
                   </button>
                 </div>
-                <div>{dict.monitor.colPlatform}</div>
-                <div>{dict.monitor.colDest}</div>
-                <div>{dict.monitor.colProcess}</div>
-                <div className="mon-hist-exit">{dict.monitor.colExit}</div>
-                <div className="flex justify-end">
+                <div className="text-center">{dict.monitor.colPlatform}</div>
+                <div className="text-center">{dict.monitor.colDest}</div>
+                <div className="text-center">{dict.monitor.colProcess}</div>
+                <div className="mon-hist-exit text-center">{dict.monitor.colExit}</div>
+                <div className="flex justify-center">
                   <button
                     type="button"
                     title={dict.monitor.sortTrafficTooltip}

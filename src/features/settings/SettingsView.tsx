@@ -258,7 +258,7 @@ export function SettingsView({
       </div>
 
       <div className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden">
-        <div className="mx-auto w-full max-w-3xl space-y-5 px-4 py-4 lg:px-6 lg:py-5">
+        <div className="w-full space-y-5 px-4 py-4 lg:px-5">
 
         {/* General */}
         <div className="ui-card divide-y divide-[var(--border-hairline)] overflow-hidden">

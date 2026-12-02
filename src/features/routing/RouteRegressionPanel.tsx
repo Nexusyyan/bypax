@@ -299,7 +299,7 @@ export function RouteRegressionPanel({
   };
 
   return (
-    <div className={compact ? "space-y-3" : "ui-card max-w-5xl overflow-hidden"}>
+    <div className={compact ? "space-y-3" : "ui-card w-full overflow-hidden"}>
       {/* Header Bar */}
       <div
         className={`flex flex-wrap items-center justify-between gap-2 ${

@@ -1456,13 +1456,13 @@ export function AppsView({
               ) : (
                 <>
                   {/* Header */}
-                  <div className="apps-rules-grid border-b border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-4 py-2 text-[11.5px] font-medium text-[var(--text-secondary)]">
-                    <div>{dict.apps.colOrder}</div>
-                    <div>{dict.apps.colRule}</div>
-                    <div className="apps-col-domains">{dict.apps.colDomains}</div>
-                    <div>{dict.apps.colTarget}</div>
-                    <div>{dict.apps.colEnabled}</div>
-                    <div className="text-right">{dict.apps.colActions}</div>
+                  <div className="apps-rules-grid border-b border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-4 py-2 text-center text-[11.5px] font-medium text-[var(--text-secondary)]">
+                    <div className="text-center">{dict.apps.colOrder}</div>
+                    <div className="text-center">{dict.apps.colRule}</div>
+                    <div className="apps-col-domains text-center">{dict.apps.colDomains}</div>
+                    <div className="text-center">{dict.apps.colTarget}</div>
+                    <div className="text-center">{dict.apps.colEnabled}</div>
+                    <div className="text-center">{dict.apps.colActions}</div>
                   </div>
 
                   {/* Rows */}
