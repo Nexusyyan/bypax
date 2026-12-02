@@ -3655,3 +3655,48 @@ fn test_validate_elf_binary_aarch64_and_mismatch() -> anyhow::Result<()> {
     assert!(validate_elf_binary(&elf_path, 8192, Some(ELF_MACHINE_AARCH64)).is_err());
     Ok(())
 }
+
+#[test]
+fn test_router_adblock_dns_rule_uses_predefined_nxdomain() -> anyhow::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let rule_cache = bypax_core::rule_cache::RuleCache::new(tmp.path().to_path_buf());
+    std::fs::write(tmp.path().join("geosite-category-ads-all.srs"), b"SRS\x01")?;
+
+    let mut settings = AppSettings::default();
+    settings.router.enabled = true;
+    settings.router.adblock_enabled = true;
+    settings.main_node_id = Some("n1".to_string());
+
+    let node = NodeIR::new(
+        "n1",
+        Protocol::Hysteria2,
+        "Demo",
+        "198.51.100.10",
+        443,
+        "g",
+    );
+    let compiled = SingBox114Compiler::compile(&CompileInput {
+        nodes: &[node],
+        chains: &[],
+        groups: &[],
+        rules: &[],
+        app_rules: &[],
+        extra_ports: &[],
+        settings: &settings,
+        control_secret: "secret",
+        cache_db_path: None,
+        rule_cache: Some(&rule_cache),
+        platform: CompilePlatform::Linux,
+    })?;
+
+    let dns_rules = compiled.config["dns"]["rules"]
+        .as_array()
+        .expect("dns.rules array");
+    let ad_rule = dns_rules
+        .iter()
+        .find(|r| r["rule_set"] == serde_json::json!(["geosite-category-ads-all"]))
+        .expect("adblock dns rule must exist");
+    assert_eq!(ad_rule["action"], "predefined");
+    assert_eq!(ad_rule["rcode"], "NXDOMAIN");
+    Ok(())
+}

@@ -1605,7 +1605,8 @@ impl SingBox114Compiler {
             if added_rule_sets.contains(ads_tag) {
                 dns_rules.push(json!({
                     "rule_set": [ads_tag],
-                    "action": "reject"
+                    "action": "predefined",
+                    "rcode": "NXDOMAIN"
                 }));
             }
         }
