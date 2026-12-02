@@ -36,10 +36,12 @@
 
 ## 核心特性
 
-- **清晰正交的「模式 + 接管」控制模型**：在无边框标题栏中将 **分流模式** 与 **流量接管** 彻底解耦（`[规则 | 全局 | 直连] | [系统代理] [关闭 | 应用代理 | TUN]`）——独立 `系统代理` 开关与三选一互斥分段 `关闭 | 应用代理 | TUN` 互不干扰，并在顶部标题栏与 `304x456` 自定义系统托盘浮层间实时联动。
+- **极简的「开启/断开代理 + 统一接管浮层」心智模型**：顶部无边框标题栏在任意窗口宽度下仅保留两枚核心控件（`[规则 | 全局 | 直连]` 与统一 **接管状态胶囊**，点击展开白话接管浮层），侧边栏与 `304x456` 系统托盘浮层采用统一的 **开启代理 / 断开代理** 主开关。开启代理自动恢复上次保存的接管组合（首次默认系统代理），未连接时切换任一接管方式自动启动内核，开启 **TUN 全机接管** 时自动解除冗余系统代理避免双重代理冲突。
+- **可选按需安装的 Xray 出站插件（安装包 `0 MB` 零膨胀）**：在保持主内核纯净的同时，按需解锁 Xray 原生特性（`VLESS + XHTTP / SplitHTTP`、动态 DoH `ECH / echConfigList`、`REALITY spiderX`、`pcs`/`vcn` 证书固定、后量子 VLESS `encryption` 及双向混合内核多跳链式代理）。在 **内核 -> Xray 出站插件** 中一键拉取官方未修改 `XTLS/Xray-core`（`MPL-2.0`，严格通过 GitHub `.zip.dgst` 校验 `SHA2-256`），始终以非提权模式仅监听 `127.0.0.1` 回环，并在 WinDivert、全局 TUN 与 macOS `utun` 各层硬编码最高优先级防回环豁免（未使用时 `0 MB` 内存占用）。
+- **测速联动出口 IP 检测与可拖拽自适应节点表**：真连接测速完成 RTT 测量后，复用同一条已预热 SOCKS5 通道自动检测真实出口 IP（覆盖原生节点、Xray 节点与混合链式代理），支持 5 项内置接口（`ipwho.is`、`ipapi.is`、`ipinfo.io`、`ip-api.com`、`Cloudflare Trace`）及 **自定义 API**（支持仅本地持久化且日志脱敏的 Token / 自定义鉴权头，内置 **测试接口** 实时预览）。独立 **出口** 列展示实测国旗、自动提示备注地区与实测出口不一致，点击弹出详情与单节点重新查询卡片；节点表支持平滑拖拽调宽、**最合适列宽** 自适应（`940x620` 零横向滚动条）以及订阅标签页内联刷新/编辑卡片。
 - **进程树级应用代理（`Apps` 视图）**：内置 7 大开发与常用预设（Antigravity、Cursor、VS Code、Git & SSH、Discord、Telegram、Steam），每条规则支持 6 种出口策略（跟随分流 / 主出口 / 地区优选 / 指定节点 / 直连 / 拦截）、拖拽与快捷键调序、L4 进程 + L7 域名双阶段覆写、带祖先树的进程 / `.app` 选择器以及三步轨迹干跑测试抽屉。
-- **高密度虚拟滚动节点池与经典社区分流**：支持导入 `VLESS (Reality/WS/gRPC/HTTPUpgrade)`、`VMess`、`Trojan`、`Shadowsocks`、`Hysteria2`、`TUIC`、`AnyTLS`、`WireGuard`、`HTTP(S)`、`SOCKS5` 分享链接、Base64 订阅、`sing-box` JSON 与 Clash YAML；0ms 热切主出口；内置 33 项官方 SagerNet + MetaCubeX GeoIP 镜像 `.srs` 规则预设（含 Steam 国内 CDN 直连）、Unified RTT 剥离握手测速引擎与独立可视化 DNS 配置页。
-- **配置预检与 NetGuard 崩溃自愈**：每次切换配置前必经 `sing-box check -c` 校验；任何系统代理或 DNS 变更均先落盘 `NetGuard` 快照，GUI 退出或崩溃时自动停止接管并还原网络环境（Windows 依托绑定 GUI PID 的 `worker-run` 实现 0ms 停机，macOS 依托 `launchd` 15 秒租约看门狗）。
+- **高密度虚拟滚动节点池与经典社区分流**：支持导入 `VLESS (Reality/XHTTP/WS/gRPC/HTTPUpgrade)`、`VMess`、`Trojan`、`Shadowsocks`、`Hysteria2`、`TUIC`、`AnyTLS`、`WireGuard`、`HTTP(S)`、`SOCKS5` 分享链接、Base64 订阅、JSON 与 Clash YAML；0ms 热切主出口；内置 33 项官方 SagerNet + MetaCubeX GeoIP 镜像 `.srs` 规则预设（含 Steam 国内 CDN 直连）与独立可视化 DNS 配置页。
+- **双核配置预检与 NetGuard 崩溃自愈**：每次切换配置前必经预检（含 `xray run -test -c` 与主内核 `check -c` 联合校验）；任何系统代理或 DNS 变更均先落盘 `NetGuard` 快照，GUI 退出或崩溃时自动停止接管并还原网络环境（Windows 依托绑定 GUI PID 的 `worker-run` 实现 0ms 停机，macOS 依托 `launchd` 15 秒租约看门狗）。
 - **多二进制原生自更新与内核管理**：代理感知的 GitHub Releases 版本检查与 `SHA256SUMS.txt` 强制校验，支持多二进制原子替换（优雅停止当前 GUI 绑定的 `worker-run` 辅助进程或 macOS `launchd` 服务、`.prev` 整批失败回滚与用户 `bypax-data/` 完整保护），重启后无缝恢复运行状态。
 - **Studio Slate 冷静现代双语界面**：专为高频桌面工具打造的浅色（`#F6F7F9/#FFFFFF/#0F172A`）与深色（`#0B1120/#0D1117/#161B22`）双主题，零外部字体与 CDN 请求，`@container` 容器查询响应式表格在 `940x620` 最小窗口下零横向溢出，中英双语键 100% 对齐。
 
@@ -78,7 +80,7 @@ shasum -a 256 -c SHA256SUMS.txt --ignore-missing
 
 ## AI Agent CLI 与 20 工具 Stdio MCP 快速接入
 
-Bypax 随包提供独立控制台程序 `bypax-cli`，同时支持 **20 工具原生 Stdio MCP Server**（`protocolVersion: "2024-11-05"`，`serverInfo.name: "bypax-mcp"`）与结构化 JSON 命令行（`bypax-cli ctl --json`）。桌面端运行时通过 Plane 2 控制通道 0ms 实时热同步 UI；桌面端未启动时自动回退读写 SQLite WAL（`bypax.db`）以支持离线查看、规则编辑及安全停用/清理（启动内核、系统代理、应用代理或 TUN 严格绑定 GUI 生命周期）。
+Bypax 随包提供独立控制台程序 `bypax-cli`，同时支持 **20 工具原生 Stdio MCP Server**（`protocolVersion: "2024-11-05"`，`serverInfo.name: "bypax-mcp"`）与结构化 JSON 命令行（`bypax-cli ctl --json`）。桌面端运行时通过 Plane 2 控制通道 0ms 实时热同步 UI；桌面端未启动时自动回退读写 SQLite WAL（`bypax.db`）以支持离线查看、规则编辑及安全停用/清理（启动内核、系统代理、应用代理或 TUN 严格绑定 GUI 生命周期）。`status` 与 `doctor` 同步输出可选 Xray 插件状态字段（`xraySidecarInstalled`、`xraySidecarVersion`、`xraySidecarRunning`），测速命令无缝兼容 Xray 节点与出口 IP 检测，且本地自定义出口 IP 鉴权凭据绝不向 CLI/MCP 暴露。
 
 将以下配置加入 Antigravity、Claude Code 或 Cursor（亦可在界面 **设置 -> AI 助手集成** 中一键复制含本机绝对路径的配置）：
 
@@ -139,4 +141,4 @@ pnpm tauri build --no-bundle
 ## 开源协议与合规说明
 
 - **协议**：Bypax 主仓库采用 [MIT License](LICENSE) 开源。
-- **干净的运行时合规边界**：Bypax 绝不静态或动态链接 `libbox`，亦不维护代理内核源码 Fork；所有官方未修改 `sing-box v1.14+` 二进制均以独立外部进程方式调用（符合 GPL-3.0 第 5 节 Mere Aggregation）。Windows 端 `WinDivert.dll` 仅在运行时经 `libloading` 动态加载，用户可按 LGPLv3 第 4d 条自由替换驱动。完整声明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+- **干净的运行时合规边界**：Bypax 绝不静态或动态链接 `libbox`，亦不维护代理内核源码 Fork；所有官方未修改 `sing-box v1.14+` 二进制均以独立外部进程方式调用（符合 GPL-3.0 第 5 节 Mere Aggregation），可选按需安装的官方未修改 `XTLS/Xray-core`（`MPL-2.0`，GitHub `.zip.dgst` `SHA2-256` 校验、安装包零内置）亦严格以独立回环侧车进程运行。Windows 端 `WinDivert.dll` 仅在运行时经 `libloading` 动态加载，用户可按 LGPLv3 第 4d 条自由替换驱动。完整声明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。

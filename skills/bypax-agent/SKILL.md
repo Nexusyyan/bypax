@@ -75,14 +75,14 @@ bypax-cli service cleanup
 
 | Tool | Purpose |
 | :--- | :--- |
-| `bypax_status` | Returns runtime mode (`live` / `offline`), core status, route mode, takeover state (system proxy / app proxy / TUN), privileged service status, and counts. |
-| `bypax_toggle_core` | Starts or stops the proxy core (`action: "start" \| "stop"`). |
+| `bypax_status` | Returns runtime mode (`live` / `offline`), primary core status, optional Xray sidecar telemetry (`xraySidecarInstalled`, `xraySidecarVersion`, `xraySidecarRunning`), route mode, takeover state (system proxy / app proxy / TUN), privileged service status, and counts. Sensitive local-only credentials such as custom Exit IP auth headers are strictly redacted. |
+| `bypax_toggle_core` | Starts or stops the proxy core (and optional Xray sidecar if required by active nodes/chains) with dual preflight validation (`action: "start" \| "stop"`). |
 | `bypax_set_mode` | Switches routing mode (`mode: "rule" \| "global" \| "direct"`). |
-| `bypax_toggle_system_proxy` | Enables or disables the OS system proxy via NetGuard (`enabled: boolean`). |
-| `bypax_toggle_tun` | Enables or disables Global TUN capture (`enabled: boolean`); mutually exclusive with App Proxy. |
-| `bypax_list_nodes` | Lists proxy nodes with optional `group`, `region`, and `query` filters. |
-| `bypax_select_node` | Selects the active main exit node (`node_id`), hot-switching in 0ms when live. |
-| `bypax_test_latency` | Runs batch real-delay latency tests (`kind: "real"`, optional `node_ids`); failed/timed-out probes persist `-1ms`. |
+| `bypax_toggle_system_proxy` | Enables or disables the OS system proxy via NetGuard (`enabled: boolean`); auto-starts core if stopped. |
+| `bypax_toggle_tun` | Enables or disables Global TUN capture (`enabled: boolean`); mutually exclusive with App Proxy and automatically disarms redundant System Proxy to avoid double-proxy confusion. |
+| `bypax_list_nodes` | Lists proxy nodes (including `exitIp` and XHTTP/ECH transport metadata) with optional `group`, `region`, and `query` filters. |
+| `bypax_select_node` | Selects the active main exit node or `chain:<id>` (`node_id`), hot-switching in 0ms when live (returns `XRAY_NOT_INSTALLED` if an Xray target is selected while running without the optional Xray plugin). |
+| `bypax_test_latency` | Runs batch real-delay latency tests (`kind: "real"`, optional `node_ids`) across native nodes, Xray nodes, and mixed detours, plus integrated post-RTT Exit IP detection when enabled in Settings; failed/timed-out probes persist `-1ms`. |
 | `bypax_refresh_subscriptions` | Refreshes one subscription (`subscription_id`) or all subscriptions and reloads if running. |
 
 ### Routing & Monitor (5 tools)
@@ -93,7 +93,7 @@ bypax-cli service cleanup
 | `bypax_test_route` | Dry-runs domain/IP routing evaluation (`target`, optional `process_name`) and explains matched rule + DNS server. |
 | `bypax_list_connections` | Lists live active connections with attributed ancestor/process names, source (`sys_proxy` / `app_proxy` / `tun` / `dedicated_port`), and optional `query` (or `process`) and `source` filters. |
 | `bypax_get_logs` | Retrieves recent diagnostic log entries (`min_level: "INFO" \| "WARN" \| "ERROR"`, `limit`). |
-| `bypax_doctor` | Runs full environment diagnostics: core binary, database/WAL, Plane 1 service, WinDivert driver (Windows) or launchd daemon (macOS), and NetGuard state. |
+| `bypax_doctor` | Runs full environment diagnostics: primary core binary, optional Xray sidecar (`xraySidecarInstalled`, `xraySidecarVersion`, `xraySidecarRunning`), database/WAL, Plane 1 service, WinDivert driver (Windows) or launchd daemon (macOS), and NetGuard state. |
 
 ### App Proxy (6 tools)
 
@@ -152,20 +152,22 @@ bypax-cli service cleanup
 
 - App Proxy (`bypax_app_toggle`) and Global TUN (`bypax_toggle_tun`) are mutually exclusive.
 - Enabling one atomically pauses the other while preserving all saved app rules.
-- System Proxy (`bypax_toggle_system_proxy`) is orthogonal and may stay enabled alongside either capture mode.
+- System Proxy (`bypax_toggle_system_proxy`) can run alongside App Proxy, while enabling Global TUN automatically disarms redundant System Proxy to prevent double-proxy confusion.
 
 ## 5. Troubleshooting SOP
 
 1. **Always start with `bypax_doctor` and `bypax_status`**:
-   - Confirm `mode` (`live` vs `offline`), core installation/running state, and privileged service readiness.
+   - Confirm `controlMode` (`live` vs `offline`), primary core and optional Xray sidecar status (`xraySidecarInstalled`, `xraySidecarVersion`, `xraySidecarRunning`), and privileged service readiness.
 2. **Windows WinDivert blocked by Memory Integrity (HVCI)**:
    - If `bypax_doctor` reports `WinDivert64.sys` blocked by Windows Security / HVCI, inform the user and offer the immediate fallback: switch to Global TUN via `bypax_toggle_tun(enabled: true)`.
 3. **Missing WinDivert files (`-nodriver` package)**:
    - Instruct the user to run `.\scripts\fetch-windivert.ps1` or place verified `WinDivert.dll` and `WinDivert64.sys` into `runtime/windivert/`.
-4. **Unexpected routing or bypassed child processes**:
+4. **Missing optional Xray Outbound Plugin (`XRAY_NOT_INSTALLED`)**:
+   - When selecting or testing `VLESS + XHTTP / SplitHTTP`, dynamic `ECH`, post-quantum VLESS encryption, or mixed-core chains returns `XRAY_NOT_INSTALLED`, check `xraySidecarInstalled` via `bypax_status` and instruct the user to install the official verified plugin in **Core -> Xray Outbound Plugin** (or switch to a native node via `bypax_select_node`).
+5. **Unexpected routing or bypassed child processes**:
    - Inspect live attribution via `bypax_list_connections` (filter by `process`) and recent warnings via `bypax_get_logs(min_level: "WARN")`.
    - Run `bypax_app_test_rule` and `bypax_test_route` to detect higher-priority rule shadowing.
    - On macOS, child processes spawned outside `.app` bundles (such as `/opt/homebrew/bin/node`) can be included by adding their path prefix to `path_prefixes` or `process_names`.
-5. **Service & legacy driver cleanup from terminal**:
+6. **Service & legacy driver cleanup from terminal**:
    - On Windows, Bypax uses a GUI-bound ephemeral UAC helper (`bypax-service.exe worker-run`, `elevated_worker`, strictly bound to the GUI PID via Win32 `WaitForSingleObject` for 0ms teardown on exit/crash) with zero Windows SCM background service. Run `bypax-cli service cleanup` (or `bypax-cli doctor`) to detect and remove any legacy background services or stale WinDivert locks.
    - On macOS, use `bypax-cli service status`, `bypax-cli service install`, `bypax-cli service start`, `bypax-cli service stop`, or `bypax-cli service uninstall`.

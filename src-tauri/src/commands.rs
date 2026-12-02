@@ -1,4 +1,7 @@
-use crate::state::{AppState, CaptureModeResult, CliIntegrationInfo, PrivilegedServiceStatus};
+use crate::state::{
+    pick_fallback_main_node_id, AppState, CaptureModeResult, CliIntegrationInfo,
+    ConnectProxyResult, PrivilegedServiceStatus,
+};
 use crate::tray;
 use bypax_appproxy::{
     detect_external_children as detect_ext_children_impl, detect_preset_statuses,
@@ -9,20 +12,22 @@ use bypax_appproxy::{
 use bypax_core::compiler::{chain_outbound_tag, SingBox114Compiler};
 use bypax_core::control::ControlClient;
 use bypax_core::core_manager::{CoreDownloadProgressEvent, CoreUpdateCheckReport};
+use bypax_core::exit_ip::{test_exit_ip_provider_direct, ExitIpProbeConfig};
 use bypax_core::model::{
     AppProxyRule, AppSettings, CaptureMode, CompileOutput, ConnectionHistoryRecord, ConnectionItem,
-    CoreInfo, ExitIpReport, InboundPort, LatencyResult, LogEntry, NodeIR, PlatformTrafficStat,
-    PreflightReport, ProxyChain, RouteMode, RouteRegressionCase, RouteRegressionRunReport,
-    RouteTestResult, RulePresetSpec, SimpleRoutingRule, SubscriptionCommitResult,
-    SubscriptionGroup, SubscriptionRefreshPreview, SubscriptionUndoInfo, SubscriptionUndoResult,
-    TrafficSample,
+    CoreInfo, ExitIpInfo, ExitIpReport, InboundPort, LatencyResult, LogEntry, NodeIR,
+    PlatformTrafficStat, PreflightReport, ProxyChain, RouteMode, RouteRegressionCase,
+    RouteRegressionRunReport, RouteTestResult, RulePresetSpec, SimpleRoutingRule,
+    SubscriptionCommitResult, SubscriptionGroup, SubscriptionRefreshPreview, SubscriptionUndoInfo,
+    SubscriptionUndoResult, TrafficSample, XraySidecarInfo,
 };
 use bypax_core::parser::{parse_payload, ImportSummary};
 use bypax_core::route_eval::evaluate_route_target;
 use bypax_core::rule_cache::RuleSetStatus;
 use bypax_core::storage::{classify_platform, extract_host, rule_preset_catalog};
 use bypax_core::tester::{
-    batch_real_delay_with_progress, probe_exit_ip_for_target, test_proxy_chain_real_delay,
+    batch_real_delay_ext, probe_exit_ip_for_target, probe_single_target_exit_ip,
+    test_proxy_chain_real_delay_ext, BatchTestOptions,
 };
 use bypax_core::updater::{
     check_for_app_update, download_and_stage_update, fetch_text_via_channels,
@@ -46,6 +51,7 @@ pub struct BootstrapPayload {
     pub platform: String,
     pub capture_mode: CaptureMode,
     pub core_info: CoreInfo,
+    pub xray_info: XraySidecarInfo,
     pub settings: AppSettings,
     pub nodes: Vec<NodeIR>,
     pub chains: Vec<ProxyChain>,
@@ -308,6 +314,7 @@ pub async fn get_bootstrap_state(state: State<'_, AppState>) -> Result<Bootstrap
         platform: state.platform_name().to_string(),
         capture_mode: state.current_capture_mode(),
         core_info: state.build_core_info(),
+        xray_info: state.build_xray_info(),
         settings,
         nodes,
         chains,
@@ -356,7 +363,8 @@ pub async fn import_nodes(
         let mut settings = store.load_settings().map_err(|e| e.to_string())?;
         auto_start_core = settings.auto_start_core;
         if settings.main_node_id.is_none() {
-            settings.main_node_id = Some(summary.nodes[0].id.clone());
+            settings.main_node_id =
+                pick_fallback_main_node_id(&summary.nodes, state.xray_manager.is_installed());
             store.save_settings(&settings).map_err(|e| e.to_string())?;
         }
     }
@@ -436,8 +444,10 @@ pub async fn import_subscription(
         let mut settings = store.load_settings().map_err(|e| e.to_string())?;
         let auto_start = settings.auto_start_core;
         if settings.main_node_id.is_none() {
-            if let Some(first) = saved_nodes.first() {
-                settings.main_node_id = Some(first.id.clone());
+            if let Some(first_id) =
+                pick_fallback_main_node_id(&saved_nodes, state.xray_manager.is_installed())
+            {
+                settings.main_node_id = Some(first_id);
                 store.save_settings(&settings).map_err(|e| e.to_string())?;
             }
         }
@@ -836,7 +846,8 @@ pub async fn delete_subscription(
             let mut settings = store.load_settings().map_err(|e| e.to_string())?;
             if let Some(ref mid) = settings.main_node_id {
                 if !mid.starts_with("chain:") && !remaining.iter().any(|n| n.id == *mid) {
-                    settings.main_node_id = remaining.first().map(|n| n.id.clone());
+                    settings.main_node_id =
+                        pick_fallback_main_node_id(&remaining, state.xray_manager.is_installed());
                     store.save_settings(&settings).map_err(|e| e.to_string())?;
                 }
             }
@@ -991,10 +1002,9 @@ pub async fn delete_node(
         let ok = store.delete_node(&id).map_err(|e| e.to_string())?;
         let mut settings = store.load_settings().map_err(|e| e.to_string())?;
         if settings.main_node_id.as_deref() == Some(id.as_str()) {
-            settings.main_node_id = store
-                .list_nodes()
-                .ok()
-                .and_then(|list| list.first().map(|n| n.id.clone()));
+            settings.main_node_id = store.list_nodes().ok().and_then(|list| {
+                pick_fallback_main_node_id(&list, state.xray_manager.is_installed())
+            });
             store.save_settings(&settings).map_err(|e| e.to_string())?;
         }
         ok
@@ -1010,18 +1020,23 @@ pub async fn select_main_node(
     state: State<'_, AppState>,
     id: String,
 ) -> Result<SelectNodeResult, String> {
-    let control_port = {
+    let running = state.is_core_running();
+    if running && state.target_requires_xray(&id)? && !state.xray_manager.is_installed() {
+        return Err("XRAY_NOT_INSTALLED".to_string());
+    }
+
+    let (control_port, prev_main_node_id) = {
         let store = state
             .store
             .lock()
             .map_err(|_| "store lock poisoned".to_string())?;
         let mut settings = store.load_settings().map_err(|e| e.to_string())?;
+        let prev = settings.main_node_id.clone();
         settings.main_node_id = Some(id.clone());
         store.save_settings(&settings).map_err(|e| e.to_string())?;
-        settings.control_port
+        (settings.control_port, prev)
     };
 
-    let running = state.is_core_running();
     let mut hot_switched = false;
     let selector_tag = id
         .strip_prefix("chain:")
@@ -1038,7 +1053,15 @@ pub async fn select_main_node(
             }
         }
         if !hot_switched {
-            let _ = state.reload_core_if_running_async().await;
+            if let Err(err) = state.reload_core_if_running_async().await {
+                if let Ok(store) = state.store.lock() {
+                    if let Ok(mut settings) = store.load_settings() {
+                        settings.main_node_id = prev_main_node_id;
+                        let _ = store.save_settings(&settings);
+                    }
+                }
+                return Err(err);
+            }
             state.push_log(
                 "INFO",
                 format!("reload: switched main-exit -> {} via preflight reload", id),
@@ -1133,7 +1156,8 @@ pub async fn toggle_tun(
         CaptureMode::Off
     };
     let result = state.apply_capture_mode(target_mode).await?;
-    tray::update_tray_icon_state(&app, state.is_core_running(), false);
+    let active = result.core_info.netguard_armed || result.capture_mode != CaptureMode::Off;
+    tray::update_tray_icon_state(&app, active, false);
     notify_sync(&app);
     Ok(result.compiled)
 }
@@ -1145,7 +1169,8 @@ pub async fn set_capture_mode(
     mode: CaptureMode,
 ) -> Result<CaptureModeResult, String> {
     let result = state.apply_capture_mode(mode).await?;
-    tray::update_tray_icon_state(&app, state.is_core_running(), false);
+    let active = result.core_info.netguard_armed || result.capture_mode != CaptureMode::Off;
+    tray::update_tray_icon_state(&app, active, false);
     notify_sync(&app);
     Ok(result)
 }
@@ -2084,13 +2109,17 @@ pub fn run_preflight_check(
         }
         None => return Err("CORE_NOT_INSTALLED".to_string()),
     };
-    let report = SingBox114Compiler::preflight_check(&bin, &compiled.config)
-        .map_err(|e| e.to_string())?;
+    let report = if simulate_bad {
+        SingBox114Compiler::preflight_check(&bin, &compiled.config).map_err(|e| e.to_string())?
+    } else {
+        state.run_dual_preflight(&bin, &compiled)?
+    };
     state.push_log(
         if report.ok { "INFO" } else { "ERROR" },
         format!(
-            "preflight check -c -> exit {} (warnings={})",
+            "preflight check -> exit {} (xray={}, warnings={})",
             report.exit_code,
+            compiled.xray_config.is_some(),
             report.deprecated_warnings.len()
         ),
     );
@@ -2103,7 +2132,8 @@ pub async fn start_core(
     state: State<'_, AppState>,
 ) -> Result<(CoreInfo, PreflightReport), String> {
     let (info, report) = state.start_core_flow().await?;
-    tray::update_tray_icon_state(&app, info.running, !report.ok);
+    let active = info.netguard_armed || state.current_capture_mode() != CaptureMode::Off;
+    tray::update_tray_icon_state(&app, active, !report.ok);
     notify_sync(&app);
     Ok((info, report))
 }
@@ -2113,6 +2143,29 @@ pub async fn stop_core(app: AppHandle, state: State<'_, AppState>) -> Result<Cor
     let info = state.stop_core_flow().await?;
     let active = info.netguard_armed || state.current_capture_mode() != CaptureMode::Off;
     tray::update_tray_icon_state(&app, active, false);
+    notify_sync(&app);
+    Ok(info)
+}
+
+#[tauri::command]
+pub async fn connect_proxy(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<ConnectProxyResult, String> {
+    let result = state.connect_proxy_flow().await?;
+    let active = result.core_info.netguard_armed || result.capture_mode != CaptureMode::Off;
+    tray::update_tray_icon_state(&app, active, !result.preflight.ok);
+    notify_sync(&app);
+    Ok(result)
+}
+
+#[tauri::command]
+pub async fn disconnect_proxy(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<CoreInfo, String> {
+    let info = state.disconnect_proxy_flow().await?;
+    tray::update_tray_icon_state(&app, false, false);
     notify_sync(&app);
     Ok(info)
 }
@@ -2288,6 +2341,196 @@ pub async fn import_core_binary(
     );
     notify_sync(&app);
     Ok(state.build_core_info())
+}
+
+async fn commit_xray_and_resume_if_active(
+    app: &AppHandle,
+    state: &AppState,
+    staged_candidate: &PathBuf,
+    emit_progress: bool,
+) -> Result<(String, String, bool), String> {
+    let was_xray_running = state.is_xray_running();
+    let was_core_running = state.is_core_running();
+
+    if was_xray_running {
+        if emit_progress {
+            let _ = app.emit(
+                "bypax-xray-download-progress",
+                CoreDownloadProgressEvent {
+                    phase: "restarting".to_string(),
+                    downloaded_bytes: 0,
+                    total_bytes: None,
+                    percent: Some(100),
+                    via: None,
+                    target_version: None,
+                },
+            );
+        }
+        if let Ok(mut xr) = state.xray_supervisor.lock() {
+            xr.stop();
+        }
+        tokio::time::sleep(Duration::from_millis(120)).await;
+    }
+
+    let (ver, sha) = match state.xray_manager.commit_staged_binary(staged_candidate) {
+        Ok(pair) => pair,
+        Err(e) => {
+            let _ = std::fs::remove_file(staged_candidate);
+            if was_xray_running && was_core_running {
+                let _ = state.reload_core_if_running_async().await;
+            }
+            return Err(e.to_string());
+        }
+    };
+
+    if was_xray_running && was_core_running {
+        let restart_ok = state
+            .reload_core_if_running_async()
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|r| r.ok);
+        if !restart_ok {
+            let rolled_back = state.xray_manager.rollback_binary().unwrap_or(false);
+            if rolled_back {
+                let _ = state.reload_core_if_running_async().await;
+            }
+            return Err(format!(
+                "New xray {} failed preflight/startup and was rolled back to the previous working binary",
+                ver
+            ));
+        }
+    }
+
+    if emit_progress {
+        let _ = app.emit(
+            "bypax-xray-download-progress",
+            CoreDownloadProgressEvent {
+                phase: "done".to_string(),
+                downloaded_bytes: 0,
+                total_bytes: None,
+                percent: Some(100),
+                via: None,
+                target_version: Some(ver.clone()),
+            },
+        );
+    }
+
+    Ok((ver, sha, was_xray_running && was_core_running))
+}
+
+#[tauri::command]
+pub async fn check_xray_update(
+    state: State<'_, AppState>,
+) -> Result<CoreUpdateCheckReport, String> {
+    let proxy_port = state.active_local_proxy_port();
+    let report = state
+        .xray_manager
+        .check_for_xray_update(proxy_port)
+        .await
+        .map_err(|e| e.to_string())?;
+    state.push_log(
+        "INFO",
+        format!(
+            "xray-manager: checked latest Xray-core -> {} (installed={}, via {})",
+            report.latest_tag,
+            report.installed_version.as_deref().unwrap_or("none"),
+            report.checked_via
+        ),
+    );
+    Ok(report)
+}
+
+#[tauri::command]
+pub async fn download_official_xray(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<XraySidecarInfo, String> {
+    state.push_log(
+        "INFO",
+        "xray-manager: downloading official XTLS/Xray-core release...",
+    );
+    let proxy_port = state.active_local_proxy_port();
+    let emit_handle = app.clone();
+    let (candidate, _staged_ver, via) = state
+        .xray_manager
+        .stage_official_xray(proxy_port, None, move |ev| {
+            let _ = emit_handle.emit("bypax-xray-download-progress", ev);
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let (ver, sha, restarted) =
+        commit_xray_and_resume_if_active(&app, &state, &candidate, true).await?;
+    state.push_log(
+        "INFO",
+        format!(
+            "xray-manager: installed {} via {} (sha256: {}..., restarted={})",
+            ver,
+            via,
+            &sha[..12.min(sha.len())],
+            restarted
+        ),
+    );
+    notify_sync(&app);
+    Ok(state.build_xray_info())
+}
+
+#[tauri::command]
+pub async fn import_xray_binary(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    path: String,
+) -> Result<XraySidecarInfo, String> {
+    let (candidate, _staged_ver) = state
+        .xray_manager
+        .stage_local_binary(&PathBuf::from(&path), None)
+        .map_err(|e| e.to_string())?;
+    let (ver, _sha, restarted) =
+        commit_xray_and_resume_if_active(&app, &state, &candidate, false).await?;
+    state.push_log(
+        "INFO",
+        format!(
+            "xray-manager: imported local xray binary {} (restarted={})",
+            ver, restarted
+        ),
+    );
+    notify_sync(&app);
+    Ok(state.build_xray_info())
+}
+
+#[tauri::command]
+pub async fn uninstall_xray_binary(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<XraySidecarInfo, String> {
+    if state.is_core_running() {
+        let active_needs_xray = state.is_xray_running()
+            || state
+                .compile_current()
+                .map(|c| c.xray_required)
+                .unwrap_or(false);
+        if active_needs_xray {
+            return Err(
+                "XRAY_IN_USE: Cannot uninstall the Xray plugin while the active running configuration requires Xray. Switch to a native node or stop the proxy first."
+                    .to_string(),
+            );
+        }
+    }
+
+    if let Ok(mut xr) = state.xray_supervisor.lock() {
+        xr.stop();
+    }
+    let removed = state
+        .xray_manager
+        .uninstall_binary()
+        .map_err(|e| e.to_string())?;
+    state.push_log(
+        "INFO",
+        format!("xray-manager: uninstalled xray binary (removed={})", removed),
+    );
+    notify_sync(&app);
+    Ok(state.build_xray_info())
 }
 
 #[tauri::command]
@@ -2691,10 +2934,9 @@ pub async fn delete_proxy_chain(
         store.delete_proxy_chain(&id).map_err(|e| e.to_string())?;
         let mut settings = store.load_settings().map_err(|e| e.to_string())?;
         if settings.main_node_id.as_deref() == Some(target_ref.as_str()) {
-            settings.main_node_id = store
-                .list_nodes()
-                .ok()
-                .and_then(|list| list.first().map(|n| n.id.clone()));
+            settings.main_node_id = store.list_nodes().ok().and_then(|list| {
+                pick_fallback_main_node_id(&list, state.xray_manager.is_installed())
+            });
             store.save_settings(&settings).map_err(|e| e.to_string())?;
         }
         store.list_proxy_chains().map_err(|e| e.to_string())?
@@ -2707,6 +2949,15 @@ pub async fn delete_proxy_chain(
     Ok(ChainMutationResult { chains, compiled })
 }
 
+fn scrub_secret(msg: String, secret: Option<&str>) -> String {
+    if let Some(s) = secret.map(str::trim).filter(|s| s.len() >= 4) {
+        if msg.contains(s) {
+            return msg.replace(s, "<redacted>");
+        }
+    }
+    msg
+}
+
 #[tauri::command]
 pub async fn test_proxy_chain_delay(
     app: AppHandle,
@@ -2714,7 +2965,8 @@ pub async fn test_proxy_chain_delay(
     chain_id: String,
 ) -> Result<LatencyResult, String> {
     let bin = state.require_core_binary()?;
-    let (chain, all_nodes, test_url, local_dns, strip_handshake) = {
+    let xray_path = state.xray_manager.resolve_binary_path();
+    let (chain, all_nodes, settings) = {
         let store = state
             .store
             .lock()
@@ -2726,26 +2978,29 @@ pub async fn test_proxy_chain_delay(
             .find(|c| c.id == chain_id)
             .ok_or_else(|| format!("Proxy chain '{}' not found", chain_id))?;
         let all = store.list_nodes().map_err(|e| e.to_string())?;
-        (
-            found,
-            all,
-            settings.latency_test_url,
-            settings.dns_local_server,
-            settings.latency_strip_handshake,
-        )
+        (found, all, settings)
     };
 
-    let result = test_proxy_chain_real_delay(
+    let exit_ip_cfg = ExitIpProbeConfig::from_settings(&settings);
+    let opts = BatchTestOptions {
+        xray_path: xray_path.as_deref(),
+        exit_ip_cfg: exit_ip_cfg.as_ref(),
+        local_dns_server: Some(&settings.dns_local_server),
+        dns_strategy: Some(&settings.dns_strategy),
+        strip_handshake: settings.latency_strip_handshake,
+        timeout_ms: 5500,
+        concurrency: 1,
+    };
+
+    let result = test_proxy_chain_real_delay_ext(
         &bin,
         &chain,
         &all_nodes,
-        &test_url,
-        5500,
-        Some(&local_dns),
-        strip_handshake,
+        &settings.latency_test_url,
+        &opts,
     )
     .await
-    .map_err(|e| e.to_string())?;
+    .map_err(|e| scrub_secret(e.to_string(), settings.exit_ip_custom_auth.as_deref()))?;
 
     if let Ok(store) = state.store.lock() {
         let _ = store.record_latency_result(&result);
@@ -2753,9 +3008,14 @@ pub async fn test_proxy_chain_delay(
     state.push_log(
         "INFO",
         format!(
-            "tester: chain '{}' real-delay -> {}ms",
+            "tester: chain '{}' real-delay -> {}ms (exit_ip={})",
             chain.name,
-            result.delay_ms.unwrap_or(-1)
+            result.delay_ms.unwrap_or(-1),
+            result
+                .exit_ip
+                .as_ref()
+                .and_then(|e| e.country_code.as_deref())
+                .unwrap_or("-")
         ),
     );
     notify_sync(&app);
@@ -2831,8 +3091,8 @@ pub async fn run_batch_real_delay(
     state: State<'_, AppState>,
     node_ids: Vec<String>,
 ) -> Result<Vec<LatencyResult>, String> {
-    let bin = state.require_core_binary()?;
-    let (targets, all_nodes, test_url, local_dns, strip_handshake) = {
+    let xray_path = state.xray_manager.resolve_binary_path();
+    let (targets, all_nodes, settings) = {
         let store = state
             .store
             .lock()
@@ -2847,30 +3107,44 @@ pub async fn run_batch_real_delay(
                 .cloned()
                 .collect()
         };
-        (
-            list,
-            all,
-            settings.latency_test_url,
-            settings.dns_local_server,
-            settings.latency_strip_handshake,
-        )
+        (list, all, settings)
     };
+    let needs_singbox = targets
+        .iter()
+        .any(|n| !n.requires_xray_sidecar() || n.detour.is_some());
+    let bin = if needs_singbox {
+        state.require_core_binary()?
+    } else {
+        state
+            .core_manager
+            .resolve_binary_path()
+            .unwrap_or_else(|| state.core_manager.binary_path())
+    };
+
+    let exit_ip_cfg = ExitIpProbeConfig::from_settings(&settings);
+    let opts = BatchTestOptions {
+        xray_path: xray_path.as_deref(),
+        exit_ip_cfg: exit_ip_cfg.as_ref(),
+        local_dns_server: Some(&settings.dns_local_server),
+        dns_strategy: Some(&settings.dns_strategy),
+        strip_handshake: settings.latency_strip_handshake,
+        timeout_ms: 4500,
+        concurrency: 12,
+    };
+
     let emit_handle = app.clone();
-    let results = batch_real_delay_with_progress(
+    let results = batch_real_delay_ext(
         &bin,
         &targets,
         &all_nodes,
-        &test_url,
-        4500,
-        12,
-        Some(&local_dns),
-        strip_handshake,
+        &settings.latency_test_url,
+        &opts,
         move |ev| {
             let _ = emit_handle.emit("bypax-latency-progress", ev);
         },
     )
     .await
-    .map_err(|e| e.to_string())?;
+    .map_err(|e| scrub_secret(e.to_string(), settings.exit_ip_custom_auth.as_deref()))?;
 
     if let Ok(store) = state.store.lock() {
         for r in &results {
@@ -2880,12 +3154,133 @@ pub async fn run_batch_real_delay(
     state.push_log(
         "INFO",
         format!(
-            "tester: real-delay finished ({} nodes, strip_handshake={})",
+            "tester: real-delay finished ({} nodes, strip_handshake={}, exit_ip={})",
             results.len(),
-            strip_handshake
+            settings.latency_strip_handshake,
+            settings.exit_ip_check_enabled
         ),
     );
     Ok(results)
+}
+
+#[tauri::command]
+pub async fn probe_single_exit_ip(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    target_id: String,
+) -> Result<ExitIpInfo, String> {
+    let xray_path = state.xray_manager.resolve_binary_path();
+    let sing_box_path = state
+        .core_manager
+        .resolve_binary_path()
+        .unwrap_or_else(|| state.core_manager.binary_path());
+    let (settings, all_nodes, all_chains) = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| "store lock poisoned".to_string())?;
+        (
+            store.load_settings().map_err(|e| e.to_string())?,
+            store.list_nodes().map_err(|e| e.to_string())?,
+            store.list_proxy_chains().map_err(|e| e.to_string())?,
+        )
+    };
+
+    let exit_ip_cfg = ExitIpProbeConfig::from_settings(&settings).unwrap_or_else(|| {
+        ExitIpProbeConfig {
+            provider: settings.exit_ip_provider.clone(),
+            custom_url: settings.exit_ip_custom_url.clone(),
+            custom_auth: settings.exit_ip_custom_auth.clone(),
+        }
+    });
+
+    let info = probe_single_target_exit_ip(
+        &sing_box_path,
+        xray_path.as_deref(),
+        &target_id,
+        &all_nodes,
+        &all_chains,
+        &exit_ip_cfg,
+        Some(&settings.dns_local_server),
+        Some(&settings.dns_strategy),
+    )
+    .await
+    .map_err(|e| {
+        let msg = scrub_secret(e.to_string(), settings.exit_ip_custom_auth.as_deref());
+        if !sing_box_path.is_file() && msg.contains("sing-box binary not found") {
+            "CORE_NOT_INSTALLED".to_string()
+        } else {
+            msg
+        }
+    })?;
+
+    {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| "store lock poisoned".to_string())?;
+        if let Some(chain_id) = target_id.strip_prefix("chain:") {
+            store
+                .update_chain_latency_and_exit_ip(chain_id, None, Some(&info))
+                .map_err(|e| e.to_string())?;
+        } else {
+            let clean_id = target_id.strip_prefix("node:").unwrap_or(&target_id);
+            store
+                .update_node_latency_and_exit_ip(clean_id, None, Some(&info))
+                .map_err(|e| e.to_string())?;
+        }
+    }
+
+    state.push_log(
+        "INFO",
+        format!(
+            "exit-ip: probed [{}] -> {} ({}, via {})",
+            target_id,
+            info.ip,
+            info.country_code.as_deref().unwrap_or("-"),
+            info.provider
+        ),
+    );
+    notify_sync(&app);
+    Ok(info)
+}
+
+#[tauri::command]
+pub async fn test_exit_ip_provider(
+    state: State<'_, AppState>,
+    provider: String,
+    custom_url: Option<String>,
+    custom_auth: Option<String>,
+) -> Result<ExitIpInfo, String> {
+    let cfg = ExitIpProbeConfig {
+        provider: provider.clone(),
+        custom_url,
+        custom_auth: custom_auth.clone(),
+    };
+    let proxy_port = state.active_local_proxy_port();
+    let res = test_exit_ip_provider_direct(&cfg, proxy_port).await;
+    match res {
+        Ok(info) => {
+            state.push_log(
+                "INFO",
+                format!(
+                    "exit-ip: provider '{}' test succeeded -> {} ({})",
+                    info.provider,
+                    info.ip,
+                    info.country_code.as_deref().unwrap_or("-")
+                ),
+            );
+            Ok(info)
+        }
+        Err(err) => {
+            let safe_err = scrub_secret(err.to_string(), custom_auth.as_deref());
+            state.push_log(
+                "WARN",
+                format!("exit-ip: provider '{}' test failed ({})", provider, safe_err),
+            );
+            Err(safe_err)
+        }
+    }
 }
 
 #[tauri::command]

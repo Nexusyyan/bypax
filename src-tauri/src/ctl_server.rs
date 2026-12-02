@@ -3,9 +3,11 @@ use crate::tray;
 use bypax_appproxy::{AppRuleTestQuery, ProcessTracker, RuleEngine};
 use bypax_core::compiler::chain_outbound_tag;
 use bypax_core::control::ControlClient;
+use bypax_core::exit_ip::ExitIpProbeConfig;
 use bypax_core::model::{AppProxyRule, CaptureMode, NodeIR, RouteMode};
 use bypax_core::route_eval::evaluate_route_target;
-use bypax_core::tester::batch_real_delay_with_progress;
+use bypax_core::storage::redact_settings_for_cli;
+use bypax_core::tester::{batch_real_delay_ext, BatchTestOptions};
 use bypax_core::updater::{fetch_text_via_channels, CURRENT_APP_VERSION};
 use bypax_ipc::{
     default_ctl_endpoint, CtlEnvelope, CtlHandler, CtlIpcServer, CtlRequest, CtlResponse,
@@ -96,7 +98,7 @@ async fn dispatch_ctl_request(
 ) -> Result<(Value, bool), String> {
     match req {
         CtlRequest::Status => {
-            let (settings, node_count, rule_count, app_rules) = {
+            let (raw_settings, node_count, rule_count, app_rules) = {
                 let store = state
                     .store
                     .lock()
@@ -108,7 +110,9 @@ async fn dispatch_ctl_request(
                     store.list_app_proxy_rules().map_err(|e| e.to_string())?,
                 )
             };
+            let settings = redact_settings_for_cli(&raw_settings);
             let core_info = state.build_core_info();
+            let xray_info = state.build_xray_info();
             let service_status = state.query_service_status().await;
             let app_proxy_status = state.query_app_proxy_status().await;
             let capture_mode = state.current_capture_mode();
@@ -132,6 +136,9 @@ async fn dispatch_ctl_request(
                     "coreInstalled": core_info.installed,
                     "coreVersion": core_info.version,
                     "coreRunning": core_info.running,
+                    "xraySidecarInstalled": xray_info.installed,
+                    "xraySidecarVersion": xray_info.version,
+                    "xraySidecarRunning": xray_info.running,
                     "appProxyRunning": app_proxy_status.as_ref().map(|s| s.running).unwrap_or(false),
                     "serviceStatus": service_status,
                     "nodeCount": node_count,
@@ -318,7 +325,15 @@ async fn dispatch_ctl_request(
         }
 
         CtlRequest::SelectNode { node_id } => {
-            let (control_port, remark, selector_tag) = {
+            let running = state.is_core_running();
+            if running
+                && state.target_requires_xray(&node_id)?
+                && !state.xray_manager.is_installed()
+            {
+                return Err("XRAY_NOT_INSTALLED".to_string());
+            }
+
+            let (control_port, prev_main_node_id, remark, selector_tag) = {
                 let store = state
                     .store
                     .lock()
@@ -339,20 +354,29 @@ async fn dispatch_ctl_request(
                     (found.remark.clone(), node_id.clone())
                 };
                 let mut settings = store.load_settings().map_err(|e| e.to_string())?;
+                let prev = settings.main_node_id.clone();
                 settings.main_node_id = Some(node_id.clone());
                 store.save_settings(&settings).map_err(|e| e.to_string())?;
-                (settings.control_port, remark, selector_tag)
+                (settings.control_port, prev, remark, selector_tag)
             };
 
             let mut hot_switched = false;
-            if state.is_core_running() {
+            if running {
                 if let Ok(client) = ControlClient::new(control_port, &state.control_secret) {
                     if client.select_proxy("main-exit", &selector_tag).await.is_ok() {
                         hot_switched = true;
                     }
                 }
                 if !hot_switched {
-                    let _ = state.reload_core_if_running_async().await;
+                    if let Err(err) = state.reload_core_if_running_async().await {
+                        if let Ok(store) = state.store.lock() {
+                            if let Ok(mut settings) = store.load_settings() {
+                                settings.main_node_id = prev_main_node_id;
+                                let _ = store.save_settings(&settings);
+                            }
+                        }
+                        return Err(err);
+                    }
                 }
             }
             state.push_log(
@@ -375,7 +399,8 @@ async fn dispatch_ctl_request(
         }
 
         CtlRequest::TestLatency { node_ids, kind: _ } => {
-            let (targets, all_nodes, test_url, local_dns, strip_handshake) = {
+            let xray_path = state.xray_manager.resolve_binary_path();
+            let (targets, all_nodes, settings) = {
                 let store = state
                     .store
                     .lock()
@@ -390,26 +415,39 @@ async fn dispatch_ctl_request(
                         .cloned()
                         .collect()
                 };
-                (
-                    list,
-                    all,
-                    settings.latency_test_url,
-                    settings.dns_local_server,
-                    settings.latency_strip_handshake,
-                )
+                (list, all, settings)
+            };
+
+            let needs_singbox = targets
+                .iter()
+                .any(|n| !n.requires_xray_sidecar() || n.detour.is_some());
+            let bin = if needs_singbox {
+                state.require_core_binary()?
+            } else {
+                state
+                    .core_manager
+                    .resolve_binary_path()
+                    .unwrap_or_else(|| state.core_manager.binary_path())
+            };
+
+            let exit_ip_cfg = ExitIpProbeConfig::from_settings(&settings);
+            let opts = BatchTestOptions {
+                xray_path: xray_path.as_deref(),
+                exit_ip_cfg: exit_ip_cfg.as_ref(),
+                local_dns_server: Some(&settings.dns_local_server),
+                dns_strategy: Some(&settings.dns_strategy),
+                strip_handshake: settings.latency_strip_handshake,
+                timeout_ms: 4500,
+                concurrency: 12,
             };
 
             let emit_handle = app.clone();
-            let bin = state.require_core_binary()?;
-            let results = batch_real_delay_with_progress(
+            let results = batch_real_delay_ext(
                 &bin,
                 &targets,
                 &all_nodes,
-                &test_url,
-                4500,
-                12,
-                Some(&local_dns),
-                strip_handshake,
+                &settings.latency_test_url,
+                &opts,
                 move |ev| {
                     let _ = emit_handle.emit("bypax-latency-progress", ev);
                 },
@@ -662,6 +700,7 @@ async fn dispatch_ctl_request(
                 )
             };
             let core_info = state.build_core_info();
+            let xray_info = state.build_xray_info();
             let service_status = state.query_service_status().await;
             let driver = state
                 .probe_windivert_with_service(None, service_status.connected)
@@ -684,6 +723,10 @@ async fn dispatch_ctl_request(
                         "walEnabled": true
                     },
                     "core": core_info,
+                    "xraySidecarInstalled": xray_info.installed,
+                    "xraySidecarVersion": xray_info.version,
+                    "xraySidecarRunning": xray_info.running,
+                    "xray": xray_info,
                     "service": service_status,
                     "driver": driver,
                     "netguard": {
