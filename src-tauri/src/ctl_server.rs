@@ -947,8 +947,11 @@ async fn dispatch_ctl_request(
             payload,
             group_name,
         } => {
-            let summary = parse_payload(&payload, group_name.as_deref().unwrap_or("Manual"))
-                .map_err(|e| e.to_string())?;
+            let summary = bypax_core::parser::parse_payload(
+                &payload,
+                group_name.as_deref().unwrap_or("Manual"),
+            )
+            .map_err(|e| e.to_string())?;
             if !summary.nodes.is_empty() {
                 let mut store = state
                     .store

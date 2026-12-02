@@ -258,7 +258,8 @@ impl AgentClient {
                 payload,
                 group_name,
             } => {
-                let summary = parse_payload(&payload, group_name.as_deref().unwrap_or("Manual"))?;
+                let summary =
+                    bypax_core::parser::parse_payload(&payload, group_name.as_deref().unwrap_or("Manual"))?;
                 if !summary.nodes.is_empty() {
                     let mut store = self.open_store()?;
                     store.upsert_nodes(&summary.nodes)?;

@@ -868,6 +868,7 @@ async fn test_real_singbox_multiport_hotswitch_and_bad_config_rollback() {
         target: "n-hy2".to_string(),
         enabled: true,
         allow_lan: false,
+        ..Default::default()
     }];
 
     let tmp = tempfile::tempdir().expect("tempdir");
