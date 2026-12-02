@@ -1112,6 +1112,39 @@ pub async fn probe_chain_exit_ip(
     result
 }
 
+fn build_local_port_proxy_url(
+    port: u16,
+    port_cfg: Option<&InboundPort>,
+    default_port_auth: Option<(&str, &str)>,
+) -> Result<String> {
+    let proto = port_cfg
+        .map(|p| p.protocol.trim().to_ascii_lowercase())
+        .unwrap_or_else(|| "mixed".to_string());
+    let scheme = if proto == "http" { "http" } else { "socks5h" };
+    let mut url = url::Url::parse(&format!("{}://127.0.0.1:{}", scheme, port))
+        .map_err(|e| anyhow!("invalid local proxy URL: {}", e))?;
+
+    let explicit_user = port_cfg
+        .and_then(|p| p.username.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let explicit_pass = port_cfg
+        .and_then(|p| p.password.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let creds = match (explicit_user, explicit_pass) {
+        (Some(u), Some(p)) => Some((u, p)),
+        _ => default_port_auth.filter(|(u, p)| !u.is_empty() && !p.is_empty()),
+    };
+
+    if let Some((user, pass)) = creds {
+        let _ = url.set_username(user);
+        let _ = url.set_password(Some(pass));
+    }
+    Ok(url.to_string())
+}
+
 /// High-level exit IP probe dispatcher shared by Desktop (`src-tauri`) and Router (`bypax-router`).
 /// Supports:
 /// - `None` / `"active"` / `"main"`: active local mixed port if running, else isolated probe of main exit
@@ -1130,6 +1163,7 @@ pub async fn probe_exit_ip_for_target(
     chains: &[ProxyChain],
     groups: &[OutboundGroup],
     extra_ports: &[InboundPort],
+    default_port_auth: Option<(&str, &str)>,
     local_dns_server: Option<&str>,
     target: Option<&str>,
     preferred_provider: Option<&str>,
@@ -1160,12 +1194,16 @@ pub async fn probe_exit_ip_for_target(
                 port
             ));
         }
-        let label = extra_ports
-            .iter()
-            .find(|p| p.port == port)
+        let port_cfg = extra_ports.iter().find(|p| p.port == port);
+        let label = port_cfg
             .map(|p| format!(":{} {}", port, p.note))
             .unwrap_or_else(|| format!(":{}", port));
-        let proxy_url = format!("socks5h://127.0.0.1:{}", port);
+        let auth = if port == mixed_port && port_cfg.is_none() {
+            None
+        } else {
+            default_port_auth
+        };
+        let proxy_url = build_local_port_proxy_url(port, port_cfg, auth)?;
         return probe_exit_ip_over_proxy_url(
             Some(&proxy_url),
             effective,
@@ -1220,6 +1258,7 @@ pub async fn probe_exit_ip_for_target(
                 chains,
                 groups,
                 extra_ports,
+                default_port_auth,
                 local_dns_server,
                 Some(mid),
                 preferred_provider,
@@ -1403,5 +1442,37 @@ mod exit_ip_tests {
         assert_eq!(rep_cf.ip, "192.0.2.99");
         assert_eq!(rep_cf.country_code.as_deref(), Some("SG"));
         assert_eq!(rep_cf.provider, "cloudflare");
+    }
+
+    #[test]
+    fn builds_authenticated_local_port_proxy_urls() {
+        let mut port = InboundPort {
+            id: "in-7890".to_string(),
+            port: 7890,
+            note: "Lane".to_string(),
+            note_en: "Lane".to_string(),
+            target: "group:g1".to_string(),
+            enabled: true,
+            allow_lan: true,
+            listen_addr: None,
+            protocol: "mixed".to_string(),
+            username: None,
+            password: None,
+            bypass_route_mode: true,
+            export_to_clients: true,
+            machine_id: None,
+            lane: None,
+            managed_by: None,
+        };
+        let url = build_local_port_proxy_url(7890, Some(&port), Some(("alice", "p@ss:1")))
+            .expect("auth url");
+        assert_eq!(url, "socks5h://alice:p%40ss%3A1@127.0.0.1:7890");
+
+        port.protocol = "http".to_string();
+        port.username = Some("bob".to_string());
+        port.password = Some("sec".to_string());
+        let url2 = build_local_port_proxy_url(7890, Some(&port), Some(("alice", "ignored")))
+            .expect("explicit http auth url");
+        assert_eq!(url2, "http://bob:sec@127.0.0.1:7890/");
     }
 }
