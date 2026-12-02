@@ -27,6 +27,7 @@ import type {
   CoreInfo,
   CoreUpdateCheckReport,
   DriverProbeDto,
+  ExitIpReport,
   ExternalChildAlert,
   GatewayStatusDto,
   GeoSyncReport,
@@ -3281,6 +3282,145 @@ export const mockBackend = {
       kind: "real",
       delayMs: ms,
       error: ms < 0 ? "Hop unreachable" : null,
+    };
+  },
+
+  probeExitIp(target = "active", provider = "auto"): ExitIpReport {
+    ensureInit();
+    const regionMeta: Record<
+      string,
+      { ip: string; country: string; region: string; city: string; isp: string; asn: string; tz: string }
+    > = {
+      JP: {
+        ip: "203.0.113.21",
+        country: "Japan",
+        region: "Tokyo",
+        city: "Tokyo",
+        isp: "Tokyo Edge Transit",
+        asn: "AS64501",
+        tz: "Asia/Tokyo",
+      },
+      HK: {
+        ip: "203.0.113.85",
+        country: "Hong Kong",
+        region: "Hong Kong",
+        city: "Kowloon",
+        isp: "HK IPLC Backbone",
+        asn: "AS64502",
+        tz: "Asia/Hong_Kong",
+      },
+      US: {
+        ip: "198.51.100.44",
+        country: "United States",
+        region: "California",
+        city: "San Jose",
+        isp: "Pacific Residential Fiber",
+        asn: "AS64503",
+        tz: "America/Los_Angeles",
+      },
+      SG: {
+        ip: "198.51.100.65",
+        country: "Singapore",
+        region: "Central Singapore",
+        city: "Singapore",
+        isp: "Marina Cloud Transit",
+        asn: "AS64504",
+        tz: "Asia/Singapore",
+      },
+      DE: {
+        ip: "192.0.2.49",
+        country: "Germany",
+        region: "Hesse",
+        city: "Frankfurt",
+        isp: "Frankfurt Core Carrier",
+        asn: "AS64505",
+        tz: "Europe/Berlin",
+      },
+      UK: {
+        ip: "192.0.2.77",
+        country: "United Kingdom",
+        region: "England",
+        city: "London",
+        isp: "Thames Network Ltd",
+        asn: "AS64506",
+        tz: "Europe/London",
+      },
+    };
+
+    let targetLabel = `Main Exit (:${store.settings.mixedPort})`;
+    let regionCode = "JP";
+    const norm = (target || "active").trim();
+
+    if (norm === "direct") {
+      targetLabel = "Direct";
+      regionCode = "SG";
+    } else if (norm.startsWith("port:")) {
+      const pNum = Number.parseInt(norm.slice(5), 10);
+      const foundPort = store.extraPorts.find((p) => p.port === pNum);
+      targetLabel = foundPort ? `:${foundPort.port} ${foundPort.note}` : `:${pNum}`;
+      regionCode = "HK";
+    } else if (norm.startsWith("chain:")) {
+      const cid = norm.slice(6);
+      const chain = store.chains.find((c) => c.id === cid);
+      if (chain) {
+        targetLabel = chain.name;
+        const exitHop = store.nodes.find((n) => n.id === chain.hops[chain.hops.length - 1]);
+        if (exitHop?.region) regionCode = exitHop.region.toUpperCase();
+      }
+    } else if (norm.startsWith("group:")) {
+      const gid = norm.slice(6);
+      const grp = store.groups.find((g) => g.id === gid);
+      if (grp) {
+        targetLabel = grp.name;
+        if (grp.region) regionCode = grp.region.toUpperCase();
+      }
+    } else {
+      const lookupId =
+        norm === "active" || norm === "main"
+          ? store.settings.mainNodeId ?? store.nodes[0]?.id
+          : norm.replace(/^node:/, "");
+      if (lookupId?.startsWith("chain:")) {
+        const chain = store.chains.find((c) => c.id === lookupId.slice(6));
+        if (chain) {
+          targetLabel = chain.name;
+          const exitHop = store.nodes.find((n) => n.id === chain.hops[chain.hops.length - 1]);
+          if (exitHop?.region) regionCode = exitHop.region.toUpperCase();
+        }
+      } else {
+        const node = store.nodes.find((n) => n.id === lookupId) ?? store.nodes[0];
+        if (node) {
+          targetLabel = node.remark;
+          if (node.region) regionCode = node.region.toUpperCase();
+        }
+      }
+    }
+
+    const meta = regionMeta[regionCode] ?? regionMeta.JP;
+    const providerId = provider && provider !== "auto" ? provider : "ip.sb";
+    const providerUrlMap: Record<string, string> = {
+      "ip.sb": "https://ip.sb",
+      "ipwho.is": "https://ipwho.is",
+      "ipinfo.io": "https://ipinfo.io",
+      cloudflare: "https://cloudflare.com/cdn-cgi/trace",
+    };
+
+    return {
+      target: norm || "active",
+      targetLabel,
+      ip: meta.ip,
+      ipVersion: "IPv4",
+      country: meta.country,
+      countryCode: regionCode === "UK" ? "GB" : regionCode,
+      region: meta.region,
+      city: meta.city,
+      isp: meta.isp,
+      asn: meta.asn,
+      organization: meta.isp,
+      timezone: meta.tz,
+      provider: providerId,
+      providerUrl: providerUrlMap[providerId] ?? "https://ip.sb",
+      latencyMs: providerId === "cloudflare" ? 42 : 76,
+      checkedAt: new Date().toISOString(),
     };
   },
 

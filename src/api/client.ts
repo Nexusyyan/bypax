@@ -23,6 +23,8 @@ import type {
   CoreInfo,
   CoreUpdateCheckReport,
   DriverProbeDto,
+  ExitIpProviderId,
+  ExitIpReport,
   ExternalChildAlert,
   GatewayStatusDto,
   GeoSyncReport,
@@ -822,6 +824,23 @@ export const api = {
       await new Promise((r) => setTimeout(r, 220));
       return mockBackend.testProxyChainDelay(chainId);
     });
+  },
+
+  async probeExitIp(
+    target?: string | null,
+    provider?: ExitIpProviderId | string | null,
+  ): Promise<ExitIpReport> {
+    return invokeRpc<ExitIpReport>(
+      "probe_exit_ip",
+      {
+        target: target ?? null,
+        provider: provider && provider !== "auto" ? provider : null,
+      },
+      async () => {
+        await new Promise((r) => setTimeout(r, 240));
+        return mockBackend.probeExitIp(target ?? "active", provider ?? "auto");
+      },
+    );
   },
 
   async runBatchRealDelay(nodeIds: string[]): Promise<LatencyResult[]> {

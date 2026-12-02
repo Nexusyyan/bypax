@@ -1202,5 +1202,28 @@
     "portDeleted": "Gateway port deleted",
     "subUrlCopied": "Subscription URL copied to clipboard",
     "signedOut": "Signed out of router console"
+  },
+  "exitIp": {
+    "title": "Exit IP Check",
+    "subtitle": "Query real outbound IP & geolocation via public IP check websites",
+    "btnCheck": "Exit IP",
+    "btnCheckMain": "Check Exit IP",
+    "btnRecheck": "Re-check",
+    "btnCopyIp": "Copy IP",
+    "providerLabel": "IP Check Website",
+    "providerAuto": "Auto (ip.sb -> ipwho.is -> ipinfo -> CF)",
+    "checking": "Querying exit IP via IP check website...",
+    "failedTitle": "Exit IP query failed",
+    "retry": "Retry",
+    "fieldLocation": "Location",
+    "fieldIsp": "ISP",
+    "fieldAsn": "ASN",
+    "fieldOrg": "Organization",
+    "fieldTimezone": "Timezone",
+    "fieldSource": "Query Source",
+    "openSiteTitle": "Open in IP Check Website",
+    "openSiteHint": "Verify exit IP, WebRTC & risk score directly in your browser",
+    "targetActive": "Current Main Exit",
+    "targetDirect": "Direct (No Proxy)"
   }
 }

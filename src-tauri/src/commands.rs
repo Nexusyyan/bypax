@@ -11,16 +11,19 @@ use bypax_core::control::ControlClient;
 use bypax_core::core_manager::{CoreDownloadProgressEvent, CoreUpdateCheckReport};
 use bypax_core::model::{
     AppProxyRule, AppSettings, CaptureMode, CompileOutput, ConnectionHistoryRecord, ConnectionItem,
-    CoreInfo, InboundPort, LatencyResult, LogEntry, NodeIR, PlatformTrafficStat, PreflightReport,
-    ProxyChain, RouteMode, RouteRegressionCase, RouteRegressionRunReport, RouteTestResult,
-    RulePresetSpec, SimpleRoutingRule, SubscriptionCommitResult, SubscriptionGroup,
-    SubscriptionRefreshPreview, SubscriptionUndoInfo, SubscriptionUndoResult, TrafficSample,
+    CoreInfo, ExitIpReport, InboundPort, LatencyResult, LogEntry, NodeIR, PlatformTrafficStat,
+    PreflightReport, ProxyChain, RouteMode, RouteRegressionCase, RouteRegressionRunReport,
+    RouteTestResult, RulePresetSpec, SimpleRoutingRule, SubscriptionCommitResult,
+    SubscriptionGroup, SubscriptionRefreshPreview, SubscriptionUndoInfo, SubscriptionUndoResult,
+    TrafficSample,
 };
 use bypax_core::parser::{parse_payload, ImportSummary};
 use bypax_core::route_eval::evaluate_route_target;
 use bypax_core::rule_cache::RuleSetStatus;
 use bypax_core::storage::{classify_platform, extract_host, rule_preset_catalog};
-use bypax_core::tester::{batch_real_delay_with_progress, test_proxy_chain_real_delay};
+use bypax_core::tester::{
+    batch_real_delay_with_progress, probe_exit_ip_for_target, test_proxy_chain_real_delay,
+};
 use bypax_core::updater::{
     check_for_app_update, download_and_stage_update, fetch_text_via_channels,
     find_macos_app_bundle_root, is_macos_translocated_path, is_safe_release_url,
@@ -2757,6 +2760,58 @@ pub async fn test_proxy_chain_delay(
     );
     notify_sync(&app);
     Ok(result)
+}
+
+#[tauri::command]
+pub async fn probe_exit_ip(
+    state: State<'_, AppState>,
+    target: Option<String>,
+    provider: Option<String>,
+) -> Result<ExitIpReport, String> {
+    let core_running = state.build_core_info().running;
+    let bin = state.core_manager.resolve_binary_path();
+    let (settings, nodes, chains, groups, extra_ports) = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| "store lock poisoned".to_string())?;
+        (
+            store.load_settings().map_err(|e| e.to_string())?,
+            store.list_nodes().map_err(|e| e.to_string())?,
+            store.list_proxy_chains().map_err(|e| e.to_string())?,
+            store.list_groups().map_err(|e| e.to_string())?,
+            store.list_inbound_ports().map_err(|e| e.to_string())?,
+        )
+    };
+
+    let report = probe_exit_ip_for_target(
+        bin.as_deref(),
+        core_running,
+        settings.mixed_port,
+        settings.main_node_id.as_deref(),
+        &nodes,
+        &chains,
+        &groups,
+        &extra_ports,
+        Some(&settings.dns_local_server),
+        target.as_deref(),
+        provider.as_deref(),
+        6500,
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+
+    state.push_log(
+        "INFO",
+        format!(
+            "tester: exit-ip [{}] -> {} ({}) via {}",
+            report.target_label,
+            report.ip,
+            report.country_code.as_deref().unwrap_or("--"),
+            report.provider
+        ),
+    );
+    Ok(report)
 }
 
 #[tauri::command]

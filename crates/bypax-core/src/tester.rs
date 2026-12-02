@@ -4,7 +4,10 @@ use crate::compiler::{
     compile_wireguard_endpoint_with_overrides, validate_chain_hops,
 };
 use crate::control::ControlClient;
-use crate::model::{LatencyProgressEvent, LatencyResult, NodeIR, Protocol, ProxyChain};
+use crate::model::{
+    ExitIpReport, InboundPort, LatencyProgressEvent, LatencyResult, NodeIR, OutboundGroup,
+    Protocol, ProxyChain,
+};
 use crate::supervisor::spawn_managed_process;
 use anyhow::{anyhow, Result};
 use futures::stream::{self, StreamExt};
@@ -530,4 +533,875 @@ pub async fn test_proxy_chain_real_delay(
     guard.terminate();
     let _ = std::fs::remove_dir_all(&tmp_dir);
     Ok(result)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ExitIpProviderSpec {
+    id: &'static str,
+    endpoint: &'static str,
+    web_url: &'static str,
+    user_agent: &'static str,
+    accept: &'static str,
+}
+
+const BROWSER_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+const EXIT_IP_PROVIDERS: [ExitIpProviderSpec; 4] = [
+    ExitIpProviderSpec {
+        id: "ipwho.is",
+        endpoint: "https://ipwho.is/",
+        web_url: "https://ipwho.is",
+        user_agent: BROWSER_UA,
+        accept: "application/json",
+    },
+    ExitIpProviderSpec {
+        id: "ip.sb",
+        endpoint: "https://api.ip.sb/geoip",
+        web_url: "https://ip.sb",
+        user_agent: BROWSER_UA,
+        accept: "application/json",
+    },
+    ExitIpProviderSpec {
+        id: "ipinfo.io",
+        endpoint: "https://ipinfo.io/json",
+        web_url: "https://ipinfo.io",
+        user_agent: "curl/8.7.1",
+        accept: "application/json",
+    },
+    ExitIpProviderSpec {
+        id: "cloudflare",
+        endpoint: "https://cloudflare.com/cdn-cgi/trace",
+        web_url: "https://cloudflare.com/cdn-cgi/trace",
+        user_agent: BROWSER_UA,
+        accept: "text/plain",
+    },
+];
+
+fn select_exit_ip_providers(preferred: Option<&str>) -> Vec<ExitIpProviderSpec> {
+    let pref = preferred.unwrap_or("auto").trim().to_ascii_lowercase();
+    if pref.is_empty() || pref == "auto" {
+        return EXIT_IP_PROVIDERS.to_vec();
+    }
+    let matched: Vec<ExitIpProviderSpec> = EXIT_IP_PROVIDERS
+        .iter()
+        .copied()
+        .filter(|p| p.id == pref)
+        .collect();
+    if matched.is_empty() {
+        EXIT_IP_PROVIDERS.to_vec()
+    } else {
+        matched
+    }
+}
+
+fn non_empty_str(v: Option<&Value>) -> Option<String> {
+    v.and_then(|x| x.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+}
+
+fn format_asn_value(v: Option<&Value>) -> Option<String> {
+    match v {
+        Some(Value::Number(n)) => n.as_u64().filter(|&k| k > 0).map(|k| format!("AS{}", k)),
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
+            } else if trimmed.to_ascii_uppercase().starts_with("AS") {
+                Some(trimmed.to_ascii_uppercase())
+            } else {
+                Some(format!("AS{}", trimmed))
+            }
+        }
+        _ => None,
+    }
+}
+
+fn detect_ip_version(ip: &str) -> String {
+    if ip.contains(':') {
+        "IPv6".to_string()
+    } else {
+        "IPv4".to_string()
+    }
+}
+
+fn parse_ipinfo_org(raw: Option<String>) -> (Option<String>, Option<String>) {
+    let Some(s) = raw else {
+        return (None, None);
+    };
+    let mut parts = s.splitn(2, ' ');
+    let first = parts.next().unwrap_or("").trim();
+    let rest = parts.next().map(str::trim).filter(|r| !r.is_empty());
+    if first.to_ascii_uppercase().starts_with("AS")
+        && first.len() > 2
+        && first[2..].chars().all(|c| c.is_ascii_digit())
+    {
+        (Some(first.to_ascii_uppercase()), rest.map(String::from))
+    } else {
+        (None, Some(s))
+    }
+}
+
+fn parse_exit_ip_response(
+    spec: ExitIpProviderSpec,
+    body: &str,
+    target: &str,
+    target_label: &str,
+    latency_ms: u32,
+) -> Result<ExitIpReport> {
+    let checked_at = chrono::Utc::now().to_rfc3339();
+    if spec.id == "cloudflare" {
+        let mut ip: Option<String> = None;
+        let mut loc: Option<String> = None;
+        for line in body.lines() {
+            if let Some((k, v)) = line.split_once('=') {
+                let val = v.trim();
+                if val.is_empty() {
+                    continue;
+                }
+                match k.trim() {
+                    "ip" => ip = Some(val.to_string()),
+                    "loc" if val != "XX" && val != "T1" => loc = Some(val.to_ascii_uppercase()),
+                    _ => {}
+                }
+            }
+        }
+        let ip = ip.ok_or_else(|| anyhow!("cloudflare trace missing ip field"))?;
+        let ip_version = detect_ip_version(&ip);
+        return Ok(ExitIpReport {
+            target: target.to_string(),
+            target_label: target_label.to_string(),
+            ip,
+            ip_version,
+            country: loc.clone(),
+            country_code: loc,
+            region: None,
+            city: None,
+            isp: None,
+            asn: None,
+            organization: None,
+            timezone: None,
+            provider: spec.id.to_string(),
+            provider_url: spec.web_url.to_string(),
+            latency_ms,
+            checked_at,
+        });
+    }
+
+    let val: Value =
+        serde_json::from_str(body).map_err(|e| anyhow!("{}: invalid JSON: {}", spec.id, e))?;
+
+    match spec.id {
+        "ip.sb" => {
+            let ip = non_empty_str(val.get("ip"))
+                .ok_or_else(|| anyhow!("ip.sb response missing ip"))?;
+            let ip_version = detect_ip_version(&ip);
+            let asn = format_asn_value(val.get("asn"));
+            let org = non_empty_str(val.get("asn_organization"))
+                .or_else(|| non_empty_str(val.get("organization")));
+            let isp = non_empty_str(val.get("isp")).or_else(|| org.clone());
+            Ok(ExitIpReport {
+                target: target.to_string(),
+                target_label: target_label.to_string(),
+                ip,
+                ip_version,
+                country: non_empty_str(val.get("country")),
+                country_code: non_empty_str(val.get("country_code"))
+                    .map(|s| s.to_ascii_uppercase()),
+                region: non_empty_str(val.get("region")),
+                city: non_empty_str(val.get("city")),
+                isp,
+                asn,
+                organization: org,
+                timezone: non_empty_str(val.get("timezone")),
+                provider: spec.id.to_string(),
+                provider_url: spec.web_url.to_string(),
+                latency_ms,
+                checked_at,
+            })
+        }
+        "ipwho.is" => {
+            if val.get("success").and_then(|v| v.as_bool()) == Some(false) {
+                let msg = non_empty_str(val.get("message")).unwrap_or_else(|| "lookup failed".into());
+                return Err(anyhow!("ipwho.is error: {}", msg));
+            }
+            let ip = non_empty_str(val.get("ip"))
+                .ok_or_else(|| anyhow!("ipwho.is response missing ip"))?;
+            let ip_version = detect_ip_version(&ip);
+            let conn = val.get("connection");
+            let asn = format_asn_value(conn.and_then(|c| c.get("asn")));
+            let org = non_empty_str(conn.and_then(|c| c.get("org")));
+            let isp = non_empty_str(conn.and_then(|c| c.get("isp"))).or_else(|| org.clone());
+            let tz = non_empty_str(val.get("timezone").and_then(|t| t.get("id")))
+                .or_else(|| non_empty_str(val.get("timezone")));
+            Ok(ExitIpReport {
+                target: target.to_string(),
+                target_label: target_label.to_string(),
+                ip,
+                ip_version,
+                country: non_empty_str(val.get("country")),
+                country_code: non_empty_str(val.get("country_code"))
+                    .map(|s| s.to_ascii_uppercase()),
+                region: non_empty_str(val.get("region")),
+                city: non_empty_str(val.get("city")),
+                isp,
+                asn,
+                organization: org,
+                timezone: tz,
+                provider: spec.id.to_string(),
+                provider_url: spec.web_url.to_string(),
+                latency_ms,
+                checked_at,
+            })
+        }
+        "ipinfo.io" => {
+            let ip = non_empty_str(val.get("ip"))
+                .ok_or_else(|| anyhow!("ipinfo.io response missing ip"))?;
+            let ip_version = detect_ip_version(&ip);
+            let cc = non_empty_str(val.get("country")).map(|s| s.to_ascii_uppercase());
+            let (asn, org) = parse_ipinfo_org(non_empty_str(val.get("org")));
+            Ok(ExitIpReport {
+                target: target.to_string(),
+                target_label: target_label.to_string(),
+                ip,
+                ip_version,
+                country: cc.clone(),
+                country_code: cc,
+                region: non_empty_str(val.get("region")),
+                city: non_empty_str(val.get("city")),
+                isp: org.clone(),
+                asn,
+                organization: org,
+                timezone: non_empty_str(val.get("timezone")),
+                provider: spec.id.to_string(),
+                provider_url: spec.web_url.to_string(),
+                latency_ms,
+                checked_at,
+            })
+        }
+        _ => Err(anyhow!("unsupported exit IP provider: {}", spec.id)),
+    }
+}
+
+/// Probes public exit IP & geolocation via real IP-check websites (`ip.sb`, `ipwho.is`,
+/// `ipinfo.io`, `cloudflare.com/cdn-cgi/trace`), optionally tunneling through `proxy_url`
+/// (e.g. `socks5h://127.0.0.1:10808`).
+pub async fn probe_exit_ip_over_proxy_url(
+    proxy_url: Option<&str>,
+    target: &str,
+    target_label: &str,
+    preferred_provider: Option<&str>,
+    timeout_ms: u32,
+) -> Result<ExitIpReport> {
+    let per_req_timeout = Duration::from_millis((timeout_ms as u64).clamp(2500, 15_000));
+    let mut builder = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(per_req_timeout);
+    if let Some(url) = proxy_url {
+        builder = builder.proxy(reqwest::Proxy::all(url)?);
+    }
+    let http = builder.build()?;
+
+    let providers = select_exit_ip_providers(preferred_provider);
+    let mut errors: Vec<String> = Vec::new();
+    for spec in providers {
+        let started = Instant::now();
+        let resp = match http
+            .get(spec.endpoint)
+            .header(reqwest::header::USER_AGENT, spec.user_agent)
+            .header(reqwest::header::ACCEPT, spec.accept)
+            .send()
+            .await
+        {
+            Ok(r) => r,
+            Err(err) => {
+                errors.push(format!("{}: {}", spec.id, err));
+                continue;
+            }
+        };
+        let status = resp.status();
+        if !status.is_success() {
+            errors.push(format!("{}: HTTP {}", spec.id, status.as_u16()));
+            continue;
+        }
+        let body = match resp.text().await {
+            Ok(text) => text,
+            Err(err) => {
+                errors.push(format!("{}: {}", spec.id, err));
+                continue;
+            }
+        };
+        let latency_ms = started.elapsed().as_millis().clamp(1, u32::MAX as u128) as u32;
+        match parse_exit_ip_response(spec, &body, target, target_label, latency_ms) {
+            Ok(report) => return Ok(report),
+            Err(err) => errors.push(err.to_string()),
+        }
+    }
+
+    Err(anyhow!(
+        "Exit IP check failed across providers: {}",
+        errors.join("; ")
+    ))
+}
+
+/// Probes the real exit IP of a single `NodeIR` (including transitive `detour` dependencies)
+/// using an isolated ephemeral `sing-box` instance with RAII cleanup.
+pub async fn probe_node_exit_ip(
+    sing_box_path: &Path,
+    node: &NodeIR,
+    all_nodes: &[NodeIR],
+    local_dns_server: Option<&str>,
+    preferred_provider: Option<&str>,
+    timeout_ms: u32,
+) -> Result<ExitIpReport> {
+    if !sing_box_path.exists() {
+        return Err(anyhow!(
+            "sing-box binary not found at {}",
+            sing_box_path.display()
+        ));
+    }
+
+    let control_port = allocate_free_loopback_port()?;
+    let proxy_port = allocate_free_loopback_port()?;
+    let secret = uuid::Uuid::new_v4().simple().to_string();
+    let tmp_dir = std::env::temp_dir().join(format!("bypax-ip-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp_dir)?;
+    let cfg_path = tmp_dir.join("ip-probe.json");
+
+    let all_map: HashMap<&str, &NodeIR> = all_nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+    let mut emitted_ids: HashSet<String> = HashSet::new();
+    let mut outbounds: Vec<Value> = vec![json!({ "type": "direct", "tag": "direct" })];
+    let mut endpoints: Vec<Value> = Vec::new();
+    let mut queue: Vec<NodeIR> = vec![node.clone()];
+    emitted_ids.insert(node.id.clone());
+
+    while let Some(item) = queue.pop() {
+        if let Some(ref detour_id) = item.detour {
+            if let Some(dep) = all_map.get(detour_id.as_str()) {
+                if emitted_ids.insert(dep.id.clone()) {
+                    queue.push((*dep).clone());
+                }
+            }
+        }
+        if item.protocol == Protocol::Wireguard {
+            endpoints.push(compile_wireguard_endpoint(&item));
+        } else {
+            outbounds.push(compile_proxy_outbound(&item));
+        }
+    }
+
+    let dns_servers = build_ephemeral_dns_servers(local_dns_server);
+    let mut cfg = serde_json::Map::new();
+    cfg.insert("log".to_string(), json!({ "level": "error" }));
+    cfg.insert(
+        "dns".to_string(),
+        json!({
+            "servers": dns_servers,
+            "final": "dns-local"
+        }),
+    );
+    if !endpoints.is_empty() {
+        cfg.insert("endpoints".to_string(), Value::Array(endpoints));
+    }
+    cfg.insert(
+        "inbounds".to_string(),
+        json!([{
+            "type": "socks",
+            "tag": "probe-socks",
+            "listen": "127.0.0.1",
+            "listen_port": proxy_port,
+            "users": [{ "username": "ip", "password": "p" }]
+        }]),
+    );
+    cfg.insert("outbounds".to_string(), Value::Array(outbounds));
+    cfg.insert(
+        "route".to_string(),
+        json!({
+            "auto_detect_interface": true,
+            "default_domain_resolver": "dns-local",
+            "rules": [{ "auth_user": ["ip"], "outbound": node.id }],
+            "final": "direct"
+        }),
+    );
+    cfg.insert(
+        "experimental".to_string(),
+        json!({
+            "clash_api": {
+                "external_controller": format!("127.0.0.1:{}", control_port),
+                "secret": secret
+            }
+        }),
+    );
+    std::fs::write(&cfg_path, serde_json::to_string_pretty(&Value::Object(cfg))?)?;
+
+    let mut guard = spawn_managed_process(sing_box_path, &cfg_path)?;
+    let client = ControlClient::new(control_port, &secret)?;
+
+    let mut ready = false;
+    for _ in 0..40 {
+        let api_ok = client.get_version().await.is_ok();
+        let proxy_ok = TcpStream::connect(("127.0.0.1", proxy_port)).await.is_ok();
+        if api_ok && proxy_ok {
+            ready = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    let result = if ready {
+        let proxy_url = format!("socks5h://ip:p@127.0.0.1:{}", proxy_port);
+        probe_exit_ip_over_proxy_url(
+            Some(&proxy_url),
+            &format!("node:{}", node.id),
+            &node.remark,
+            preferred_provider,
+            timeout_ms,
+        )
+        .await
+    } else {
+        Err(anyhow!("Isolated exit IP prober failed to start"))
+    };
+
+    guard.terminate();
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    result
+}
+
+/// Probes the real exit IP of a multi-hop `ProxyChain` using an isolated ephemeral `sing-box`.
+pub async fn probe_chain_exit_ip(
+    sing_box_path: &Path,
+    chain: &ProxyChain,
+    all_nodes: &[NodeIR],
+    local_dns_server: Option<&str>,
+    preferred_provider: Option<&str>,
+    timeout_ms: u32,
+) -> Result<ExitIpReport> {
+    if !sing_box_path.exists() {
+        return Err(anyhow!(
+            "sing-box binary not found at {}",
+            sing_box_path.display()
+        ));
+    }
+    let node_map: HashMap<&str, &NodeIR> = all_nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+    if let Err(missing) = validate_chain_hops(chain, &node_map) {
+        return Err(anyhow!(
+            "{}",
+            if missing.is_empty() {
+                "Proxy chain has no valid hops".to_string()
+            } else {
+                format!("Missing hop nodes: {}", missing.join(", "))
+            }
+        ));
+    }
+
+    let control_port = allocate_free_loopback_port()?;
+    let proxy_port = allocate_free_loopback_port()?;
+    let secret = uuid::Uuid::new_v4().simple().to_string();
+    let tmp_dir = std::env::temp_dir().join(format!("bypax-chain-ip-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp_dir)?;
+    let cfg_path = tmp_dir.join("chain-ip-probe.json");
+
+    let mut outbounds: Vec<Value> = vec![json!({ "type": "direct", "tag": "direct" })];
+    let mut endpoints: Vec<Value> = Vec::new();
+    let base_tag = chain_outbound_tag(&chain.id);
+    let hop_count = chain.hops.len();
+    for (idx, hop_id) in chain.hops.iter().enumerate() {
+        if let Some(node) = node_map.get(hop_id.as_str()) {
+            let is_last = idx + 1 == hop_count;
+            let hop_tag = if is_last {
+                base_tag.clone()
+            } else {
+                format!("{}-hop-{}", base_tag, idx)
+            };
+            let prev_detour = if idx == 0 {
+                None
+            } else {
+                Some(format!("{}-hop-{}", base_tag, idx - 1))
+            };
+            if node.protocol == Protocol::Wireguard {
+                endpoints.push(compile_wireguard_endpoint_with_overrides(
+                    node,
+                    Some(&hop_tag),
+                    prev_detour.as_deref(),
+                ));
+            } else {
+                outbounds.push(compile_proxy_outbound_with_overrides(
+                    node,
+                    Some(&hop_tag),
+                    prev_detour.as_deref(),
+                ));
+            }
+        }
+    }
+
+    let dns_servers = build_ephemeral_dns_servers(local_dns_server);
+    let mut cfg = serde_json::Map::new();
+    cfg.insert("log".to_string(), json!({ "level": "error" }));
+    cfg.insert(
+        "dns".to_string(),
+        json!({
+            "servers": dns_servers,
+            "final": "dns-local"
+        }),
+    );
+    if !endpoints.is_empty() {
+        cfg.insert("endpoints".to_string(), Value::Array(endpoints));
+    }
+    cfg.insert(
+        "inbounds".to_string(),
+        json!([{
+            "type": "socks",
+            "tag": "probe-socks",
+            "listen": "127.0.0.1",
+            "listen_port": proxy_port,
+            "users": [{ "username": "chain", "password": "p" }]
+        }]),
+    );
+    cfg.insert("outbounds".to_string(), Value::Array(outbounds));
+    cfg.insert(
+        "route".to_string(),
+        json!({
+            "auto_detect_interface": true,
+            "default_domain_resolver": "dns-local",
+            "rules": [{ "auth_user": ["chain"], "outbound": base_tag }],
+            "final": "direct"
+        }),
+    );
+    cfg.insert(
+        "experimental".to_string(),
+        json!({
+            "clash_api": {
+                "external_controller": format!("127.0.0.1:{}", control_port),
+                "secret": secret
+            }
+        }),
+    );
+    std::fs::write(&cfg_path, serde_json::to_string_pretty(&Value::Object(cfg))?)?;
+
+    let mut guard = spawn_managed_process(sing_box_path, &cfg_path)?;
+    let client = ControlClient::new(control_port, &secret)?;
+
+    let mut ready = false;
+    for _ in 0..40 {
+        let api_ok = client.get_version().await.is_ok();
+        let proxy_ok = TcpStream::connect(("127.0.0.1", proxy_port)).await.is_ok();
+        if api_ok && proxy_ok {
+            ready = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    let result = if ready {
+        let proxy_url = format!("socks5h://chain:p@127.0.0.1:{}", proxy_port);
+        probe_exit_ip_over_proxy_url(
+            Some(&proxy_url),
+            &format!("chain:{}", chain.id),
+            &chain.name,
+            preferred_provider,
+            timeout_ms,
+        )
+        .await
+    } else {
+        Err(anyhow!("Isolated chain exit IP prober failed to start"))
+    };
+
+    guard.terminate();
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    result
+}
+
+/// High-level exit IP probe dispatcher shared by Desktop (`src-tauri`) and Router (`bypax-router`).
+/// Supports:
+/// - `None` / `"active"` / `"main"`: active local mixed port if running, else isolated probe of main exit
+/// - `"direct"`: direct host internet without proxy
+/// - `"port:<num>"`: live local running inbound port (e.g. Router dedicated lane `:7890`)
+/// - `"chain:<id>"`: isolated ephemeral probe of a saved `ProxyChain`
+/// - `"group:<id>"`: resolves the group's active/default member and probes it
+/// - `"node:<id>"` or raw `<node_id>`: isolated ephemeral probe of a single `NodeIR`
+#[allow(clippy::too_many_arguments)]
+pub async fn probe_exit_ip_for_target(
+    sing_box_path: Option<&Path>,
+    core_running: bool,
+    mixed_port: u16,
+    main_node_id: Option<&str>,
+    nodes: &[NodeIR],
+    chains: &[ProxyChain],
+    groups: &[OutboundGroup],
+    extra_ports: &[InboundPort],
+    local_dns_server: Option<&str>,
+    target: Option<&str>,
+    preferred_provider: Option<&str>,
+    timeout_ms: u32,
+) -> Result<ExitIpReport> {
+    let raw = target.unwrap_or("active").trim();
+    let effective = if raw.is_empty() { "active" } else { raw };
+
+    if effective == "direct" {
+        return probe_exit_ip_over_proxy_url(
+            None,
+            "direct",
+            "Direct",
+            preferred_provider,
+            timeout_ms,
+        )
+        .await;
+    }
+
+    if let Some(port_str) = effective.strip_prefix("port:") {
+        let port: u16 = port_str
+            .trim()
+            .parse()
+            .map_err(|_| anyhow!("Invalid port target: {}", effective))?;
+        if !core_running {
+            return Err(anyhow!(
+                "Core is not running; start core before probing port :{}",
+                port
+            ));
+        }
+        let label = extra_ports
+            .iter()
+            .find(|p| p.port == port)
+            .map(|p| format!(":{} {}", port, p.note))
+            .unwrap_or_else(|| format!(":{}", port));
+        let proxy_url = format!("socks5h://127.0.0.1:{}", port);
+        return probe_exit_ip_over_proxy_url(
+            Some(&proxy_url),
+            effective,
+            &label,
+            preferred_provider,
+            timeout_ms,
+        )
+        .await;
+    }
+
+    let resolve_main_label = || -> String {
+        if let Some(mid) = main_node_id {
+            if let Some(gid) = mid.strip_prefix("group:") {
+                if let Some(g) = groups.iter().find(|g| g.id == gid) {
+                    return g.name.clone();
+                }
+            }
+            if let Some(cid) = mid.strip_prefix("chain:") {
+                if let Some(c) = chains.iter().find(|c| c.id == cid) {
+                    return c.name.clone();
+                }
+            }
+            let clean = mid.strip_prefix("node:").unwrap_or(mid);
+            if let Some(n) = nodes.iter().find(|n| n.id == clean) {
+                return n.remark.clone();
+            }
+        }
+        format!("Main Exit (:{})", mixed_port)
+    };
+
+    if effective == "active" || effective == "main" {
+        let label = resolve_main_label();
+        if core_running && mixed_port > 0 {
+            let proxy_url = format!("socks5h://127.0.0.1:{}", mixed_port);
+            return probe_exit_ip_over_proxy_url(
+                Some(&proxy_url),
+                "active",
+                &label,
+                preferred_provider,
+                timeout_ms,
+            )
+            .await;
+        }
+        // Core is stopped: fall back to probing configured main exit via isolated ephemeral sing-box.
+        if let Some(mid) = main_node_id.filter(|s| !s.trim().is_empty()) {
+            let mut report = Box::pin(probe_exit_ip_for_target(
+                sing_box_path,
+                false,
+                mixed_port,
+                None,
+                nodes,
+                chains,
+                groups,
+                extra_ports,
+                local_dns_server,
+                Some(mid),
+                preferred_provider,
+                timeout_ms,
+            ))
+            .await?;
+            report.target = "active".to_string();
+            report.target_label = label;
+            return Ok(report);
+        }
+        if let Some(first) = nodes.first() {
+            let bin = sing_box_path.ok_or_else(|| anyhow!("CORE_NOT_INSTALLED"))?;
+            let mut report = probe_node_exit_ip(
+                bin,
+                first,
+                nodes,
+                local_dns_server,
+                preferred_provider,
+                timeout_ms,
+            )
+            .await?;
+            report.target = "active".to_string();
+            return Ok(report);
+        }
+        return Err(anyhow!("No active exit node configured"));
+    }
+
+    let bin = sing_box_path.ok_or_else(|| anyhow!("CORE_NOT_INSTALLED"))?;
+
+    if let Some(cid) = effective.strip_prefix("chain:") {
+        let chain = chains
+            .iter()
+            .find(|c| c.id == cid)
+            .ok_or_else(|| anyhow!("Proxy chain '{}' not found", cid))?;
+        return probe_chain_exit_ip(
+            bin,
+            chain,
+            nodes,
+            local_dns_server,
+            preferred_provider,
+            timeout_ms,
+        )
+        .await;
+    }
+
+    if let Some(gid) = effective.strip_prefix("group:") {
+        let group = groups
+            .iter()
+            .find(|g| g.id == gid)
+            .ok_or_else(|| anyhow!("Outbound group '{}' not found", gid))?;
+        let candidate = group
+            .default_member
+            .as_deref()
+            .filter(|m| !m.trim().is_empty())
+            .or_else(|| group.members.first().map(String::as_str))
+            .ok_or_else(|| anyhow!("Outbound group '{}' has no members", group.name))?;
+        let mut report = if let Some(cid) = candidate.strip_prefix("chain:") {
+            let chain = chains
+                .iter()
+                .find(|c| c.id == cid)
+                .ok_or_else(|| anyhow!("Proxy chain '{}' not found", cid))?;
+            probe_chain_exit_ip(
+                bin,
+                chain,
+                nodes,
+                local_dns_server,
+                preferred_provider,
+                timeout_ms,
+            )
+            .await?
+        } else {
+            let clean = candidate.strip_prefix("node:").unwrap_or(candidate);
+            let node = nodes
+                .iter()
+                .find(|n| n.id == clean)
+                .ok_or_else(|| anyhow!("Group member node '{}' not found", clean))?;
+            probe_node_exit_ip(
+                bin,
+                node,
+                nodes,
+                local_dns_server,
+                preferred_provider,
+                timeout_ms,
+            )
+            .await?
+        };
+        report.target = effective.to_string();
+        report.target_label = group.name.clone();
+        return Ok(report);
+    }
+
+    let clean_id = effective.strip_prefix("node:").unwrap_or(effective);
+    let node = nodes
+        .iter()
+        .find(|n| n.id == clean_id)
+        .ok_or_else(|| anyhow!("Node '{}' not found", clean_id))?;
+    probe_node_exit_ip(
+        bin,
+        node,
+        nodes,
+        local_dns_server,
+        preferred_provider,
+        timeout_ms,
+    )
+    .await
+}
+
+#[cfg(test)]
+mod exit_ip_tests {
+    use super::*;
+
+    #[test]
+    fn parses_ip_sb_geoip_payload() {
+        let body = r#"{
+            "ip": "203.0.113.42",
+            "country": "Japan",
+            "country_code": "jp",
+            "region": "Tokyo",
+            "city": "Tokyo",
+            "isp": "Example Transit",
+            "asn": 64500,
+            "asn_organization": "Example Cloud JP",
+            "timezone": "Asia/Tokyo"
+        }"#;
+        let rep = parse_exit_ip_response(EXIT_IP_PROVIDERS[1], body, "node:n1", "JP-01", 88)
+            .expect("ip.sb parse");
+        assert_eq!(rep.ip, "203.0.113.42");
+        assert_eq!(rep.ip_version, "IPv4");
+        assert_eq!(rep.country.as_deref(), Some("Japan"));
+        assert_eq!(rep.country_code.as_deref(), Some("JP"));
+        assert_eq!(rep.city.as_deref(), Some("Tokyo"));
+        assert_eq!(rep.asn.as_deref(), Some("AS64500"));
+        assert_eq!(rep.isp.as_deref(), Some("Example Transit"));
+        assert_eq!(rep.organization.as_deref(), Some("Example Cloud JP"));
+        assert_eq!(rep.provider, "ip.sb");
+        assert_eq!(rep.latency_ms, 88);
+    }
+
+    #[test]
+    fn parses_ipwho_is_payload_and_errors() {
+        let body = r#"{
+            "success": true,
+            "ip": "2001:db8::1",
+            "country": "United States",
+            "country_code": "US",
+            "region": "California",
+            "city": "San Jose",
+            "connection": { "asn": 13335, "org": "Cloudflare, Inc.", "isp": "Cloudflare" },
+            "timezone": { "id": "America/Los_Angeles" }
+        }"#;
+        let rep = parse_exit_ip_response(EXIT_IP_PROVIDERS[0], body, "active", "Main Exit", 142)
+            .expect("ipwho.is parse");
+        assert_eq!(rep.ip_version, "IPv6");
+        assert_eq!(rep.country_code.as_deref(), Some("US"));
+        assert_eq!(rep.asn.as_deref(), Some("AS13335"));
+        assert_eq!(rep.timezone.as_deref(), Some("America/Los_Angeles"));
+
+        let err_body = r#"{"success": false, "message": "rate limited"}"#;
+        assert!(parse_exit_ip_response(EXIT_IP_PROVIDERS[0], err_body, "active", "Main", 10).is_err());
+    }
+
+    #[test]
+    fn parses_ipinfo_and_cloudflare_trace() {
+        let ipinfo = r#"{
+            "ip": "198.51.100.7",
+            "city": "Frankfurt",
+            "region": "Hesse",
+            "country": "DE",
+            "org": "AS24940 Hetzner Online GmbH",
+            "timezone": "Europe/Berlin"
+        }"#;
+        let rep = parse_exit_ip_response(EXIT_IP_PROVIDERS[2], ipinfo, "direct", "Direct", 55)
+            .expect("ipinfo parse");
+        assert_eq!(rep.asn.as_deref(), Some("AS24940"));
+        assert_eq!(rep.organization.as_deref(), Some("Hetzner Online GmbH"));
+        assert_eq!(rep.country_code.as_deref(), Some("DE"));
+
+        let cf = "fl=123f45\nh=cloudflare.com\nip=192.0.2.99\nloc=SG\n";
+        let rep_cf = parse_exit_ip_response(EXIT_IP_PROVIDERS[3], cf, "port:7890", ":7890", 31)
+            .expect("cf trace parse");
+        assert_eq!(rep_cf.ip, "192.0.2.99");
+        assert_eq!(rep_cf.country_code.as_deref(), Some("SG"));
+        assert_eq!(rep_cf.provider, "cloudflare");
+    }
 }

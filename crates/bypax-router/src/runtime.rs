@@ -22,7 +22,9 @@ use bypax_core::route_eval::evaluate_route_target;
 use bypax_core::rule_cache::RuleCache;
 use bypax_core::storage::{rule_preset_catalog, DataPaths, Store};
 use bypax_core::supervisor::{CoreSupervisor, LogRing, MAX_LOG_RING_ENTRIES};
-use bypax_core::tester::{batch_real_delay_with_progress, test_proxy_chain_real_delay};
+use bypax_core::tester::{
+    batch_real_delay_with_progress, probe_exit_ip_for_target, test_proxy_chain_real_delay,
+};
 use bypax_ipc::{CtlEnvelope, CtlHandler, CtlRequest, CtlResponse};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
@@ -1465,6 +1467,41 @@ impl RouterRuntime {
                     let _ = store.record_latency_result(&res);
                 }
                 Ok(serde_json::to_value(res)?)
+            }
+            "probe_exit_ip" => {
+                let target = params["target"].as_str().map(String::from);
+                let provider = params["provider"].as_str().map(String::from);
+                let core_running = self.is_core_running();
+                let bin = self.core_manager.resolve_binary_path();
+                let (settings, nodes, chains, groups, extra_ports) = {
+                    let store = self
+                        .store
+                        .lock()
+                        .map_err(|_| anyhow!("store lock poisoned"))?;
+                    (
+                        store.load_settings()?,
+                        store.list_nodes()?,
+                        store.list_proxy_chains()?,
+                        store.list_groups()?,
+                        store.list_inbound_ports()?,
+                    )
+                };
+                let report = probe_exit_ip_for_target(
+                    bin.as_deref(),
+                    core_running,
+                    settings.mixed_port,
+                    settings.main_node_id.as_deref(),
+                    &nodes,
+                    &chains,
+                    &groups,
+                    &extra_ports,
+                    Some(&settings.dns_local_server),
+                    target.as_deref(),
+                    provider.as_deref(),
+                    6500,
+                )
+                .await?;
+                Ok(serde_json::to_value(report)?)
             }
             "import_subscription" => {
                 let name = params["name"]

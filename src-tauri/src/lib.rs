@@ -645,6 +645,7 @@ pub fn run() {
             commands::save_proxy_chain,
             commands::delete_proxy_chain,
             commands::test_proxy_chain_delay,
+            commands::probe_exit_ip,
             commands::run_batch_real_delay,
             commands::get_live_monitor,
             commands::get_connection_history,
