@@ -109,6 +109,43 @@ pub enum CtlRequest {
         #[serde(default)]
         filter: Option<String>,
     },
+
+    // Router, Groups, Multi-Port & Node Management
+    ImportNodes {
+        payload: String,
+        #[serde(default)]
+        group_name: Option<String>,
+    },
+    DeleteNode {
+        id: String,
+    },
+    ListGroups,
+    UpsertGroup {
+        group: serde_json::Value,
+    },
+    DeleteGroup {
+        id: String,
+    },
+    SelectGroupMember {
+        group_id: String,
+        member: String,
+    },
+    ListPorts,
+    UpsertPort {
+        port: serde_json::Value,
+    },
+    DeletePort {
+        id: String,
+    },
+    GatewayStatus,
+    ReloadGateway,
+    SyncGeo,
+    ExportSubscriptionUrl {
+        #[serde(default)]
+        host: Option<String>,
+        #[serde(default)]
+        format: Option<String>,
+    },
 }
 
 fn default_latency_kind() -> String {

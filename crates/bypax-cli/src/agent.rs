@@ -36,6 +36,8 @@ pub struct AgentClient {
     ctl_endpoint: String,
     svc_endpoint: String,
     paths: DataPaths,
+    remote_url: Option<String>,
+    remote_token: Option<String>,
 }
 
 impl AgentClient {
@@ -54,7 +56,23 @@ impl AgentClient {
             ctl_endpoint: ctl_ep,
             svc_endpoint: svc_ep,
             paths,
+            remote_url: None,
+            remote_token: None,
         })
+    }
+
+    pub fn with_remote(
+        mut self,
+        remote_url: Option<String>,
+        remote_token: Option<String>,
+    ) -> Self {
+        self.remote_url = remote_url
+            .map(|u| u.trim().trim_end_matches('/').to_string())
+            .filter(|u| !u.is_empty());
+        self.remote_token = remote_token
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty());
+        self
     }
 
     fn open_store(&self) -> Result<Store> {
@@ -89,9 +107,12 @@ impl AgentClient {
             .ok()
     }
 
-    /// Dispatches a `CtlRequest` via Plane 2 (Live Mode) first, falling back cleanly
-    /// to SQLite WAL + Plane 1 `bypax-service` (Offline Mode) if the GUI is closed.
+    /// Dispatches a `CtlRequest` via remote HTTP (`--remote`), Plane 2 (Live Mode),
+    /// or SQLite WAL + Plane 1 `bypax-service` (Offline Mode) if the GUI/daemon is closed.
     pub async fn execute(&self, req: CtlRequest) -> Result<Value> {
+        if let Some(ref base_url) = self.remote_url {
+            return self.execute_remote(base_url, req).await;
+        }
         if let Some(resp) = self.try_ctl(&req).await {
             if resp.ok {
                 return Ok(resp
@@ -102,6 +123,85 @@ impl AgentClient {
         }
 
         self.execute_offline(req).await
+    }
+
+    async fn execute_remote(&self, base_url: &str, req: CtlRequest) -> Result<Value> {
+        let (rpc_cmd, payload): (&str, Value) = match req {
+            CtlRequest::Status | CtlRequest::Doctor | CtlRequest::GatewayStatus => {
+                ("get_gateway_status", json!({}))
+            }
+            CtlRequest::ToggleCore { enabled } => (
+                if enabled { "start_core" } else { "stop_core" },
+                json!({}),
+            ),
+            CtlRequest::ReloadGateway => ("start_core", json!({})),
+            CtlRequest::SyncGeo => ("sync_geo_and_rulesets", json!({})),
+            CtlRequest::SetMode { mode } => ("set_route_mode", json!({ "mode": mode })),
+            CtlRequest::SelectNode { node_id } => ("select_main_node", json!({ "id": node_id })),
+            CtlRequest::TestLatency { node_ids, .. } => {
+                ("run_batch_real_delay", json!({ "nodeIds": node_ids }))
+            }
+            CtlRequest::ImportNodes {
+                payload,
+                group_name,
+            } => (
+                "import_nodes",
+                json!({ "payload": payload, "groupName": group_name.unwrap_or_else(|| "Manual".to_string()) }),
+            ),
+            CtlRequest::DeleteNode { id } => ("delete_node", json!({ "id": id })),
+            CtlRequest::ListGroups => ("list_groups", json!({})),
+            CtlRequest::UpsertGroup { group } => ("save_group", json!({ "group": group })),
+            CtlRequest::DeleteGroup { id } => ("delete_group", json!({ "id": id })),
+            CtlRequest::SelectGroupMember { group_id, member } => (
+                "select_group_member",
+                json!({ "groupId": group_id, "member": member }),
+            ),
+            CtlRequest::UpsertPort { port } => ("save_inbound_port", json!({ "port": port })),
+            CtlRequest::DeletePort { id } => ("delete_inbound_port", json!({ "id": id })),
+            CtlRequest::ExportSubscriptionUrl { host, format } => (
+                "export_subscription_url",
+                json!({ "host": host, "format": format }),
+            ),
+            CtlRequest::TestRoute {
+                input,
+                process_name,
+            } => (
+                "test_route_target",
+                json!({ "input": input, "processName": process_name }),
+            ),
+            CtlRequest::ListConnections { .. } | CtlRequest::GetLogs { .. } => {
+                ("get_live_monitor", json!({}))
+            }
+            CtlRequest::ListNodes { .. }
+            | CtlRequest::ListRouteRules
+            | CtlRequest::ListPorts => ("get_bootstrap_state", json!({})),
+            other => {
+                bail!("Remote HTTP router does not support desktop-only request: {:?}", other);
+            }
+        };
+
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(CTL_LONG_TIMEOUT)
+            .build()?;
+        let mut builder = http
+            .post(format!("{}/api/rpc/{}", base_url, rpc_cmd))
+            .json(&payload);
+        if let Some(ref tok) = self.remote_token {
+            builder = builder.header(reqwest::header::AUTHORIZATION, format!("Bearer {}", tok));
+        }
+        let resp = builder.send().await?;
+        let status = resp.status();
+        let val: Value = resp.json().await.unwrap_or_else(|_| json!({}));
+        if !status.is_success() {
+            let err = val
+                .get("error")
+                .and_then(|v| v.as_str())
+                .unwrap_or("remote RPC error");
+            bail!("HTTP {}: {}", status.as_u16(), err);
+        }
+        Ok(val)
     }
 
     async fn execute_offline(&self, req: CtlRequest) -> Result<Value> {
@@ -154,6 +254,54 @@ impl AgentClient {
                 protocol,
             ),
             CtlRequest::ListProcesses { filter } => self.offline_list_processes(filter).await,
+            CtlRequest::ImportNodes {
+                payload,
+                group_name,
+            } => {
+                let summary = parse_payload(&payload, group_name.as_deref().unwrap_or("Manual"))?;
+                if !summary.nodes.is_empty() {
+                    let mut store = self.open_store()?;
+                    store.upsert_nodes(&summary.nodes)?;
+                }
+                Ok(serde_json::to_value(summary)?)
+            }
+            CtlRequest::DeleteNode { id } => {
+                let removed = self.open_store()?.delete_node(&id)?;
+                Ok(json!({ "controlMode": "offline", "deleted": removed, "id": id }))
+            }
+            CtlRequest::ListGroups => {
+                let groups = self.open_store()?.list_groups()?;
+                Ok(json!({ "controlMode": "offline", "groups": groups }))
+            }
+            CtlRequest::UpsertGroup { group } => {
+                let parsed: bypax_core::model::OutboundGroup = serde_json::from_value(group)?;
+                self.open_store()?.upsert_group(&parsed)?;
+                Ok(json!({ "controlMode": "offline", "group": parsed }))
+            }
+            CtlRequest::DeleteGroup { id } => {
+                let removed = self.open_store()?.delete_group(&id)?;
+                Ok(json!({ "controlMode": "offline", "deleted": removed, "id": id }))
+            }
+            CtlRequest::ListPorts => {
+                let ports = self.open_store()?.list_inbound_ports()?;
+                Ok(json!({ "controlMode": "offline", "ports": ports }))
+            }
+            CtlRequest::UpsertPort { port } => {
+                let parsed: bypax_core::model::InboundPort = serde_json::from_value(port)?;
+                self.open_store()?.upsert_inbound_port(&parsed)?;
+                Ok(json!({ "controlMode": "offline", "port": parsed }))
+            }
+            CtlRequest::DeletePort { id } => {
+                let removed = self.open_store()?.delete_inbound_port(&id)?;
+                Ok(json!({ "controlMode": "offline", "deleted": removed, "id": id }))
+            }
+            CtlRequest::SelectGroupMember { .. }
+            | CtlRequest::GatewayStatus
+            | CtlRequest::ReloadGateway
+            | CtlRequest::SyncGeo
+            | CtlRequest::ExportSubscriptionUrl { .. } => {
+                bail!("Live daemon connection required: start bypax-routerd or pass --remote <url> --token <token>")
+            }
         }
     }
 
