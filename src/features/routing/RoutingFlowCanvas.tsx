@@ -14,7 +14,9 @@ import {
   useReactFlow,
   type Connection,
   type Edge,
+  type EdgeChange,
   type Node,
+  type NodeChange,
   type NodeProps,
 } from "@xyflow/react";
 import {
@@ -63,9 +65,16 @@ import {
   PROTO_BADGES,
   resolveTargetExit,
 } from "../../utils/nodes";
+import {
+  pinRoutingExitState,
+  stripEdgeRemoveChanges,
+  stripNodeRemoveChanges,
+  unpinRoutingExitState,
+} from "../../utils/flowCanvas";
 
 const LAYOUT_STORAGE_KEY = "bypax-routing-flow-layout-v1";
 const PINNED_TARGETS_STORAGE_KEY = "bypax-routing-flow-pinned-v1";
+const HIDDEN_DEFAULTS_STORAGE_KEY = "bypax-routing-flow-hidden-defaults-v1";
 const DND_MIME = "application/x-bypax-exit-target";
 const INPUT_HUB_ID = "routing-input-hub";
 const FALLBACK_ID = "routing-fallback";
@@ -505,6 +514,28 @@ function writePinnedTargets(list: string[]) {
   }
 }
 
+function readHiddenDefaults(): string[] {
+  try {
+    const raw = window.localStorage.getItem(HIDDEN_DEFAULTS_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as unknown;
+    if (Array.isArray(parsed)) {
+      return parsed.filter((x): x is string => typeof x === "string" && x.trim().length > 0);
+    }
+  } catch {
+    // ignore
+  }
+  return [];
+}
+
+function writeHiddenDefaults(list: string[]) {
+  try {
+    window.localStorage.setItem(HIDDEN_DEFAULTS_STORAGE_KEY, JSON.stringify(list));
+  } catch {
+    // ignore
+  }
+}
+
 function RoutingFlowInner({
   dict,
   locale,
@@ -534,7 +565,15 @@ function RoutingFlowInner({
   const [savedPositions, setSavedPositions] = useState<Record<string, { x: number; y: number }>>(
     readSavedPositions,
   );
-  const [pinnedTargets, setPinnedTargets] = useState<string[]>(readPinnedTargets);
+  const [pinState, setPinState] = useState<{
+    pinnedTargets: string[];
+    hiddenDefaults: string[];
+  }>(() => ({
+    pinnedTargets: readPinnedTargets(),
+    hiddenDefaults: readHiddenDefaults(),
+  }));
+  const pinnedTargets = pinState.pinnedTargets;
+  const hiddenDefaults = pinState.hiddenDefaults;
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [paletteSearch, setPaletteSearch] = useState("");
   const [paletteCategory, setPaletteCategory] = useState<string>("ALL");
@@ -548,17 +587,25 @@ function RoutingFlowInner({
 
   const initialFittedRef = useRef(false);
 
-  const persistPinTargets = useCallback((updater: (prev: string[]) => string[]) => {
-    setPinnedTargets((prev) => {
-      const next = updater(prev);
-      writePinnedTargets(next);
-      return next;
-    });
-  }, []);
-
   const presets = dict.routing.presetTitles as Record<string, string>;
   const regionNames = dict.routing.regions as Record<string, string>;
   const availableRegions = useMemo(() => computeAvailableRegions(nodes), [nodes]);
+  const defaultAutoTargets = useMemo(
+    () => new Set<string>(availableRegions.slice(0, 3).map((b) => `auto:${b.code}`)),
+    [availableRegions],
+  );
+  const unpinExitTarget = useCallback(
+    (targetValue: string) => {
+      setPinState((prev) => {
+        const next = unpinRoutingExitState(prev, targetValue, defaultAutoTargets);
+        writePinnedTargets(next.pinnedTargets);
+        writeHiddenDefaults(next.hiddenDefaults);
+        return next;
+      });
+      setHoveredId((prev) => (prev === `${EXIT_PREFIX}${targetValue}` ? null : prev));
+    },
+    [defaultAutoTargets],
+  );
   const nodeById = useMemo(() => new Map(nodes.map((n) => [n.id, n])), [nodes]);
   const ruleSetMap = useMemo(
     () => new Map(ruleSets.map((s) => [s.tag, s])),
@@ -648,24 +695,23 @@ function RoutingFlowInner({
       });
     }
 
-    // 4. Auto regions referenced by rules + top 3 regions + user-pinned auto targets
+    // 4. Auto regions referenced by rules + visible top 3 defaults + user-pinned auto targets
     const referencedAutoTargets = new Set(
       rules.map((r) => r.target).filter((t) => t.startsWith("auto:")),
     );
-    const defaultAutoTargets = new Set<string>(availableRegions.slice(0, 3).map((b) => `auto:${b.code}`));
+    const hiddenDefaultSet = new Set(hiddenDefaults);
+    const visibleDefaultAutoTargets = Array.from(defaultAutoTargets).filter(
+      (t) => !hiddenDefaultSet.has(t),
+    );
     const pinnedAutoTargets = pinnedTargets.filter((t) => t.startsWith("auto:"));
     const allAutoTargets = new Set<string>([
       ...referencedAutoTargets,
-      ...defaultAutoTargets,
+      ...visibleDefaultAutoTargets,
       ...pinnedAutoTargets,
     ]);
     for (const target of allAutoTargets) {
       const code = target.slice("auto:".length).toUpperCase();
       const resolved = resolveTargetExit(target, nodes, mainNodeId, targetLabels, chains);
-      const isPinnedOnly =
-        pinnedTargets.includes(target) &&
-        !referencedAutoTargets.has(target) &&
-        !defaultAutoTargets.has(target);
       pushUnique({
         targetValue: target,
         kind: "auto",
@@ -676,7 +722,7 @@ function RoutingFlowInner({
         subtitle: resolved.node ? resolved.node.remark : undefined,
         regionCode: code === "ALL" ? null : code,
         latencyMs: resolved.node?.realDelayMs ?? null,
-        canUnpin: isPinnedOnly,
+        canUnpin: !referencedAutoTargets.has(target),
       });
     }
 
@@ -718,9 +764,10 @@ function RoutingFlowInner({
 
     return list;
   }, [
-    availableRegions,
     chains,
+    defaultAutoTargets,
     dict.routing,
+    hiddenDefaults,
     mainNodeId,
     nodeById,
     nodes,
@@ -834,9 +881,12 @@ function RoutingFlowInner({
   const pinExitToCanvas = useCallback(
     (targetValue: string, explicitPos?: { x: number; y: number }) => {
       if (!shownExitSet.has(targetValue)) {
-        persistPinTargets((prev) =>
-          prev.includes(targetValue) ? prev : [...prev, targetValue],
-        );
+        setPinState((prev) => {
+          const next = pinRoutingExitState(prev, targetValue, defaultAutoTargets);
+          writePinnedTargets(next.pinnedTargets);
+          writeHiddenDefaults(next.hiddenDefaults);
+          return next;
+        });
       }
       if (explicitPos) {
         const canvasId = `${EXIT_PREFIX}${targetValue}`;
@@ -857,7 +907,7 @@ function RoutingFlowInner({
         });
       }
     },
-    [fitView, persistPinTargets, shownExitSet],
+    [defaultAutoTargets, fitView, shownExitSet],
   );
 
   const openBatchWireForExit = useCallback(
@@ -927,6 +977,7 @@ function RoutingFlowInner({
       {
         id: INPUT_HUB_ID,
         type: "routingHub",
+        deletable: false,
         position: savedPositions[INPUT_HUB_ID] ?? hubDefaultPos,
         data: {
           title: dict.routing.canvasInputHub,
@@ -962,6 +1013,7 @@ function RoutingFlowInner({
       nextNodes.push({
         id: canvasId,
         type: "routingRule",
+        deletable: false,
         position: savedPositions[canvasId] ?? { x: col2X, y: 24 + idx * ruleStepY },
         data: {
           rule: r,
@@ -1040,6 +1092,7 @@ function RoutingFlowInner({
     nextNodes.push({
       id: FALLBACK_ID,
       type: "routingRule",
+      deletable: false,
       position: savedPositions[FALLBACK_ID] ?? {
         x: col2X,
         y: 24 + rules.length * ruleStepY,
@@ -1114,6 +1167,7 @@ function RoutingFlowInner({
       nextNodes.push({
         id: canvasId,
         type: "routingExit",
+        deletable: Boolean(entry.canUnpin),
         position: savedPositions[canvasId] ?? { x: col3X, y: 24 + idx * exitStepY },
         data: {
           targetValue: entry.targetValue,
@@ -1136,10 +1190,7 @@ function RoutingFlowInner({
           },
           onOpenBatchWire: () => openBatchWireForExit(entry.targetValue),
           onUnpin: entry.canUnpin
-            ? () =>
-                persistPinTargets((prev) =>
-                  prev.filter((t) => t !== entry.targetValue),
-                )
+            ? () => unpinExitTarget(entry.targetValue)
             : undefined,
           onOpenChain: entry.chainId
             ? () => onOpenChains(entry.chainId)
@@ -1164,13 +1215,13 @@ function RoutingFlowInner({
     onOpenChains,
     onSaveRule,
     openBatchWireForExit,
-    persistPinTargets,
     presets,
     rewireRuleToExit,
     routeMode,
     ruleSetMap,
     rules,
     savedPositions,
+    unpinExitTarget,
     wiredCountMap,
     wiringRuleId,
   ]);
@@ -1180,6 +1231,40 @@ function RoutingFlowInner({
   );
   const [rfEdges, setRfEdges, onEdgesChange] = useEdgesState<BypaxFlowEdge>(
     computedGraph.nextEdges,
+  );
+
+  const handleNodesChange = useCallback(
+    (changes: NodeChange<RoutingCanvasNode>[]) => {
+      const safe = stripNodeRemoveChanges(changes);
+      if (safe.length > 0) {
+        onNodesChange(safe);
+      }
+    },
+    [onNodesChange],
+  );
+
+  const handleEdgesChange = useCallback(
+    (changes: EdgeChange<BypaxFlowEdge>[]) => {
+      const safe = stripEdgeRemoveChanges(changes);
+      if (safe.length > 0) {
+        onEdgesChange(safe);
+      }
+    },
+    [onEdgesChange],
+  );
+
+  const handleBeforeDelete = useCallback(
+    async ({ nodes: nodesToDelete }: { nodes: RoutingCanvasNode[]; edges: BypaxFlowEdge[] }) => {
+      for (const node of nodesToDelete) {
+        if (node.type === "routingExit" && node.data.canUnpin) {
+          unpinExitTarget(node.data.targetValue);
+        }
+      }
+      // Return false so ReactFlow never mutates internal nodes/edges directly;
+      // all removals flow cleanly through React state -> computedGraph.
+      return false;
+    },
+    [unpinExitTarget],
   );
 
   useEffect(() => {
@@ -1415,12 +1500,14 @@ function RoutingFlowInner({
             edges={rfEdges}
             nodeTypes={NODE_TYPES}
             edgeTypes={EDGE_TYPES}
-            onNodesChange={onNodesChange}
+            onNodesChange={handleNodesChange}
             onNodeDragStop={handleNodeDragStop}
-            onEdgesChange={onEdgesChange}
+            onEdgesChange={handleEdgesChange}
+            onBeforeDelete={handleBeforeDelete}
             onConnect={handleConnect}
             isValidConnection={isValidConnection}
             onPaneClick={() => setWiringRuleId(null)}
+            deleteKeyCode={["Backspace", "Delete"]}
             fitView
             fitViewOptions={{ padding: 0.14, maxZoom: 1.05 }}
             minZoom={0.4}

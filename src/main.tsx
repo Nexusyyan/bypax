@@ -1,8 +1,18 @@
 import React from "react";
 import ReactDOM from "react-dom/client";
 import App from "./App";
+import { ErrorBoundary } from "./components/ErrorBoundary";
 import { TrayPopup } from "./features/tray/TrayPopup";
 import "./index.css";
+
+function isEditableElement(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  return Boolean(
+    target.closest(
+      'textarea, [contenteditable="true"], input:not([type="checkbox"]):not([type="radio"]):not([type="button"]):not([type="submit"]):not([type="range"])',
+    ),
+  );
+}
 
 if (typeof window !== "undefined") {
   // Suppress WebView2 / browser default right-click menu ("Back / Reload / Save as / Print")
@@ -11,10 +21,7 @@ if (typeof window !== "undefined") {
   window.addEventListener("contextmenu", (event) => {
     const target = event.target as HTMLElement | null;
     if (target) {
-      const editable = target.closest(
-        'textarea, [contenteditable="true"], input:not([type="checkbox"]):not([type="radio"]):not([type="button"]):not([type="submit"]):not([type="range"])',
-      );
-      if (editable) return;
+      if (isEditableElement(target)) return;
 
       const selectedText = window.getSelection()?.toString().trim() ?? "";
       if (selectedText.length > 0 && target.closest(".select-text, pre, code")) {
@@ -23,6 +30,20 @@ if (typeof window !== "undefined") {
     }
     event.preventDefault();
   });
+
+  // Prevent Backspace outside editable fields from triggering native WebView history navigation
+  // while leaving event propagation intact for canvas keyboard handlers (e.g. ReactFlow).
+  window.addEventListener("keydown", (event) => {
+    if (
+      event.key === "Backspace" &&
+      !event.metaKey &&
+      !event.ctrlKey &&
+      !event.altKey &&
+      !isEditableElement(event.target)
+    ) {
+      event.preventDefault();
+    }
+  });
 }
 
 const isTrayView =
@@ -30,5 +51,7 @@ const isTrayView =
   new URLSearchParams(window.location.search).get("view") === "tray";
 
 ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
-  <React.StrictMode>{isTrayView ? <TrayPopup /> : <App />}</React.StrictMode>
+  <React.StrictMode>
+    <ErrorBoundary>{isTrayView ? <TrayPopup /> : <App />}</ErrorBoundary>
+  </React.StrictMode>
 );
