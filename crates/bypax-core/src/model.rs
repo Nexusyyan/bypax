@@ -148,6 +148,8 @@ pub struct NodeIR {
     pub real_delay_ms: Option<i32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub raw_uri: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub managed_by: Option<String>,
     pub created_at: String,
 }
 
@@ -200,9 +202,50 @@ impl NodeIR {
             detour: None,
             real_delay_ms: None,
             raw_uri: None,
+            managed_by: None,
             created_at: chrono::Utc::now().to_rfc3339(),
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutboundGroupKind {
+    Selector,
+    UrlTest,
+    /// Synthesizes both an internal urltest (`auto-<tag>`) and a wrapping selector (`<tag>`).
+    AutoSelector,
+}
+
+fn default_group_kind() -> OutboundGroupKind {
+    OutboundGroupKind::AutoSelector
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OutboundGroup {
+    pub id: String,
+    pub name: String,
+    #[serde(default = "default_group_kind")]
+    pub kind: OutboundGroupKind,
+    #[serde(default)]
+    pub members: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_member: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lane: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub urltest_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interval: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tolerance: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub managed_by: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -503,6 +546,10 @@ pub struct SubscriptionGroup {
     pub user_agent: Option<String>,
 }
 
+fn default_inbound_protocol() -> String {
+    "mixed".to_string()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InboundPort {
@@ -514,6 +561,47 @@ pub struct InboundPort {
     pub enabled: bool,
     #[serde(default)]
     pub allow_lan: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listen_addr: Option<String>,
+    #[serde(default = "default_inbound_protocol")]
+    pub protocol: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password: Option<String>,
+    #[serde(default = "default_true")]
+    pub bypass_route_mode: bool,
+    #[serde(default = "default_true")]
+    pub export_to_clients: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lane: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub managed_by: Option<String>,
+}
+
+impl Default for InboundPort {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            port: 0,
+            note: String::new(),
+            note_en: String::new(),
+            target: "main".to_string(),
+            enabled: true,
+            allow_lan: false,
+            listen_addr: None,
+            protocol: default_inbound_protocol(),
+            username: None,
+            password: None,
+            bypass_route_mode: true,
+            export_to_clients: true,
+            machine_id: None,
+            lane: None,
+            managed_by: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -840,6 +928,118 @@ fn default_urltest_tolerance() -> u16 {
     50
 }
 
+fn default_router_transparent_mode() -> String {
+    "redirect_tproxy".to_string()
+}
+
+fn default_router_redirect_port() -> u16 {
+    5331
+}
+
+fn default_router_tproxy_port() -> u16 {
+    5332
+}
+
+fn default_router_dns_in_port() -> u16 {
+    5333
+}
+
+fn default_router_listen_interfaces() -> Vec<String> {
+    vec!["br-lan".to_string(), "wt0".to_string()]
+}
+
+fn default_router_routing_mark() -> u32 {
+    100
+}
+
+fn default_router_tproxy_mark() -> u32 {
+    101
+}
+
+fn default_router_route_table() -> u32 {
+    100
+}
+
+fn default_router_export_host() -> String {
+    "198.51.100.4".to_string()
+}
+
+fn default_router_web_port() -> u16 {
+    8880
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RouterSettings {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_router_transparent_mode")]
+    pub transparent_mode: String,
+    #[serde(default = "default_router_redirect_port")]
+    pub redirect_port: u16,
+    #[serde(default = "default_router_tproxy_port")]
+    pub tproxy_port: u16,
+    #[serde(default = "default_router_dns_in_port")]
+    pub dns_in_port: u16,
+    #[serde(default = "default_true")]
+    pub ipv6_enabled: bool,
+    #[serde(default = "default_true")]
+    pub proxy_router_self: bool,
+    #[serde(default = "default_router_listen_interfaces")]
+    pub listen_interfaces: Vec<String>,
+    #[serde(default = "default_router_routing_mark")]
+    pub routing_mark: u32,
+    #[serde(default = "default_router_tproxy_mark")]
+    pub tproxy_mark: u32,
+    #[serde(default = "default_router_route_table")]
+    pub route_table: u32,
+    #[serde(default)]
+    pub wan_direct_cidrs: Vec<String>,
+    #[serde(default)]
+    pub direct_domain_suffixes: Vec<String>,
+    #[serde(default = "default_true")]
+    pub adblock_enabled: bool,
+    #[serde(default)]
+    pub persist_connection_history: bool,
+    #[serde(default = "default_router_export_host")]
+    pub export_host: String,
+    #[serde(default = "default_true")]
+    pub port_auth_enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port_auth_username: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port_auth_password: Option<String>,
+    #[serde(default = "default_router_web_port")]
+    pub web_port: u16,
+}
+
+impl Default for RouterSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            transparent_mode: default_router_transparent_mode(),
+            redirect_port: default_router_redirect_port(),
+            tproxy_port: default_router_tproxy_port(),
+            dns_in_port: default_router_dns_in_port(),
+            ipv6_enabled: true,
+            proxy_router_self: true,
+            listen_interfaces: default_router_listen_interfaces(),
+            routing_mark: default_router_routing_mark(),
+            tproxy_mark: default_router_tproxy_mark(),
+            route_table: default_router_route_table(),
+            wan_direct_cidrs: Vec::new(),
+            direct_domain_suffixes: Vec::new(),
+            adblock_enabled: true,
+            persist_connection_history: false,
+            export_host: default_router_export_host(),
+            port_auth_enabled: true,
+            port_auth_username: None,
+            port_auth_password: None,
+            web_port: default_router_web_port(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
@@ -939,6 +1139,8 @@ pub struct AppSettings {
     pub service_mode: String,
     #[serde(default = "default_tun_route_exclude_cidrs")]
     pub tun_route_exclude_cidrs: Vec<String>,
+    #[serde(default)]
+    pub router: RouterSettings,
 }
 
 impl AppSettings {
@@ -960,6 +1162,14 @@ impl AppSettings {
             s.app_proxy_block_quic_when_needed = false;
             s.app_proxy_windivert_dir = None;
             s.service_mode.clear();
+            s.router.persist_connection_history = false;
+            s.router.export_host.clear();
+            s.router.web_port = 0;
+            s.router.listen_interfaces.clear();
+            s.router.wan_direct_cidrs.clear();
+            s.router.proxy_router_self = false;
+            s.router.tproxy_mark = 0;
+            s.router.route_table = 0;
             s
         }
         strip_non_core(self.clone()) != strip_non_core(other.clone())
@@ -1031,6 +1241,7 @@ impl Default for AppSettings {
             app_proxy_windivert_dir: None,
             service_mode: default_service_mode(),
             tun_route_exclude_cidrs: default_tun_route_exclude_cidrs(),
+            router: RouterSettings::default(),
         }
     }
 }

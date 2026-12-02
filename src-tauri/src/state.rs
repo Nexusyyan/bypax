@@ -435,6 +435,7 @@ impl AppState {
             .map_err(|_| "store lock poisoned".to_string())?;
         let nodes = store.list_nodes().map_err(|e| e.to_string())?;
         let chains = store.list_proxy_chains().map_err(|e| e.to_string())?;
+        let groups = store.list_groups().map_err(|e| e.to_string())?;
         let rules = store.list_rules().map_err(|e| e.to_string())?;
         let app_rules = store.list_app_proxy_rules().map_err(|e| e.to_string())?;
         let extra_ports = store.list_inbound_ports().map_err(|e| e.to_string())?;
@@ -443,6 +444,7 @@ impl AppState {
         SingBox114Compiler::compile(&CompileInput {
             nodes: &nodes,
             chains: &chains,
+            groups: &groups,
             rules: &rules,
             app_rules: &app_rules,
             extra_ports: &extra_ports,
