@@ -9,20 +9,20 @@ use bypax_appproxy::{
     preset_to_rule, AppPresetStatus, AppRuleTestQuery, AppRuleTestTrace, ExternalChildAlert,
     InstalledAppItem, ProcessTracker, RouteRegressionEvalContext, RuleEngine,
 };
-use bypax_core::compiler::{chain_outbound_tag, SingBox114Compiler};
+use bypax_core::compiler::{chain_outbound_tag, group_outbound_tag, SingBox114Compiler};
 use bypax_core::control::ControlClient;
 use bypax_core::core_manager::{CoreDownloadProgressEvent, CoreUpdateCheckReport};
 use bypax_core::exit_ip::{test_exit_ip_provider_direct, ExitIpProbeConfig};
 use bypax_core::model::{
     AppProxyRule, AppSettings, CaptureMode, CompileOutput, ConnectionHistoryRecord, ConnectionItem,
-    CoreInfo, ExitIpInfo, ExitIpReport, InboundPort, LatencyResult, LogEntry, NodeIR,
-    PlatformTrafficStat, PreflightReport, ProxyChain, RouteMode, RouteRegressionCase,
-    RouteRegressionRunReport, RouteTestResult, RulePresetSpec, SimpleRoutingRule,
-    SubscriptionCommitResult, SubscriptionGroup, SubscriptionRefreshPreview, SubscriptionUndoInfo,
-    SubscriptionUndoResult, TrafficSample, XraySidecarInfo,
+    CoreInfo, ExitIpInfo, ExitIpReport, InboundPort, LatencyResult, LiveGroupStatus, LogEntry,
+    NodeIR, OutboundGroup, PlatformTrafficStat, PreflightReport, ProxyChain, RouteMode,
+    RouteRegressionCase, RouteRegressionRunReport, RouteTestResult, RulePresetSpec,
+    SimpleRoutingRule, SubscriptionCommitResult, SubscriptionGroup, SubscriptionRefreshPreview,
+    SubscriptionUndoInfo, SubscriptionUndoResult, TrafficSample, XraySidecarInfo,
 };
 use bypax_core::parser::{parse_payload, ImportSummary};
-use bypax_core::route_eval::evaluate_route_target;
+use bypax_core::route_eval::evaluate_route_target_with_groups;
 use bypax_core::rule_cache::RuleSetStatus;
 use bypax_core::storage::{classify_platform, extract_host, rule_preset_catalog};
 use bypax_core::tester::{
@@ -55,6 +55,8 @@ pub struct BootstrapPayload {
     pub settings: AppSettings,
     pub nodes: Vec<NodeIR>,
     pub chains: Vec<ProxyChain>,
+    pub groups: Vec<OutboundGroup>,
+    pub group_states: Vec<LiveGroupStatus>,
     pub subscriptions: Vec<SubscriptionGroup>,
     pub subscription_undos: Vec<SubscriptionUndoInfo>,
     pub rules: Vec<SimpleRoutingRule>,
@@ -84,6 +86,7 @@ pub struct LiveMonitorPayload {
     pub app_proxy_status: Option<AppProxyStatusDto>,
     pub local_direct_bytes: u64,
     pub local_reject_count: u64,
+    pub group_states: Vec<LiveGroupStatus>,
 }
 
 #[derive(Debug, Serialize)]
@@ -107,6 +110,21 @@ pub struct SelectNodeResult {
 pub struct ChainMutationResult {
     pub chains: Vec<ProxyChain>,
     pub compiled: CompileOutput,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupMutationResult {
+    pub groups: Vec<OutboundGroup>,
+    pub compiled: CompileOutput,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SelectGroupMemberResult {
+    pub group_id: String,
+    pub outbound_tag: String,
+    pub selected: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -248,6 +266,7 @@ pub async fn get_bootstrap_state(state: State<'_, AppState>) -> Result<Bootstrap
         mut settings,
         nodes,
         chains,
+        groups,
         subscriptions,
         subscription_undos,
         rules,
@@ -263,6 +282,7 @@ pub async fn get_bootstrap_state(state: State<'_, AppState>) -> Result<Bootstrap
             store.load_settings().map_err(|e| e.to_string())?,
             store.list_nodes().map_err(|e| e.to_string())?,
             store.list_proxy_chains().map_err(|e| e.to_string())?,
+            store.list_groups().map_err(|e| e.to_string())?,
             store.list_subscriptions().map_err(|e| e.to_string())?,
             store.list_subscription_undos().map_err(|e| e.to_string())?,
             store.list_rules().map_err(|e| e.to_string())?,
@@ -307,6 +327,7 @@ pub async fn get_bootstrap_state(state: State<'_, AppState>) -> Result<Bootstrap
         .probe_windivert_with_service(None, service_status.connected)
         .await;
     let app_proxy_status = state.query_app_proxy_status().await;
+    let group_states = state.query_live_group_states().await;
     let cli_info = state.get_cli_integration_info();
 
     Ok(BootstrapPayload {
@@ -318,6 +339,8 @@ pub async fn get_bootstrap_state(state: State<'_, AppState>) -> Result<Bootstrap
         settings,
         nodes,
         chains,
+        groups,
+        group_states,
         subscriptions,
         subscription_undos,
         rules,
@@ -1038,10 +1061,13 @@ pub async fn select_main_node(
     };
 
     let mut hot_switched = false;
-    let selector_tag = id
-        .strip_prefix("chain:")
-        .map(chain_outbound_tag)
-        .unwrap_or_else(|| id.clone());
+    let selector_tag = if let Some(gid) = id.strip_prefix("group:") {
+        group_outbound_tag(gid)
+    } else if let Some(cid) = id.strip_prefix("chain:") {
+        chain_outbound_tag(cid)
+    } else {
+        id.clone()
+    };
     if running {
         if let Ok(client) = ControlClient::new(control_port, &state.control_secret) {
             if client.select_proxy("main-exit", &selector_tag).await.is_ok() {
@@ -1380,7 +1406,7 @@ pub fn list_running_processes(
     state: State<'_, AppState>,
     filter: Option<String>,
 ) -> Result<Vec<ProcessInfoDto>, String> {
-    let (app_rules, nodes, chains, bypass_lan) = {
+    let (app_rules, nodes, chains, groups, bypass_lan) = {
         let store = state
             .store
             .lock()
@@ -1390,11 +1416,13 @@ pub fn list_running_processes(
             store.list_app_proxy_rules().map_err(|e| e.to_string())?,
             store.list_nodes().map_err(|e| e.to_string())?,
             store.list_proxy_chains().map_err(|e| e.to_string())?,
+            store.list_groups().map_err(|e| e.to_string())?,
             s.app_proxy_bypass_lan,
         )
     };
-    let bindings =
-        bypax_core::compiler::build_app_proxy_target_bindings(&app_rules, &nodes, &chains);
+    let bindings = bypax_core::compiler::build_app_proxy_target_bindings_with_groups(
+        &app_rules, &nodes, &chains, &groups,
+    );
     let engine = RuleEngine::from_rules(&app_rules, &bindings, bypass_lan, &[]).ok();
 
     let needle = filter
@@ -1864,7 +1892,7 @@ pub fn test_route_target(
     input: String,
     process_name: Option<String>,
 ) -> Result<RouteTestResult, String> {
-    let (settings, rules, nodes, chains) = {
+    let (settings, rules, nodes, chains, groups) = {
         let store = state
             .store
             .lock()
@@ -1874,16 +1902,18 @@ pub fn test_route_target(
             store.list_rules().map_err(|e| e.to_string())?,
             store.list_nodes().map_err(|e| e.to_string())?,
             store.list_proxy_chains().map_err(|e| e.to_string())?,
+            store.list_groups().map_err(|e| e.to_string())?,
         )
     };
     let sb = state.core_manager.resolve_binary_path();
-    Ok(evaluate_route_target(
+    Ok(evaluate_route_target_with_groups(
         &input,
         process_name.as_deref(),
         &settings,
         &rules,
         &nodes,
         &chains,
+        &groups,
         Some(&state.rule_cache),
         sb.as_deref(),
     ))
@@ -3323,6 +3353,7 @@ pub async fn get_live_monitor(state: State<'_, AppState>) -> Result<LiveMonitorP
                     .lock()
                     .map(|l| l.snapshot())
                     .unwrap_or_default();
+                let group_states = state.query_live_group_states().await;
 
                 return Ok(LiveMonitorPayload {
                     core_running: running,
@@ -3337,6 +3368,7 @@ pub async fn get_live_monitor(state: State<'_, AppState>) -> Result<LiveMonitorP
                     app_proxy_status,
                     local_direct_bytes,
                     local_reject_count,
+                    group_states,
                 });
             }
         }
@@ -3350,6 +3382,7 @@ pub async fn get_live_monitor(state: State<'_, AppState>) -> Result<LiveMonitorP
         .lock()
         .map(|l| l.snapshot())
         .unwrap_or_default();
+    let group_states = state.query_live_group_states().await;
 
     Ok(LiveMonitorPayload {
         core_running: running,
@@ -3364,7 +3397,193 @@ pub async fn get_live_monitor(state: State<'_, AppState>) -> Result<LiveMonitorP
         app_proxy_status,
         local_direct_bytes,
         local_reject_count,
+        group_states,
     })
+}
+
+#[tauri::command]
+pub fn list_groups(state: State<'_, AppState>) -> Result<Vec<OutboundGroup>, String> {
+    let store = state
+        .store
+        .lock()
+        .map_err(|_| "store lock poisoned".to_string())?;
+    store.list_groups().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn save_group(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    mut group: OutboundGroup,
+) -> Result<GroupMutationResult, String> {
+    group.name = group.name.trim().to_string();
+    if group.name.is_empty() {
+        return Err("Group name cannot be empty".to_string());
+    }
+    if group.id.trim().is_empty() {
+        group.id = format!("grp-{}", uuid::Uuid::new_v4().simple());
+    }
+    group.members = group
+        .members
+        .into_iter()
+        .map(|m| m.trim().to_string())
+        .filter(|m| !m.is_empty())
+        .collect();
+    if group.members.is_empty() {
+        return Err("Group must contain at least one member node".to_string());
+    }
+
+    let groups = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| "store lock poisoned".to_string())?;
+        store.upsert_group(&group).map_err(|e| e.to_string())?;
+        store.list_groups().map_err(|e| e.to_string())?
+    };
+    state.fallback_watchdog.clear_group(&group.id);
+    if state.is_core_running() {
+        state.reload_core_if_running_async().await?;
+    }
+    let compiled = state.compile_current()?;
+    state.push_log(
+        "INFO",
+        format!(
+            "group: saved [{}] ({:?}, {} member(s))",
+            group.name,
+            group.kind,
+            group.members.len()
+        ),
+    );
+    notify_sync(&app);
+    Ok(GroupMutationResult { groups, compiled })
+}
+
+#[tauri::command]
+pub async fn delete_group(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<GroupMutationResult, String> {
+    let clean_id = id.trim().to_string();
+    let target_ref = format!("group:{}", clean_id);
+    let groups = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| "store lock poisoned".to_string())?;
+        store.delete_group(&clean_id).map_err(|e| e.to_string())?;
+        if let Ok(mut settings) = store.load_settings() {
+            if settings.main_node_id.as_deref() == Some(target_ref.as_str()) {
+                let nodes = store.list_nodes().unwrap_or_default();
+                settings.main_node_id =
+                    pick_fallback_main_node_id(&nodes, state.xray_manager.is_installed());
+                let _ = store.save_settings(&settings);
+            }
+        }
+        store.list_groups().map_err(|e| e.to_string())?
+    };
+    state.fallback_watchdog.clear_group(&clean_id);
+    if state.is_core_running() {
+        state.reload_core_if_running_async().await?;
+    }
+    let compiled = state.compile_current()?;
+    state.push_log("INFO", format!("group: deleted [{}]", clean_id));
+    notify_sync(&app);
+    Ok(GroupMutationResult { groups, compiled })
+}
+
+#[tauri::command]
+pub async fn select_group_member(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    group_id: String,
+    member: String,
+) -> Result<SelectGroupMemberResult, String> {
+    let (control_port, group_opt) = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| "store lock poisoned".to_string())?;
+        let s = store.load_settings().map_err(|e| e.to_string())?;
+        let g = store
+            .list_groups()
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .find(|x| x.id == group_id);
+        (s.control_port, g)
+    };
+    if !state.is_core_running() {
+        return Err("Proxy core is not running".to_string());
+    }
+    let tag = group_outbound_tag(&group_id);
+    let client = ControlClient::new(control_port, &state.control_secret)
+        .map_err(|e| e.to_string())?;
+    client
+        .select_proxy(&tag, &member)
+        .await
+        .map_err(|e| e.to_string())?;
+    if let Some(ref g) = group_opt {
+        state.fallback_watchdog.record_manual_select(g, &member);
+    }
+    state.push_log(
+        "INFO",
+        format!("group: selected [{}] -> {} (0ms hot-switch)", tag, member),
+    );
+    notify_sync(&app);
+    Ok(SelectGroupMemberResult {
+        group_id,
+        outbound_tag: tag,
+        selected: member,
+    })
+}
+
+#[tauri::command]
+pub async fn probe_group_now(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    group_id: String,
+) -> Result<Vec<LiveGroupStatus>, String> {
+    if !state.is_core_running() {
+        return Ok(state.query_live_group_states().await);
+    }
+    let (control_port, test_url, group_opt) = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| "store lock poisoned".to_string())?;
+        let s = store.load_settings().map_err(|e| e.to_string())?;
+        let g = store
+            .list_groups()
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .find(|x| x.id == group_id);
+        (s.control_port, s.latency_test_url, g)
+    };
+    if let Some(group) = group_opt {
+        if let Ok(client) = ControlClient::new(control_port, &state.control_secret) {
+            if let Some(ev) = state
+                .fallback_watchdog
+                .probe_group_now(&client, &group, &test_url)
+                .await
+            {
+                let verb = if ev.is_failback { "failback" } else { "failover" };
+                let delay_str = ev
+                    .delay_ms
+                    .map(|ms| format!(" ({}ms)", ms))
+                    .unwrap_or_default();
+                state.push_log(
+                    "INFO",
+                    format!(
+                        "{}: manual probe switched group [{}] {} -> {}{}",
+                        verb, ev.group_name, ev.from_member, ev.to_member, delay_str
+                    ),
+                );
+            }
+        }
+    }
+    notify_sync(&app);
+    Ok(state.query_live_group_states().await)
 }
 
 #[tauri::command]

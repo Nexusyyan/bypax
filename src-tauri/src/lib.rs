@@ -526,11 +526,17 @@ pub fn run() {
                             let settings = store.load_settings().ok()?;
                             let nodes = store.list_nodes().ok().unwrap_or_default();
                             let chains = store.list_proxy_chains().ok().unwrap_or_default();
+                            let groups = store.list_groups().ok().unwrap_or_default();
                             let active = settings
                                 .main_node_id
                                 .as_deref()
                                 .and_then(|id| {
-                                    if let Some(cid) = id.strip_prefix("chain:") {
+                                    if let Some(gid) = id.strip_prefix("group:") {
+                                        groups
+                                            .iter()
+                                            .find(|g| g.id == gid)
+                                            .map(|g| g.name.clone())
+                                    } else if let Some(cid) = id.strip_prefix("chain:") {
                                         chains
                                             .iter()
                                             .find(|c| c.id == cid)
@@ -575,6 +581,25 @@ pub fn run() {
                         tray::update_tray_tooltip(&bg_handle, &tip);
                     } else {
                         tray::update_tray_tooltip(&bg_handle, "Bypax - Stopped");
+                    }
+                }
+            });
+
+            // Background priority-failover watchdog for custom Fallback outbound groups.
+            let fw_handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                let mut interval = tokio::time::interval(Duration::from_secs(5));
+                loop {
+                    interval.tick().await;
+                    let Some(state) = fw_handle.try_state::<AppState>() else {
+                        continue;
+                    };
+                    if !state.is_core_running() {
+                        continue;
+                    }
+                    let events = state.tick_fallback_groups().await;
+                    if !events.is_empty() {
+                        let _ = fw_handle.emit("bypax-state-sync", ());
                     }
                 }
             });
@@ -657,6 +682,11 @@ pub fn run() {
             commands::save_proxy_chain,
             commands::delete_proxy_chain,
             commands::test_proxy_chain_delay,
+            commands::list_groups,
+            commands::save_group,
+            commands::delete_group,
+            commands::select_group_member,
+            commands::probe_group_now,
             commands::probe_exit_ip,
             commands::run_batch_real_delay,
             commands::probe_single_exit_ip,

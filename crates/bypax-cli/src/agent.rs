@@ -1,12 +1,12 @@
 use crate::service_cmd::query_os_service_status;
 use anyhow::{anyhow, bail, Result};
 use bypax_appproxy::{AppRuleTestQuery, ProcessTracker, RuleEngine, SnapshotProcessTracker};
-use bypax_core::compiler::build_app_proxy_target_bindings;
+use bypax_core::compiler::build_app_proxy_target_bindings_with_groups;
 use bypax_core::core_manager::CoreManager;
 use bypax_core::exit_ip::ExitIpProbeConfig;
 use bypax_core::model::{AppProxyRule, CaptureMode, NodeIR, RouteMode};
 use bypax_core::netguard::NetGuard;
-use bypax_core::route_eval::evaluate_route_target;
+use bypax_core::route_eval::evaluate_route_target_with_groups;
 use bypax_core::rule_cache::RuleCache;
 use bypax_core::storage::{redact_settings_for_cli, DataPaths, Store};
 use bypax_core::tester::{batch_real_delay_ext, BatchTestOptions};
@@ -689,16 +689,18 @@ impl AgentClient {
         let rules = store.list_rules()?;
         let nodes = store.list_nodes()?;
         let chains = store.list_proxy_chains()?;
+        let groups = store.list_groups()?;
         let rule_cache = RuleCache::new(self.paths.rule_sets_dir.clone());
         let core_mgr = CoreManager::new(self.paths.core_dir.clone());
         let bin = core_mgr.resolve_binary_path();
-        let res = evaluate_route_target(
+        let res = evaluate_route_target_with_groups(
             input,
             process_name.as_deref(),
             &settings,
             &rules,
             &nodes,
             &chains,
+            &groups,
             Some(&rule_cache),
             bin.as_deref(),
         );
@@ -959,7 +961,7 @@ impl AgentClient {
             }
         }
 
-        let (rules, nodes, chains, bypass_lan) = self
+        let (rules, nodes, chains, groups, bypass_lan) = self
             .open_store()
             .and_then(|s| {
                 let st = s.load_settings()?;
@@ -967,12 +969,13 @@ impl AgentClient {
                     s.list_app_proxy_rules()?,
                     s.list_nodes()?,
                     s.list_proxy_chains()?,
+                    s.list_groups()?,
                     st.app_proxy_bypass_lan,
                 ))
             })
-            .unwrap_or_else(|_| (Vec::new(), Vec::new(), Vec::new(), true));
+            .unwrap_or_else(|_| (Vec::new(), Vec::new(), Vec::new(), Vec::new(), true));
 
-        let bindings = build_app_proxy_target_bindings(&rules, &nodes, &chains);
+        let bindings = build_app_proxy_target_bindings_with_groups(&rules, &nodes, &chains, &groups);
         let engine = RuleEngine::from_rules(&rules, &bindings, bypass_lan, &[]).ok();
         let tracker = SnapshotProcessTracker::new(Duration::from_millis(500));
 

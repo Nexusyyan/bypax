@@ -6,11 +6,13 @@ use crate::firewall::{
 use crate::scheduler::{sync_all_router_geo, GeoSyncReport};
 use anyhow::{anyhow, Context, Result};
 use bypax_core::compiler::{
-    auto_group_outbound_tag, group_outbound_tag, CompileInput, CompilePlatform, SingBox114Compiler,
+    group_outbound_tag, CompileInput, CompilePlatform, SingBox114Compiler,
 };
 use bypax_core::control::ControlClient;
 use bypax_core::core_manager::CoreManager;
+use bypax_core::failover::FallbackWatchdog;
 use bypax_core::logging::{RotatingLogFile, DEFAULT_MAX_LOG_BYTES};
+pub use bypax_core::model::LiveGroupStatus;
 use bypax_core::model::{
     AppProxyRule, AppSettings, CompileOutput, CoreInfo, InboundPort, LatencyProgressEvent,
     LatencyResult, NodeIR, OutboundGroup, PreflightReport, ProxyChain, RouteCaseStatus, RouteMode,
@@ -18,7 +20,7 @@ use bypax_core::model::{
     SimpleRoutingRule, SubscriptionGroup, TrafficSample,
 };
 use bypax_core::parser::parse_payload;
-use bypax_core::route_eval::evaluate_route_target;
+use bypax_core::route_eval::evaluate_route_target_with_groups;
 use bypax_core::rule_cache::RuleCache;
 use bypax_core::storage::{rule_preset_catalog, DataPaths, Store};
 use bypax_core::supervisor::{CoreSupervisor, LogRing, MAX_LOG_RING_ENTRIES};
@@ -44,16 +46,6 @@ use tracing::{error, info, warn};
 pub struct RouterSseEvent {
     pub event: String,
     pub payload: Value,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct LiveGroupStatus {
-    pub group_id: String,
-    pub outbound_tag: String,
-    pub active_member: Option<String>,
-    pub auto_winner: Option<String>,
-    pub delay_ms: Option<i32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -136,6 +128,7 @@ pub struct RouterRuntime {
     core_binary_cache: Mutex<Option<CachedCoreBinaryMeta>>,
     last_error: Mutex<Option<String>>,
     reload_lock: tokio::sync::Mutex<()>,
+    fallback_watchdog: Arc<FallbackWatchdog>,
 }
 
 impl RouterRuntime {
@@ -221,6 +214,7 @@ impl RouterRuntime {
             core_binary_cache: Mutex::new(None),
             last_error: Mutex::new(None),
             reload_lock: tokio::sync::Mutex::new(()),
+            fallback_watchdog: Arc::new(FallbackWatchdog::new()),
         });
         rt.push_log("info", "Bypax Router daemon initialized");
         Ok(rt)
@@ -508,6 +502,7 @@ impl RouterRuntime {
                 }
                 if rt.is_core_running() {
                     consecutive_dead = 0;
+                    rt.tick_fallback_groups().await;
                     continue;
                 }
                 consecutive_dead = consecutive_dead.saturating_add(1);
@@ -658,6 +653,42 @@ impl RouterRuntime {
         report
     }
 
+    pub async fn tick_fallback_groups(&self) {
+        if !self.is_core_running() {
+            return;
+        }
+        let (groups, test_url) = match self.store.lock() {
+            Ok(store) => (
+                store.list_groups().unwrap_or_default(),
+                store
+                    .load_settings()
+                    .map(|s| s.latency_test_url)
+                    .unwrap_or_default(),
+            ),
+            Err(_) => return,
+        };
+        let Ok(client) = self.control_client() else {
+            return;
+        };
+        let events = self
+            .fallback_watchdog
+            .tick_due_groups(&client, &groups, &test_url)
+            .await;
+        if !events.is_empty() {
+            for ev in &events {
+                let verb = if ev.is_failback { "failback" } else { "failover" };
+                self.push_log(
+                    "info",
+                    format!(
+                        "{}: group [{}] switched {} -> {}",
+                        verb, ev.group_name, ev.from_member, ev.to_member
+                    ),
+                );
+            }
+            self.emit_state_sync();
+        }
+    }
+
     pub async fn query_live_group_states(&self) -> Vec<LiveGroupStatus> {
         let groups = self
             .store
@@ -665,67 +696,15 @@ impl RouterRuntime {
             .ok()
             .and_then(|s| s.list_groups().ok())
             .unwrap_or_default();
-        if !self.is_core_running() {
-            return groups
-                .into_iter()
-                .map(|g| LiveGroupStatus {
-                    outbound_tag: group_outbound_tag(&g.id),
-                    group_id: g.id,
-                    active_member: None,
-                    auto_winner: None,
-                    delay_ms: None,
-                })
-                .collect();
-        }
-        let proxies_map = match self.control_client() {
-            Ok(client) => client
-                .get_proxies()
-                .await
-                .ok()
-                .and_then(|v| v.get("proxies").cloned())
-                .and_then(|v| v.as_object().cloned())
-                .unwrap_or_default(),
-            Err(_) => serde_json::Map::new(),
+        let running = self.is_core_running();
+        let client = if running {
+            self.control_client().ok()
+        } else {
+            None
         };
-
-        groups
-            .into_iter()
-            .map(|g| {
-                let tag = group_outbound_tag(&g.id);
-                let auto_tag = auto_group_outbound_tag(&g.id);
-                let active_member = proxies_map
-                    .get(&tag)
-                    .and_then(|p| p.get("now"))
-                    .and_then(|v| v.as_str())
-                    .map(String::from);
-                let auto_winner = proxies_map
-                    .get(&auto_tag)
-                    .and_then(|p| p.get("now"))
-                    .and_then(|v| v.as_str())
-                    .map(String::from);
-                let lookup_tag = match active_member.as_deref() {
-                    Some(cur) if cur == auto_tag => auto_winner.as_deref().unwrap_or(cur),
-                    Some(cur) => cur,
-                    None => tag.as_str(),
-                };
-                let delay_ms = proxies_map
-                    .get(lookup_tag)
-                    .and_then(|p| p.get("history"))
-                    .and_then(|h| h.as_array())
-                    .and_then(|arr| arr.last())
-                    .and_then(|item| item.get("delay"))
-                    .and_then(|d| d.as_i64())
-                    .filter(|&d| d > 0)
-                    .map(|d| d as i32);
-                LiveGroupStatus {
-                    group_id: g.id,
-                    outbound_tag: tag,
-                    active_member,
-                    auto_winner,
-                    delay_ms,
-                }
-            })
-            .collect()
+        self.fallback_watchdog
+            .query_live_group_states(client.as_ref(), &groups, running)
+            .await
     }
 
     pub async fn build_gateway_status(&self) -> Result<GatewayStatusDto> {
@@ -815,6 +794,7 @@ impl RouterRuntime {
             "nodes": nodes,
             "chains": chains,
             "groups": groups,
+            "groupStates": gateway_status.group_states,
             "subscriptions": subscriptions,
             "subscriptionUndos": subscription_undos,
             "rules": rules,
@@ -842,6 +822,7 @@ impl RouterRuntime {
             .map(|l| l.snapshot())
             .unwrap_or_default();
 
+        let group_states = self.query_live_group_states().await;
         if !running {
             return Ok(json!({
                 "coreRunning": false,
@@ -853,6 +834,7 @@ impl RouterRuntime {
                     active_connections: 0,
                 },
                 "logs": logs,
+                "groupStates": group_states,
             }));
         }
 
@@ -884,6 +866,7 @@ impl RouterRuntime {
                 active_connections: conns.len(),
             },
             "logs": logs,
+            "groupStates": group_states,
         }))
     }
 
@@ -978,6 +961,7 @@ impl RouterRuntime {
                         .map_err(|_| anyhow!("store lock poisoned"))?;
                     store.upsert_group(&group)?;
                 }
+                self.fallback_watchdog.clear_group(&group.id);
                 let _ = self.reload_if_running().await;
                 let compiled = self.compile_current()?;
                 self.emit_state_sync();
@@ -995,6 +979,7 @@ impl RouterRuntime {
                         .map_err(|_| anyhow!("store lock poisoned"))?;
                     store.delete_group(id)?;
                 }
+                self.fallback_watchdog.clear_group(id);
                 let _ = self.reload_if_running().await;
                 let compiled = self.compile_current()?;
                 self.emit_state_sync();
@@ -1010,11 +995,51 @@ impl RouterRuntime {
                 let member = params["member"]
                     .as_str()
                     .ok_or_else(|| anyhow!("missing member"))?;
+                let group_opt = self
+                    .store
+                    .lock()
+                    .ok()
+                    .and_then(|s| s.list_groups().ok())
+                    .and_then(|list| list.into_iter().find(|g| g.id == group_id));
                 let tag = group_outbound_tag(group_id);
                 let client = self.control_client()?;
                 client.select_proxy(&tag, member).await?;
+                if let Some(ref g) = group_opt {
+                    self.fallback_watchdog.record_manual_select(g, member);
+                }
                 self.emit_state_sync();
                 Ok(json!({ "groupId": group_id, "outboundTag": tag, "selected": member }))
+            }
+            "probe_group_now" => {
+                let group_id = params["groupId"]
+                    .as_str()
+                    .ok_or_else(|| anyhow!("missing groupId"))?;
+                if self.is_core_running() {
+                    let (group_opt, test_url) = self
+                        .store
+                        .lock()
+                        .ok()
+                        .map(|s| {
+                            let g = s
+                                .list_groups()
+                                .ok()
+                                .and_then(|list| list.into_iter().find(|x| x.id == group_id));
+                            let url = s
+                                .load_settings()
+                                .map(|st| st.latency_test_url)
+                                .unwrap_or_default();
+                            (g, url)
+                        })
+                        .unwrap_or((None, String::new()));
+                    if let (Some(group), Ok(client)) = (group_opt, self.control_client()) {
+                        let _ = self
+                            .fallback_watchdog
+                            .probe_group_now(&client, &group, &test_url)
+                            .await;
+                    }
+                    self.emit_state_sync();
+                }
+                Ok(serde_json::to_value(self.query_live_group_states().await)?)
             }
             "select_main_node" => {
                 let id = params["id"].as_str().ok_or_else(|| anyhow!("missing id"))?;
@@ -1257,7 +1282,7 @@ impl RouterRuntime {
                 Ok(json!(removed))
             }
             "run_route_regression_cases" => {
-                let (cases, routing_rules, settings, nodes, chains) = {
+                let (cases, routing_rules, settings, nodes, chains, groups) = {
                     let store = self
                         .store
                         .lock()
@@ -1268,6 +1293,7 @@ impl RouterRuntime {
                         store.load_settings()?,
                         store.list_nodes()?,
                         store.list_proxy_chains()?,
+                        store.list_groups()?,
                     )
                 };
                 let sb = self.core_manager.resolve_binary_path();
@@ -1278,13 +1304,14 @@ impl RouterRuntime {
                 let mut results = Vec::with_capacity(cases.len());
 
                 for case in &cases {
-                    let eval = evaluate_route_target(
+                    let eval = evaluate_route_target_with_groups(
                         &case.target_host,
                         case.process_name.as_deref(),
                         &settings,
                         &routing_rules,
                         &nodes,
                         &chains,
+                        &groups,
                         Some(&self.rule_cache),
                         sb.as_deref(),
                     );
@@ -1370,7 +1397,7 @@ impl RouterRuntime {
                     .as_str()
                     .ok_or_else(|| anyhow!("missing input"))?;
                 let proc_name = params["processName"].as_str();
-                let (settings, nodes, chains, rules) = {
+                let (settings, nodes, chains, groups, rules) = {
                     let store = self
                         .store
                         .lock()
@@ -1379,17 +1406,19 @@ impl RouterRuntime {
                         store.load_settings()?,
                         store.list_nodes()?,
                         store.list_proxy_chains()?,
+                        store.list_groups()?,
                         store.list_rules()?,
                     )
                 };
                 let sb_path = self.core_manager.resolve_binary_path();
-                let res: RouteTestResult = evaluate_route_target(
+                let res: RouteTestResult = evaluate_route_target_with_groups(
                     input,
                     proc_name,
                     &settings,
                     &rules,
                     &nodes,
                     &chains,
+                    &groups,
                     Some(&self.rule_cache),
                     sb_path.as_deref(),
                 );

@@ -5,7 +5,7 @@ use bypax_core::compiler::chain_outbound_tag;
 use bypax_core::control::ControlClient;
 use bypax_core::exit_ip::ExitIpProbeConfig;
 use bypax_core::model::{AppProxyRule, CaptureMode, NodeIR, RouteMode};
-use bypax_core::route_eval::evaluate_route_target;
+use bypax_core::route_eval::evaluate_route_target_with_groups;
 use bypax_core::storage::redact_settings_for_cli;
 use bypax_core::tester::{batch_real_delay_ext, BatchTestOptions};
 use bypax_core::updater::{fetch_text_via_channels, CURRENT_APP_VERSION};
@@ -570,7 +570,7 @@ async fn dispatch_ctl_request(
             input,
             process_name,
         } => {
-            let (settings, rules, nodes, chains) = {
+            let (settings, rules, nodes, chains, groups) = {
                 let store = state
                     .store
                     .lock()
@@ -580,16 +580,18 @@ async fn dispatch_ctl_request(
                     store.list_rules().map_err(|e| e.to_string())?,
                     store.list_nodes().map_err(|e| e.to_string())?,
                     store.list_proxy_chains().map_err(|e| e.to_string())?,
+                    store.list_groups().map_err(|e| e.to_string())?,
                 )
             };
             let sb = state.core_manager.resolve_binary_path();
-            let res = evaluate_route_target(
+            let res = evaluate_route_target_with_groups(
                 &input,
                 process_name.as_deref(),
                 &settings,
                 &rules,
                 &nodes,
                 &chains,
+                &groups,
                 Some(&state.rule_cache),
                 sb.as_deref(),
             );
@@ -918,7 +920,7 @@ async fn dispatch_ctl_request(
         }
 
         CtlRequest::ListProcesses { filter } => {
-            let (app_rules, nodes, chains, bypass_lan) = {
+            let (app_rules, nodes, chains, groups, bypass_lan) = {
                 let store = state
                     .store
                     .lock()
@@ -928,11 +930,13 @@ async fn dispatch_ctl_request(
                     store.list_app_proxy_rules().map_err(|e| e.to_string())?,
                     store.list_nodes().map_err(|e| e.to_string())?,
                     store.list_proxy_chains().map_err(|e| e.to_string())?,
+                    store.list_groups().map_err(|e| e.to_string())?,
                     s.app_proxy_bypass_lan,
                 )
             };
-            let bindings =
-                bypax_core::compiler::build_app_proxy_target_bindings(&app_rules, &nodes, &chains);
+            let bindings = bypax_core::compiler::build_app_proxy_target_bindings_with_groups(
+                &app_rules, &nodes, &chains, &groups,
+            );
             let engine = RuleEngine::from_rules(&app_rules, &bindings, bypass_lan, &[]).ok();
 
             let needle = filter
@@ -1052,18 +1056,25 @@ async fn dispatch_ctl_request(
                     .map_err(|_| "store lock poisoned".to_string())?;
                 store.delete_group(&id).map_err(|e| e.to_string())?
             };
+            state.fallback_watchdog.clear_group(&id);
             let _ = state.reload_core_if_running_async().await?;
             Ok((json!({ "deleted": removed, "id": id }), true))
         }
 
         CtlRequest::SelectGroupMember { group_id, member } => {
-            let control_port = state
-                .store
-                .lock()
-                .map_err(|_| "store lock poisoned".to_string())?
-                .load_settings()
-                .map_err(|e| e.to_string())?
-                .control_port;
+            let (control_port, group_opt) = {
+                let store = state
+                    .store
+                    .lock()
+                    .map_err(|_| "store lock poisoned".to_string())?;
+                let s = store.load_settings().map_err(|e| e.to_string())?;
+                let g = store
+                    .list_groups()
+                    .map_err(|e| e.to_string())?
+                    .into_iter()
+                    .find(|x| x.id == group_id);
+                (s.control_port, g)
+            };
             let tag = bypax_core::compiler::group_outbound_tag(&group_id);
             let client = ControlClient::new(control_port, &state.control_secret)
                 .map_err(|e| e.to_string())?;
@@ -1071,6 +1082,9 @@ async fn dispatch_ctl_request(
                 .select_proxy(&tag, &member)
                 .await
                 .map_err(|e| e.to_string())?;
+            if let Some(ref g) = group_opt {
+                state.fallback_watchdog.record_manual_select(g, &member);
+            }
             Ok((
                 json!({ "groupId": group_id, "outboundTag": tag, "selected": member }),
                 true,
