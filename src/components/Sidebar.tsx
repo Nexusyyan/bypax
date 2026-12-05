@@ -7,15 +7,14 @@ import {
   Globe,
   Layers,
   Network,
-  Power,
   Server,
   Settings,
-  ShieldCheck,
   Waypoints,
 } from "lucide-react";
 import type { Dict } from "../i18n";
 import type {
   CoreInfo,
+  LiveGroupStatus,
   NavTab,
   NodeIR,
   OutboundGroup,
@@ -41,19 +40,17 @@ interface SidebarProps {
   connectionCount: number;
   dnsFakeIp: boolean;
   hasAppUpdate: boolean;
-  takeoverSummary: string;
   mainNode: NodeIR | null;
   mainChain: ProxyChain | null;
   mainGroup?: OutboundGroup | null;
+  mainGroupState?: LiveGroupStatus | null;
+  mainGroupActiveLabel?: string | null;
   mainNodeTesting: boolean;
   onRetestMainNode: () => void;
   onCheckExitIp?: (target: string, label?: string) => void;
   mixedPort: number;
   coreInfo: CoreInfo;
-  coreBusy: boolean;
-  onToggleProxyPower: () => void;
   onCopyProxyAddress: () => void;
-  onOpenTakeoverPopover: () => void;
 }
 
 type SidebarMode = "full" | "compact" | "rail";
@@ -88,19 +85,17 @@ export function Sidebar({
   connectionCount,
   dnsFakeIp,
   hasAppUpdate,
-  takeoverSummary,
   mainNode,
   mainChain,
   mainGroup = null,
+  mainGroupState = null,
+  mainGroupActiveLabel = null,
   mainNodeTesting,
   onRetestMainNode,
   onCheckExitIp,
   mixedPort,
   coreInfo,
-  coreBusy,
-  onToggleProxyPower,
   onCopyProxyAddress,
-  onOpenTakeoverPopover,
 }: SidebarProps) {
   const [mode, setMode] = useState<SidebarMode>(computeSidebarMode);
   const isRouter = runtimeKind === "router";
@@ -197,11 +192,13 @@ export function Sidebar({
       : mainNode
         ? mainNode.remark
         : "";
-  const delay = mainChain
-    ? mainChain.realDelayMs ?? null
-    : mainNode
-      ? mainNode.realDelayMs ?? null
-      : null;
+  const delay = mainGroup
+    ? mainGroupState?.delayMs ?? null
+    : mainChain
+      ? mainChain.realDelayMs ?? null
+      : mainNode
+        ? mainNode.realDelayMs ?? null
+        : null;
   const beaconColorVar = mainNodeTesting
     ? "var(--accent-focus)"
     : delay != null
@@ -291,7 +288,7 @@ export function Sidebar({
         ))}
       </nav>
 
-      {/* Bottom Active Exit & One-Line Takeover Summary Card */}
+      {/* Compact Main Exit Card (takeover/power/NetGuard live in TitleBar) */}
       {isRail ? (
         <div className="flex flex-col items-center gap-2 border-t border-[var(--border-hairline)] pt-2.5">
           {hasActiveExit ? (
@@ -318,7 +315,7 @@ export function Sidebar({
             </button>
           ) : (
             <span
-              title={takeoverSummary}
+              title={dict.nav.noNodeSelected}
               className="h-2.5 w-2.5 rounded-full"
               style={{
                 backgroundColor: hasRecoveryFault
@@ -340,40 +337,18 @@ export function Sidebar({
               <Globe className="h-3.5 w-3.5" strokeWidth={1.6} />
             </button>
           )}
-          <button
-            type="button"
-            disabled={coreBusy}
-            onClick={onToggleProxyPower}
-            title={
-              isRouter
-                ? coreInfo.running
-                  ? dict.nav.stopCore
-                  : dict.nav.startCore
-                : coreInfo.running
-                  ? dict.nav.disconnectProxy
-                  : dict.nav.connectProxy
-            }
-            aria-label={
-              isRouter
-                ? coreInfo.running
-                  ? dict.nav.stopCore
-                  : dict.nav.startCore
-                : coreInfo.running
-                  ? dict.nav.disconnectProxy
-                  : dict.nav.connectProxy
-            }
-            className={`${coreInfo.running ? "ui-btn-secondary" : "ui-btn-primary"} h-8 w-8 p-0`}
-          >
-            <Power className="h-3.5 w-3.5" strokeWidth={1.7} />
-          </button>
         </div>
       ) : (
-        <div className="ui-card space-y-2.5 p-3">
+        <div className="ui-card space-y-2 p-3">
           <div className="flex items-center justify-between text-[11px] text-[var(--text-secondary)]">
             <span className="inline-flex items-center gap-1.5 font-medium">
               <span
                 className="h-1.5 w-1.5 rounded-full"
-                style={{ backgroundColor: "var(--accent-focus)" }}
+                style={{
+                  backgroundColor: mainGroupState?.failedOver
+                    ? "var(--warning-dot)"
+                    : "var(--accent-focus)",
+                }}
               />
               {dict.nav.mainNodeLabel}
             </span>
@@ -434,11 +409,20 @@ export function Sidebar({
             )}
           </div>
 
+          {mainGroup && mainGroupActiveLabel && (
+            <div
+              className="truncate text-[11px] text-[var(--text-secondary)]"
+              title={mainGroupActiveLabel}
+            >
+              {mainGroupActiveLabel}
+            </div>
+          )}
+
           {hasActiveExit && (
             <div className="flex items-center justify-between text-[11px]">
               <span className="rounded-[6px] border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-1.5 py-0.5 font-mono text-[var(--text-secondary)]">
                 {mainGroup
-                  ? `GRP ${mainGroup.members.length}`
+                  ? `${mainGroup.kind === "fallback" ? "FB" : "GRP"} ${mainGroup.members.length}`
                   : mainChain
                     ? `${mainChain.hops.length}H`
                     : mainNode
@@ -473,58 +457,6 @@ export function Sidebar({
                   {mainNodeTesting ? "..." : formatLatency(delay)}
                 </span>
               </button>
-            </div>
-          )}
-
-          {/* One-Line Takeover Summary (clickable to open TitleBar Takeover Popover on desktop) */}
-          {isRouter ? (
-            <div
-              className="truncate rounded-[8px] border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2 py-1 text-[11px] text-[var(--text-secondary)]"
-              title={takeoverSummary}
-            >
-              {takeoverSummary}
-            </div>
-          ) : (
-            <button
-              type="button"
-              onClick={onOpenTakeoverPopover}
-              className="w-full truncate rounded-[8px] border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2 py-1 text-left text-[11px] text-[var(--text-secondary)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--text-primary)] cursor-pointer"
-              title={`${takeoverSummary} (${dict.nav.openTakeoverMenu})`}
-            >
-              {takeoverSummary}
-            </button>
-          )}
-
-          <button
-            type="button"
-            disabled={coreBusy}
-            onClick={onToggleProxyPower}
-            className={`w-full ${coreInfo.running ? "ui-btn-secondary" : "ui-btn-primary"} h-7 text-[12px]`}
-          >
-            <Power className="h-3 w-3" strokeWidth={1.7} />
-            {isRouter
-              ? coreInfo.running
-                ? dict.nav.stopCore
-                : dict.nav.startCore
-              : coreInfo.running
-                ? dict.nav.disconnectProxy
-                : dict.nav.connectProxy}
-          </button>
-
-          {!isRouter && (
-            <div className="flex items-center justify-between border-t border-[var(--border-hairline)] pt-2 text-[11px] text-[var(--text-secondary)]">
-              <span className="inline-flex items-center gap-1">
-                <ShieldCheck className="h-3.5 w-3.5 text-[var(--text-secondary)]" strokeWidth={1.5} />
-                {dict.nav.netguard}
-              </span>
-              <span
-                className="font-medium"
-                style={{
-                  color: coreInfo.netguardArmed ? "var(--success-text)" : "var(--text-secondary)",
-                }}
-              >
-                {coreInfo.netguardArmed ? dict.nav.netguardArmed : dict.nav.netguardReady}
-              </span>
             </div>
           )}
         </div>

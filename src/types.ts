@@ -26,7 +26,7 @@ export type NavTab =
   | "monitor"
   | "core"
   | "settings";
-export type OutboundGroupKind = "selector" | "urltest" | "auto_selector";
+export type OutboundGroupKind = "selector" | "urltest" | "auto_selector" | "fallback";
 export type Locale = "zh-CN" | "en";
 export type ThemeMode = "system" | "light" | "dark";
 export type NodeSubGroupMode = "none" | "machine" | "server" | "region" | "protocol" | "custom";
@@ -124,6 +124,7 @@ export interface OutboundGroup {
   urltestUrl?: string | null;
   interval?: string | null;
   tolerance?: number | null;
+  autoFailback?: boolean;
   managedBy?: string | null;
 }
 
@@ -642,6 +643,9 @@ export interface LiveGroupStatus {
   activeMember?: string | null;
   autoWinner?: string | null;
   delayMs?: number | null;
+  failedOver?: boolean;
+  unhealthyMembers?: string[];
+  lastCheckedAt?: number | null;
 }
 
 export interface GatewayStatusDto {
@@ -983,6 +987,7 @@ export interface BootstrapPayload {
   nodes: NodeIR[];
   chains: ProxyChain[];
   groups?: OutboundGroup[];
+  groupStates?: LiveGroupStatus[];
   subscriptions: SubscriptionGroup[];
   subscriptionUndos?: SubscriptionUndoInfo[];
   rules: SimpleRoutingRule[];
@@ -1011,6 +1016,7 @@ export interface LiveMonitorPayload {
   appProxyStatus?: AppProxyStatusDto | null;
   localDirectBytes?: number;
   localRejectCount?: number;
+  groupStates?: LiveGroupStatus[];
 }
 
 export interface ImportSummary {

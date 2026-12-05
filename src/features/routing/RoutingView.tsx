@@ -24,6 +24,7 @@ import { SegmentedControl } from "../../components/SegmentedControl";
 import type { Dict } from "../../i18n";
 import type {
   InboundPort,
+  LiveGroupStatus,
   Locale,
   NodeIR,
   OutboundGroup,
@@ -43,6 +44,7 @@ import {
   formatLatency,
   resolveTargetExit,
 } from "../../utils/nodes";
+import { OutboundGroupsPanel } from "./OutboundGroupsPanel";
 import {
   RouteRegressionPanel,
   type RouteRegressionDraftSeed,
@@ -72,6 +74,8 @@ interface RoutingViewProps {
   nodes: NodeIR[];
   chains: ProxyChain[];
   groups?: OutboundGroup[];
+  groupStates?: LiveGroupStatus[];
+  coreRunning?: boolean;
   rules: SimpleRoutingRule[];
   regressionCases: RouteRegressionCase[];
   regressionReport: RouteRegressionRunReport | null;
@@ -87,6 +91,11 @@ interface RoutingViewProps {
   onSaveRule: (rule: SimpleRoutingRule) => void;
   onBatchSaveRules: (rules: SimpleRoutingRule[]) => void;
   onDeleteRule: (id: string) => void;
+  onSaveGroup?: (group: OutboundGroup) => Promise<void>;
+  onDeleteGroup?: (id: string) => Promise<void>;
+  onSelectGroupMember?: (groupId: string, member: string) => Promise<void>;
+  onProbeGroupNow?: (groupId: string) => Promise<void>;
+  onSelectMainNode?: (id: string) => void;
   onSyncRuleSets: (tags: string[]) => Promise<void>;
   onApplyStrategy: (strategyId: string) => Promise<void>;
   onTestRoute: (input: string, processName?: string) => Promise<RouteTestResult | null>;
@@ -108,6 +117,8 @@ export function RoutingView({
   nodes,
   chains,
   groups: outboundGroups = [],
+  groupStates = [],
+  coreRunning = false,
   rules,
   regressionCases,
   regressionReport,
@@ -123,6 +134,11 @@ export function RoutingView({
   onSaveRule,
   onBatchSaveRules,
   onDeleteRule,
+  onSaveGroup,
+  onDeleteGroup,
+  onSelectGroupMember,
+  onProbeGroupNow,
+  onSelectMainNode,
   onSyncRuleSets,
   onApplyStrategy,
   onTestRoute,
@@ -543,13 +559,23 @@ export function RoutingView({
     return ["ALL", ...cats];
   }, [rulePresets]);
 
+  const mainGroup =
+    mainNodeId && mainNodeId.startsWith("group:")
+      ? outboundGroups.find((g) => g.id === mainNodeId.slice("group:".length)) ?? null
+      : null;
   const mainChain =
-    mainNodeId && mainNodeId.startsWith("chain:")
+    !mainGroup && mainNodeId && mainNodeId.startsWith("chain:")
       ? chains.find((c) => c.id === mainNodeId.slice("chain:".length)) ?? null
       : null;
-  const mainNode = mainChain
-    ? null
-    : nodes.find((n) => n.id === mainNodeId) ?? nodes[0] ?? null;
+  const mainNode =
+    mainGroup || mainChain
+      ? null
+      : nodes.find((n) => n.id === mainNodeId) ?? nodes[0] ?? null;
+  const groupStateById = useMemo(
+    () => new Map(groupStates.map((s) => [s.groupId, s])),
+    [groupStates],
+  );
+  const nodeById = useMemo(() => new Map(nodes.map((n) => [n.id, n])), [nodes]);
   const activePortsList = [
     mixedPort,
     ...extraPorts.filter((p) => p.enabled).map((p) => p.port),
@@ -680,6 +706,7 @@ export function RoutingView({
           routeMode={routeMode}
           nodes={nodes}
           chains={chains}
+          groups={outboundGroups}
           rules={rules}
           ruleSets={ruleSets}
           mainNodeId={mainNodeId}
@@ -770,6 +797,7 @@ export function RoutingView({
                     resolvedTarget === "reject" ||
                     resolvedTarget === "main" ||
                     resolvedTarget.startsWith("auto:") ||
+                    resolvedTarget.startsWith("group:") ||
                     resolvedTarget.startsWith("chain:") ||
                     resolvedTarget.startsWith("node:")
                       ? resolvedTarget
@@ -861,6 +889,25 @@ export function RoutingView({
           </div>
         </div>
 
+        {/* Custom Outbound Policy & Failover Groups */}
+        {onSaveGroup && onDeleteGroup && onSelectGroupMember && onProbeGroupNow && onSelectMainNode && (
+          <OutboundGroupsPanel
+            dict={dict}
+            nodes={nodes}
+            chains={chains}
+            groups={outboundGroups}
+            groupStates={groupStates}
+            rules={rules}
+            mainNodeId={mainNodeId}
+            coreRunning={coreRunning}
+            onSaveGroup={onSaveGroup}
+            onDeleteGroup={onDeleteGroup}
+            onSelectGroupMember={onSelectGroupMember}
+            onProbeGroupNow={onProbeGroupNow}
+            onSelectMainNode={onSelectMainNode}
+          />
+        )}
+
         {/* Savable Offline Route Regression Cases */}
         <RouteRegressionPanel
           dict={dict}
@@ -869,6 +916,7 @@ export function RoutingView({
           running={runningRegression}
           nodes={nodes}
           chains={chains}
+          groups={outboundGroups}
           mainNodeId={mainNodeId}
           draftSeed={caseDraftSeed}
           onSaveCase={onSaveRegressionCase}
@@ -970,8 +1018,20 @@ export function RoutingView({
                 mainNodeId,
                 targetLabels,
                 chains,
+                outboundGroups,
               );
               const showAutoHint = r.target.startsWith("auto:") && resolved.node !== null;
+              const liveGroupState = r.target.startsWith("group:")
+                ? groupStateById.get(r.target.slice("group:".length)) ?? null
+                : null;
+              const liveGroupActiveTag = liveGroupState
+                ? liveGroupState.activeMember?.startsWith("auto-") && liveGroupState.autoWinner
+                  ? liveGroupState.autoWinner
+                  : liveGroupState.activeMember ?? null
+                : null;
+              const liveGroupNode = liveGroupActiveTag
+                ? nodeById.get(liveGroupActiveTag) ?? null
+                : null;
               const rsStatus = r.ruleSet ? ruleSetMap.get(r.ruleSet) : undefined;
               return (
                 <div
@@ -1039,6 +1099,30 @@ export function RoutingView({
                         />
                         {resolved.node.realDelayMs != null && (
                           <span className="shrink-0">({formatLatency(resolved.node.realDelayMs)})</span>
+                        )}
+                      </div>
+                    )}
+                    {r.target.startsWith("group:") && coreRunning && liveGroupNode && (
+                      <div
+                        className="flex items-center gap-1 truncate pl-0.5 font-mono text-[11px] num-tabular"
+                        style={{
+                          color: liveGroupState?.failedOver
+                            ? "var(--warning-text)"
+                            : "var(--success-text)",
+                        }}
+                      >
+                        <span className="shrink-0">
+                          {liveGroupState?.failedOver
+                            ? dict.routing.groupStatusFailedOverTo
+                            : dict.routing.groupStatusActiveNow}
+                        </span>
+                        <NodeLabel
+                          remark={liveGroupNode.remark}
+                          region={liveGroupNode.region}
+                          size="xs"
+                        />
+                        {liveGroupState?.delayMs != null && liveGroupState.delayMs > 0 && (
+                          <span className="shrink-0">({formatLatency(liveGroupState.delayMs)})</span>
                         )}
                       </div>
                     )}
@@ -1117,7 +1201,15 @@ export function RoutingView({
                   <span className="shrink-0 text-[var(--text-secondary)]">
                     {dict.routing.followMain}
                   </span>
-                  {mainChain ? (
+                  {mainGroup ? (
+                    <span className="inline-flex min-w-0 items-center gap-1.5">
+                      <Layers
+                        className="h-3.5 w-3.5 shrink-0 text-[var(--accent-focus)]"
+                        strokeWidth={1.6}
+                      />
+                      <span className="truncate">{mainGroup.name}</span>
+                    </span>
+                  ) : mainChain ? (
                     <span className="inline-flex min-w-0 items-center gap-1.5">
                       <Waypoints
                         className="h-3.5 w-3.5 shrink-0 text-[var(--accent-focus)]"

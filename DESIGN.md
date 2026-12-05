@@ -237,15 +237,15 @@ Groups are separated by `12px` spacing and a `1px` hairline divider (no uppercas
 | System | Settings | `settings` | `Settings` | `--accent-focus` dot when update available |
 
 - **Responsive Sidebar Widths:**
-  - `>= 1200px`: `212px` full sidebar + bottom Active Exit & Takeover Summary card
-  - `1000px - 1199px`: `188px` compact sidebar + bottom card
-  - `< 1000px`: `64px` icon rail (tooltips on hover/focus; bottom card condenses to status dot + core toggle)
+  - `>= 1200px`: `212px` full sidebar + compact bottom **Main Exit** card (active node/chain/group name, active failover member subtitle, protocol/group badge, clickable latency beacon, `:10808` port copy -- takeover summary, master power, and NetGuard live exclusively in the TitleBar Takeover Popover to avoid chrome duplication)
+  - `1000px - 1199px`: `188px` compact sidebar + compact bottom **Main Exit** card
+  - `< 1000px`: `64px` icon rail (tooltips on hover/focus; bottom condenses to clickable signal beacon)
 
 ### 5.2 Unified Plain-Language Takeover Mental Model (TitleBar, Sidebar & Tray Popover)
 Users answer two clean questions without seeing technical implementation jargon:
 1. **Mode (`Rule | Global | Direct`):** How captured traffic is routed.
 2. **Traffic Takeover (`Takeover Status Pill` -> `344px` Takeover Popover):** Which apps enter Bypax:
-   - **Master Power (`Connect` / `Disconnect`):** Sidebar footer and Tray header expose a single `Power` action (`Connect` / `Disconnect`). Connecting starts the proxy core and restores the user's last active takeover profile (defaulting to System Proxy on first use); disconnecting cleanly stops the core, disarms System Proxy via NetGuard, and releases any privileged capture session.
+   - **Master Power (`Connect` / `Disconnect`):** TitleBar Takeover Popover footer and Tray header expose a single `Power` action (`Connect` / `Disconnect`). Connecting starts the proxy core and restores the user's last active takeover profile (defaulting to System Proxy on first use); disconnecting cleanly stops the core, disarms System Proxy via NetGuard, and releases any privileged capture session.
    - **Lightweight On-Demand Takeover:**
      - **System Proxy** switch: Proxy-aware apps (browsers, terminals). Coexists with App Proxy.
      - **App Proxy** switch (with active rule count + quick link to `Apps`): Transparent per-app capture for IDEs, CLIs, and non-proxy-aware apps.
@@ -256,7 +256,7 @@ Users answer two clean questions without seeing technical implementation jargon:
 ### 5.3 Frameless TitleBar (`44px`) Responsive Ladder
 
 - **Platform Chrome Alignment:** Windows places native window controls (`46x44`, close hover `#C42B1C` white glyph) on the far right and renders the monochrome brand tile + wordmark on the left. macOS uses native `Overlay` traffic lights (`x: 16, y: 22`) on the far left and omits the duplicate top-left brand tile/wordmark, leaving the traffic-light inset clean (`padding-left: 82px`). The TitleBar never displays underlying engine version numbers.
-- **Calm Center Discipline:** Across ALL window widths (`940px - 1920px`), the center region contains **ONLY 2 controls**: `[Rule | Global | Direct]` + ONE unified **Takeover Status Pill** (`Proxy off`, `Local :10808`, `System Proxy`, `App Proxy (N)`, `Sys + Apps (N)`, `TUN All-Traffic`, amber dot on recovery fault, spinner while switching).
+- **Calm Center Discipline & Zero Throughput Jitter:** Across ALL window widths (`940px - 1920px`), the center region contains **ONLY 2 controls**: `[Rule | Global | Direct]` + ONE unified **Takeover Status Pill** (`Proxy off`, `Local :10808`, `System Proxy`, `App Proxy (N)`, `Sys + Apps (N)`, `TUN All-Traffic`, amber dot on recovery fault, spinner while switching). Both Down/Up throughput readouts occupy fixed `84px` right-aligned `tabular-nums` slots, and at `>= 1160px` the TitleBar uses a symmetric 3-column CSS Grid (`grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)]`) so live speed fluctuations never shift the centered controls.
 
 | Window Width | TitleBar Composition |
 | :--- | :--- |
@@ -273,11 +273,13 @@ Users answer two clean questions without seeing technical implementation jargon:
 ### 5.5 Core View Specifications
 - **`NodesView`:**
   1. Top-right header keeps strictly **2 action buttons**: `Test Latency` (runs Real-Delay + optional integrated Exit IP verification over the warm keep-alive tunnel) and `+ Add Node` (opens unified `DraggableDialog` with `Links / Base64 / JSON / YAML`, `Add by Parameters`, and `Subscription URL`).
-  2. Every subscription always renders in the group tab strip (even 0-node or failed-sync subscriptions), with subtle `Link2` icon, inline hover/active `Refresh` + `Edit Card` micro-buttons, and right-click context menu.
+  2. Every subscription always renders in the group tab strip (even 0-node or failed-sync subscriptions), with subtle `Link2` icon, collapsible `.sub-tab-actions` (`inline-size: 0` at rest via `interpolate-size: allow-keywords`, smoothly expanding to reveal `Refresh` + `Edit Card` micro-buttons only on hover, focus-within, active, or refreshing so inactive tabs stay compact with zero trailing whitespace), and right-click context menu.
   3. Search bar uses responsive width (`w-[220px] sm:w-[244px] xl:w-[268px]`) with inline `X` clear button and non-truncating placeholder across `940px - 1440px` in EN & zh-CN.
   4. Locked 7-column resizable table (`Node Name | Proto | Address | Rules | Exit | Latency | Action`) with strict header-cell alignment parity, `ResizeObserver`-driven scrollbar-gutter sync (`paddingRight` on header), clickable sort on `Node Name` & `Latency`, drag-to-resize column dividers persisted to `localStorage` (`bypax-nodes-col-widths-v2`), and `Auto-Fit Columns` via divider double-click, header right-click menu, or compact toolbar button.
   5. Dedicated `Exit` column displays clickable verified country flag + 2-letter ISO code pill (with subtle amber mismatch dot when verified country differs from remark flag), opening a `w-[292px]` Exit IP Details Popover with location, IP + copy + IPv4/IPv6 badge, ISP/ASN, source timestamp, `Re-check`, and `Change API` shortcut.
   6. Nodes requiring Xray outbound features (`XHTTP`, `ECH`, `VLESS Encryption`) display compact `XHTTP`/`ECH` micro-tags and clickable amber `Needs Xray` guidance when the optional plugin is not installed.
+- **`RoutingView`:**
+  1. Dedicated **Outbound Policy Groups** card (`OutboundGroupsPanel`) directly below the Route Tester supporting 4 strategies -- **Priority Failover (`fallback`)** with ordered members, live Clash API health-check watchdog, amber failover badge, unhealthy member indicators, 1-click `Probe health now`, and per-group `autoFailback` (2-consecutive-healthy debounce), plus **Auto Speedtest (`urltest`)**, **Auto + Manual Lock (`auto_selector`)**, and **Manual Switch (`selector`)** -- with 1-click machine quick-fill (auto-sorted UDP -> TCP) and full target integration across Routing Rules, Flow Canvas, App Proxy Rules, Main Exit, and Route Tester / Regression cases.
 - **`CoreView`:**
   1. Primary Proxy Core Binary banner keeps strictly **2 visible labeled buttons** (`Check Update` + `Download Core` / `Update to {tag}`) plus a quiet `...` overflow menu (`Import Binary`, `Restart Core`, `Start / Stop Core`, `Open Data & Logs Folder`, `Copy Binary Path`).
   2. Optional **Xray Outbound Plugin** card directly below uses the exact same lean **2 visible labeled buttons** (`Check Update` + `Download Plugin` / `Update to {tag}` + streaming progress bar) plus `...` overflow menu (`Import Local Binary...`, `Copy Binary Path`, `Uninstall Plugin`).

@@ -45,6 +45,7 @@ import type {
   ImportSummary,
   InboundPort,
   LatencyProgressEvent,
+  LiveGroupStatus,
   Locale,
   LogEntry,
   NavTab,
@@ -285,6 +286,7 @@ export default function App() {
     () => api.isWeb() && !api.getWebToken(),
   );
   const [groups, setGroups] = useState<OutboundGroup[]>([]);
+  const [groupStates, setGroupStates] = useState<LiveGroupStatus[]>([]);
   const [gatewayStatus, setGatewayStatus] = useState<GatewayStatusDto | null>(null);
   const [syncingGeo, setSyncingGeo] = useState(false);
   const [captureMode, setCaptureMode] = useState<CaptureMode>("off");
@@ -292,7 +294,6 @@ export default function App() {
   const [captureError, setCaptureError] = useState<string | null>(null);
   const [authPromptTarget, setAuthPromptTarget] = useState<CaptureMode | null>(null);
   const [authBusyLabel, setAuthBusyLabel] = useState<string | null>(null);
-  const [takeoverOpenNonce, setTakeoverOpenNonce] = useState<number>(0);
   const [settingsFocusReq, setSettingsFocusReq] = useState<{
     section: "exitIp";
     nonce: number;
@@ -451,6 +452,7 @@ export default function App() {
       setNodes(data.nodes);
       setChains(data.chains ?? []);
       setGroups(data.groups ?? []);
+      setGroupStates(data.groupStates ?? data.gatewayStatus?.groupStates ?? []);
       setGatewayStatus(data.gatewayStatus ?? null);
       setSubscriptions(data.subscriptions);
       setSubscriptionUndos(data.subscriptionUndos ?? []);
@@ -637,11 +639,17 @@ export default function App() {
         }
         setLocalDirectBytes(snap.localDirectBytes ?? 0);
         setLocalRejectCount(snap.localRejectCount ?? 0);
+        if (snap.groupStates) {
+          setGroupStates(snap.groupStates);
+        }
         setDownHistory((prev) => [...prev.slice(1), snap.traffic.downBytesPerSec]);
         setUpHistory((prev) => [...prev.slice(1), snap.traffic.upBytesPerSec]);
         if (runtimeKind === "router" && tick % 2 === 1) {
           const gw = await api.getGatewayStatus();
           setGatewayStatus(gw);
+          if (gw.groupStates) {
+            setGroupStates(gw.groupStates);
+          }
         }
       } catch (err) {
         if (isWebAuthError(err)) {
@@ -659,6 +667,27 @@ export default function App() {
     if (!id || !id.startsWith("group:")) return null;
     return groups.find((g) => g.id === id.slice("group:".length)) ?? null;
   }, [groups, settings.mainNodeId]);
+
+  const mainGroupState = useMemo(() => {
+    if (!mainGroup) return null;
+    return groupStates.find((s) => s.groupId === mainGroup.id) ?? null;
+  }, [groupStates, mainGroup]);
+
+  const mainGroupActiveLabel = useMemo(() => {
+    if (!mainGroup || !mainGroupState) return null;
+    const rawTag =
+      mainGroupState.activeMember &&
+      mainGroupState.activeMember.startsWith("auto-") &&
+      mainGroupState.autoWinner
+        ? mainGroupState.autoWinner
+        : mainGroupState.activeMember;
+    if (!rawTag) return null;
+    const matchedNode = nodes.find((n) => n.id === rawTag);
+    if (matchedNode) return matchedNode.remark;
+    const matchedChain = chains.find((c) => `chain-${c.id}` === rawTag || c.id === rawTag);
+    if (matchedChain) return matchedChain.name;
+    return rawTag;
+  }, [chains, mainGroup, mainGroupState, nodes]);
 
   const mainChain = useMemo(() => {
     if (mainGroup) return null;
@@ -1032,7 +1061,11 @@ export default function App() {
       const seq = ++mainProbeSeqRef.current;
       setMainNodeTesting(true);
       try {
-        if (targetId.startsWith("chain:")) {
+        if (targetId.startsWith("group:")) {
+          const gid = targetId.slice("group:".length);
+          const nextStates = await api.probeGroupNow(gid);
+          setGroupStates(nextStates);
+        } else if (targetId.startsWith("chain:")) {
           const cid = targetId.slice("chain:".length);
           const res = await api.testProxyChainDelay(cid);
           setChains((prev) =>
@@ -1616,7 +1649,16 @@ export default function App() {
       const res = await api.saveGroup(group);
       setGroups(res.groups);
       setCompiled(res.compiled);
-      void api.getGatewayStatus().then(setGatewayStatus).catch(() => {});
+      if (runtimeKind === "router") {
+        void api.getGatewayStatus().then((gw) => {
+          setGatewayStatus(gw);
+          if (gw.groupStates) setGroupStates(gw.groupStates);
+        }).catch(() => {});
+      } else {
+        void api.getLiveMonitor().then((snap) => {
+          if (snap.groupStates) setGroupStates(snap.groupStates);
+        }).catch(() => {});
+      }
       pushToast(dict.toast.groupSaved);
     } catch (err) {
       pushToast(String(err), "err");
@@ -1628,7 +1670,13 @@ export default function App() {
       const res = await api.deleteGroup(id);
       setGroups(res.groups);
       setCompiled(res.compiled);
-      void api.getGatewayStatus().then(setGatewayStatus).catch(() => {});
+      setGroupStates((prev) => prev.filter((s) => s.groupId !== id));
+      if (runtimeKind === "router") {
+        void api.getGatewayStatus().then((gw) => {
+          setGatewayStatus(gw);
+          if (gw.groupStates) setGroupStates(gw.groupStates);
+        }).catch(() => {});
+      }
       pushToast(dict.toast.groupDeleted, "neutral");
     } catch (err) {
       pushToast(String(err), "err");
@@ -1638,8 +1686,27 @@ export default function App() {
   const handleSelectGroupMember = async (groupId: string, member: string) => {
     try {
       await api.selectGroupMember(groupId, member);
-      void api.getGatewayStatus().then(setGatewayStatus).catch(() => {});
+      if (runtimeKind === "router") {
+        void api.getGatewayStatus().then((gw) => {
+          setGatewayStatus(gw);
+          if (gw.groupStates) setGroupStates(gw.groupStates);
+        }).catch(() => {});
+      } else {
+        void api.getLiveMonitor().then((snap) => {
+          if (snap.groupStates) setGroupStates(snap.groupStates);
+        }).catch(() => {});
+      }
       pushToast(dict.toast.groupSelected);
+    } catch (err) {
+      pushToast(String(err), "err");
+    }
+  };
+
+  const handleProbeGroupNow = async (groupId: string) => {
+    try {
+      const nextStates = await api.probeGroupNow(groupId);
+      setGroupStates(nextStates);
+      pushToast(dict.toast.groupProbed);
     } catch (err) {
       pushToast(String(err), "err");
     }
@@ -2127,7 +2194,6 @@ export default function App() {
         enabledAppCount={enabledAppCount}
         hasRecoveryFault={hasRecoveryFault}
         takeoverSummary={routerSummary}
-        takeoverOpenNonce={takeoverOpenNonce}
         authPromptTarget={authPromptTarget}
         authBusyLabel={authBusyLabel}
         traffic={traffic}
@@ -2183,19 +2249,17 @@ export default function App() {
             Boolean(appUpdateReport?.updateAvailable) ||
             appUpdateState.stage === "ready_to_restart"
           }
-          takeoverSummary={routerSummary}
           mainNode={mainNode}
           mainChain={mainChain}
           mainGroup={mainGroup}
+          mainGroupState={mainGroupState}
+          mainGroupActiveLabel={mainGroupActiveLabel}
           mainNodeTesting={mainNodeTesting}
           onRetestMainNode={() => void handleProbeMainNode()}
           onCheckExitIp={handleOpenExitIp}
           mixedPort={settings.mixedPort}
           coreInfo={coreInfo}
-          coreBusy={coreBusy}
-          onToggleProxyPower={() => void handleToggleProxyPower()}
           onCopyProxyAddress={() => handleCopyText(`http://127.0.0.1:${settings.mixedPort}`)}
-          onOpenTakeoverPopover={() => setTakeoverOpenNonce((n) => n + 1)}
         />
 
         {/* Mandatory 1px hairline border separating L-chrome (#0B1120/#F6F7F9) from inset canvas (#0D1117/#FFFFFF) */}
@@ -2313,6 +2377,7 @@ export default function App() {
               captureSwitching={captureSwitching}
               nodes={nodes}
               chains={chains}
+              outboundGroups={groups}
               mainNodeId={settings.mainNodeId}
               appRules={appRules}
               appPresets={appPresets}
@@ -2358,6 +2423,8 @@ export default function App() {
               nodes={nodes}
               chains={chains}
               groups={groups}
+              groupStates={groupStates}
+              coreRunning={coreInfo.running}
               rules={rules}
               regressionCases={routeRegressionCases}
               regressionReport={regressionReport}
@@ -2373,6 +2440,11 @@ export default function App() {
               onSaveRule={(r) => void handleSaveRule(r)}
               onBatchSaveRules={(batch) => void handleBatchSaveRules(batch)}
               onDeleteRule={(id) => void handleDeleteRule(id)}
+              onSaveGroup={handleSaveGroup}
+              onDeleteGroup={handleDeleteGroup}
+              onSelectGroupMember={handleSelectGroupMember}
+              onProbeGroupNow={handleProbeGroupNow}
+              onSelectMainNode={(id) => void handleSelectMainNode(id)}
               onSyncRuleSets={handleSyncRuleSets}
               onApplyStrategy={handleApplyStrategy}
               onTestRoute={handleTestRoute}

@@ -1319,7 +1319,19 @@ function ensureInit(): void {
           tolerance: 50,
         },
       ]
-    : [];
+    : [
+        {
+          id: "g-hk-failover",
+          name: "HK IPLC Failover",
+          kind: "fallback",
+          members: ["n-hk-01", "n-hk-01-wss", "n-sg-01"],
+          defaultMember: "n-hk-01",
+          machineId: "hk-iplc",
+          region: "HK",
+          interval: "30s",
+          autoFailback: true,
+        },
+      ];
   store.liveGroupStates = isRouter
     ? [
         {
@@ -1372,7 +1384,18 @@ function ensureInit(): void {
           delayMs: 214,
         },
       ]
-    : [];
+    : [
+        {
+          groupId: "g-hk-failover",
+          outboundTag: "grp-g-hk-failover",
+          activeMember: "n-hk-01",
+          autoWinner: null,
+          delayMs: 42,
+          failedOver: false,
+          unhealthyMembers: [],
+          lastCheckedAt: NOW_SEC - 12,
+        },
+      ];
   store.subscriptions =
     sc === "empty"
       ? []
@@ -1964,6 +1987,10 @@ export const mockBackend = {
       nodes: store.nodes.map((n) => ({ ...n })),
       chains: store.chains.map((c) => ({ ...c, hops: [...c.hops] })),
       groups: store.groups.map((g) => ({ ...g, members: [...g.members] })),
+      groupStates: store.liveGroupStates.map((s) => ({
+        ...s,
+        unhealthyMembers: s.unhealthyMembers ? [...s.unhealthyMembers] : [],
+      })),
       subscriptions: store.subscriptions.map((s) => ({ ...s })),
       subscriptionUndos: Object.entries(store.subscriptionUndos).map(([subId, snap]) => ({
         subscriptionId: subId,
@@ -2014,6 +2041,20 @@ export const mockBackend = {
     const idx = store.groups.findIndex((g) => g.id === group.id);
     if (idx >= 0) store.groups[idx] = { ...group, members: [...group.members] };
     else store.groups.push({ ...group, members: [...group.members] });
+    const first = group.members[0] ?? null;
+    const stIdx = store.liveGroupStates.findIndex((s) => s.groupId === group.id);
+    if (stIdx < 0 && first) {
+      store.liveGroupStates.push({
+        groupId: group.id,
+        outboundTag: `grp-${group.id}`,
+        activeMember: first,
+        autoWinner: null,
+        delayMs: store.nodes.find((n) => n.id === first)?.realDelayMs ?? 65,
+        failedOver: false,
+        unhealthyMembers: [],
+        lastCheckedAt: Math.floor(Date.now() / 1000),
+      });
+    }
     return {
       groups: store.groups.map((g) => ({ ...g, members: [...g.members] })),
       compiled: buildCompiled(),
@@ -2023,6 +2064,7 @@ export const mockBackend = {
   deleteGroup(id: string): GroupMutationResult {
     ensureInit();
     store.groups = store.groups.filter((g) => g.id !== id);
+    store.liveGroupStates = store.liveGroupStates.filter((s) => s.groupId !== id);
     return {
       groups: store.groups.map((g) => ({ ...g, members: [...g.members] })),
       compiled: buildCompiled(),
@@ -2035,19 +2077,62 @@ export const mockBackend = {
   ): { groupId: string; outboundTag: string; selected: string } {
     ensureInit();
     const outboundTag = `grp-${groupId}`;
+    const grp = store.groups.find((g) => g.id === groupId);
+    const isFailedOver =
+      grp?.kind === "fallback" && grp.members.length > 0 && grp.members[0] !== member;
+    const delayMs = store.nodes.find((n) => n.id === member)?.realDelayMs ?? 65;
     const existing = store.liveGroupStates.find((s) => s.groupId === groupId);
     if (existing) {
       existing.activeMember = member;
+      existing.delayMs = delayMs;
+      existing.failedOver = Boolean(isFailedOver);
     } else {
       store.liveGroupStates.push({
         groupId,
         outboundTag,
         activeMember: member,
         autoWinner: null,
-        delayMs: 65,
+        delayMs,
+        failedOver: Boolean(isFailedOver),
+        unhealthyMembers: [],
+        lastCheckedAt: Math.floor(Date.now() / 1000),
       });
     }
     return { groupId, outboundTag, selected: member };
+  },
+
+  probeGroupNow(groupId: string): LiveGroupStatus[] {
+    ensureInit();
+    const grp = store.groups.find((g) => g.id === groupId);
+    if (grp && grp.members.length > 0) {
+      const healthy = grp.members.find((m) => {
+        const n = store.nodes.find((x) => x.id === m);
+        return !n || (n.realDelayMs ?? 50) > 0;
+      });
+      const chosen = healthy ?? grp.members[0];
+      const delayMs = store.nodes.find((n) => n.id === chosen)?.realDelayMs ?? 58;
+      const unhealthy = grp.members.filter((m) => {
+        const n = store.nodes.find((x) => x.id === m);
+        return n && n.realDelayMs != null && n.realDelayMs < 0;
+      });
+      const existing = store.liveGroupStates.find((s) => s.groupId === groupId);
+      const next: LiveGroupStatus = {
+        groupId,
+        outboundTag: `grp-${groupId}`,
+        activeMember: chosen,
+        autoWinner: grp.kind === "auto_selector" ? chosen : null,
+        delayMs,
+        failedOver: grp.kind === "fallback" && chosen !== grp.members[0],
+        unhealthyMembers: unhealthy,
+        lastCheckedAt: Math.floor(Date.now() / 1000),
+      };
+      if (existing) Object.assign(existing, next);
+      else store.liveGroupStates.push(next);
+    }
+    return store.liveGroupStates.map((s) => ({
+      ...s,
+      unhealthyMembers: s.unhealthyMembers ? [...s.unhealthyMembers] : [],
+    }));
   },
 
   exportSubscriptionUrl(host?: string, format = "base64"): SubscriptionExportUrlDto {
@@ -3583,6 +3668,10 @@ export const mockBackend = {
         store.appProxyStatus.stats.localDirectBytesTx +
         store.appProxyStatus.stats.localDirectBytesRx,
       localRejectCount: store.appProxyStatus.stats.localRejectConnections,
+      groupStates: store.liveGroupStates.map((s) => ({
+        ...s,
+        unhealthyMembers: s.unhealthyMembers ? [...s.unhealthyMembers] : [],
+      })),
     };
   },
 
