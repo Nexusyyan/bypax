@@ -5,6 +5,7 @@ import {
   CheckCircle2,
   FlaskConical,
   HelpCircle,
+  Layers,
   Pencil,
   Play,
   Plus,
@@ -19,6 +20,7 @@ import { SegmentedControl } from "../../components/SegmentedControl";
 import type { Dict } from "../../i18n";
 import type {
   NodeIR,
+  OutboundGroup,
   ProxyChain,
   RouteCaseStatus,
   RouteRegressionCase,
@@ -45,6 +47,7 @@ interface RouteRegressionPanelProps {
   running: boolean;
   nodes: NodeIR[];
   chains: ProxyChain[];
+  groups?: OutboundGroup[];
   mainNodeId?: string | null;
   compact?: boolean;
   draftSeed?: RouteRegressionDraftSeed | null;
@@ -88,6 +91,7 @@ export function RouteRegressionPanel({
   running,
   nodes,
   chains,
+  groups: outboundGroups = [],
   mainNodeId,
   compact = false,
   draftSeed,
@@ -155,6 +159,24 @@ export function RouteRegressionPanel({
     };
 
     const groups: SelectGroup[] = [actionsGroup, autoGroup];
+    if (outboundGroups.length > 0) {
+      groups.push({
+        label: dict.routing.optGroupsGroup,
+        options: outboundGroups.map((g) => ({
+          value: `group:${g.id}`,
+          label: g.name,
+          meta: String(g.members.length),
+          icon: g.region ? (
+            <RegionFlag code={g.region} size="xs" />
+          ) : (
+            <Layers
+              className="h-3 w-3 shrink-0 text-[var(--accent-focus)]"
+              strokeWidth={1.6}
+            />
+          ),
+        })),
+      });
+    }
     if (chains.length > 0) {
       groups.push({
         label: dict.routing.optChainsGroup,
@@ -189,7 +211,7 @@ export function RouteRegressionPanel({
       });
     }
     return groups;
-  }, [availableRegions, chains, dict, mainNodeId, nodes, regionNames]);
+  }, [availableRegions, chains, dict, mainNodeId, nodes, outboundGroups, regionNames]);
 
   const resultByCaseId = useMemo(() => {
     const map = new Map<string, RouteRegressionCaseResult>();
@@ -211,6 +233,10 @@ export function RouteRegressionPanel({
       const code = target.slice(5).toUpperCase();
       if (code === "ALL") return dict.routing.optAutoAll;
       return `${dict.routing.optAutoRegionPrefix} ${regionNames[code] ?? code}`;
+    }
+    if (target.startsWith("group:")) {
+      const grp = outboundGroups.find((g) => g.id === target.slice(6));
+      return grp ? grp.name : target;
     }
     if (target.startsWith("chain:")) {
       const ch = chains.find((c) => c.id === target.slice(6));
@@ -248,6 +274,7 @@ export function RouteRegressionPanel({
       tc.expectedTarget === "reject" ||
       tc.expectedTarget === "main" ||
       tc.expectedTarget.startsWith("auto:") ||
+      tc.expectedTarget.startsWith("group:") ||
       tc.expectedTarget.startsWith("chain:") ||
       tc.expectedTarget.startsWith("node:")
         ? tc.expectedTarget

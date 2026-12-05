@@ -12,6 +12,7 @@ import {
   FolderOpen,
   Globe,
   GripVertical,
+  Layers,
   ListPlus,
   Loader2,
   MoreHorizontal,
@@ -39,6 +40,7 @@ import type {
   InstalledAppItem,
   MissingAppTargetWarning,
   NodeIR,
+  OutboundGroup,
   PlatformKind,
   PrivilegedServiceStatus,
   ProcessInfoDto,
@@ -71,6 +73,7 @@ interface AppsViewProps {
   captureSwitching: boolean;
   nodes: NodeIR[];
   chains: ProxyChain[];
+  outboundGroups?: OutboundGroup[];
   mainNodeId?: string | null;
   appRules: AppProxyRule[];
   appPresets: AppPresetStatus[];
@@ -158,6 +161,7 @@ export function AppsView({
   captureSwitching,
   nodes,
   chains,
+  outboundGroups = [],
   mainNodeId,
   appRules,
   appPresets,
@@ -370,6 +374,24 @@ export function AppsView({
     };
 
     const groups: SelectGroup[] = [primaryGroup, autoGroup];
+    if (outboundGroups.length > 0) {
+      groups.push({
+        label: dict.apps.targetGroup,
+        options: outboundGroups.map((g) => ({
+          value: `group:${g.id}`,
+          label: g.name,
+          meta: String(g.members.length),
+          icon: g.region ? (
+            <RegionFlag code={g.region} size="xs" />
+          ) : (
+            <Layers
+              className="h-3 w-3 shrink-0 text-[var(--accent-focus)]"
+              strokeWidth={1.6}
+            />
+          ),
+        })),
+      });
+    }
     if (chains.length > 0) {
       groups.push({
         label: dict.apps.targetChain,
@@ -399,7 +421,7 @@ export function AppsView({
       });
     }
     return groups;
-  }, [availableRegions, chains, dict, mainNode, nodes, regionNames]);
+  }, [availableRegions, chains, dict, mainNode, nodes, outboundGroups, regionNames]);
 
   // Quiet Recovery Banner fault detection (shared single-source-of-truth with Sidebar/TitleBar/Tray)
   const activeFaultKind = useMemo(

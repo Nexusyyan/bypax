@@ -1563,6 +1563,7 @@ export function GatewayView({
                     className="ui-input h-8 w-full px-2"
                   >
                     <option value="auto_selector">{dict.gateway.groupKindAutoSelector}</option>
+                    <option value="fallback">{dict.gateway.groupKindFallback}</option>
                     <option value="selector">{dict.gateway.groupKindSelector}</option>
                     <option value="urltest">{dict.gateway.groupKindUrltest}</option>
                   </select>

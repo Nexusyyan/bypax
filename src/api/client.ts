@@ -37,6 +37,7 @@ import type {
   InstanceConflictEvent,
   LatencyProgressEvent,
   LatencyResult,
+  LiveGroupStatus,
   LiveMonitorPayload,
   NodeIR,
   OutboundGroup,
@@ -324,6 +325,14 @@ export const api = {
       "select_group_member",
       { groupId, member },
       () => mockBackend.selectGroupMember(groupId, member),
+    );
+  },
+
+  async probeGroupNow(groupId: string): Promise<LiveGroupStatus[]> {
+    return invokeRpc<LiveGroupStatus[]>(
+      "probe_group_now",
+      { groupId },
+      () => mockBackend.probeGroupNow(groupId),
     );
   },
 

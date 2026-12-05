@@ -25,6 +25,7 @@ import {
   Check,
   ChevronRight,
   Globe,
+  Layers,
   LayoutGrid,
   Link2,
   Maximize2,
@@ -52,6 +53,7 @@ import type { Dict } from "../../i18n";
 import type {
   Locale,
   NodeIR,
+  OutboundGroup,
   ProxyChain,
   RouteMode,
   RouteTestResult,
@@ -87,6 +89,7 @@ interface RoutingFlowCanvasProps {
   routeMode: RouteMode;
   nodes: NodeIR[];
   chains: ProxyChain[];
+  groups?: OutboundGroup[];
   rules: SimpleRoutingRule[];
   ruleSets: RuleSetStatus[];
   mainNodeId?: string | null;
@@ -133,7 +136,7 @@ interface RuleNodeData extends Record<string, unknown> {
 
 interface ExitNodeData extends Record<string, unknown> {
   targetValue: string;
-  kind: "main" | "direct" | "reject" | "auto" | "chain" | "node";
+  kind: "main" | "direct" | "reject" | "auto" | "group" | "chain" | "node";
   title: string;
   subtitle?: string;
   regionCode?: string | null;
@@ -161,7 +164,7 @@ type RoutingCanvasNode =
 
 interface PaletteExitItem {
   targetValue: string;
-  kind: "auto" | "chain" | "node";
+  kind: "auto" | "group" | "chain" | "node";
   title: string;
   subtitle: string;
   groupKey: string;
@@ -355,6 +358,10 @@ function RoutingExitCard({ data }: NodeProps<Node<ExitNodeData, "routingExit">>)
             <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-[7px] bg-[var(--danger-bg)] text-[var(--danger-text)]">
               <Ban className="h-3.5 w-3.5" strokeWidth={1.6} />
             </span>
+          ) : data.kind === "group" ? (
+            <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-[7px] bg-[var(--accent-soft)] text-[var(--accent-focus)]">
+              <Layers className="h-3.5 w-3.5" strokeWidth={1.6} />
+            </span>
           ) : data.kind === "chain" ? (
             <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-[7px] bg-[var(--accent-soft)] text-[var(--accent-focus)]">
               <Waypoints className="h-3.5 w-3.5" strokeWidth={1.6} />
@@ -542,6 +549,7 @@ function RoutingFlowInner({
   routeMode,
   nodes,
   chains,
+  groups: outboundGroups = [],
   rules,
   ruleSets,
   mainNodeId,
@@ -653,7 +661,14 @@ function RoutingFlowInner({
     };
 
     // 1. Main Exit
-    const mainResolved = resolveTargetExit("main", nodes, mainNodeId, targetLabels, chains);
+    const mainResolved = resolveTargetExit(
+      "main",
+      nodes,
+      mainNodeId,
+      targetLabels,
+      chains,
+      outboundGroups,
+    );
     pushUnique({
       targetValue: "main",
       kind: "main",
@@ -679,7 +694,22 @@ function RoutingFlowInner({
       subtitle: dict.routing.canvasRejectSub,
     });
 
-    // 3. Saved Proxy Chains
+    // 3. Saved Outbound Policy Groups & Proxy Chains
+    for (const g of outboundGroups) {
+      const preview = g.members
+        .slice(0, 3)
+        .map((mid) => nodeById.get(mid)?.remark || mid)
+        .join(" -> ");
+      pushUnique({
+        targetValue: `group:${g.id}`,
+        kind: "group",
+        title: g.name,
+        subtitle: preview || `${g.members.length}`,
+        regionCode: g.region ?? null,
+        hopBadge: g.kind === "fallback" ? `FB ${g.members.length}` : `GRP ${g.members.length}`,
+      });
+    }
+
     for (const c of chains) {
       const hopPreview = c.hops
         .map((hid) => nodeById.get(hid)?.region || "?")
@@ -734,6 +764,7 @@ function RoutingFlowInner({
         r.target !== "direct" &&
         r.target !== "reject" &&
         !r.target.startsWith("auto:") &&
+        !r.target.startsWith("group:") &&
         !r.target.startsWith("chain:")
       ) {
         referencedNodeIds.add(r.target.replace(/^node:/, ""));
@@ -745,6 +776,7 @@ function RoutingFlowInner({
         t !== "direct" &&
         t !== "reject" &&
         !t.startsWith("auto:") &&
+        !t.startsWith("group:") &&
         !t.startsWith("chain:"),
     );
     for (const nid of [...referencedNodeIds, ...pinnedNodeIds]) {
@@ -771,6 +803,7 @@ function RoutingFlowInner({
     mainNodeId,
     nodeById,
     nodes,
+    outboundGroups,
     pinnedTargets,
     regionNames,
     rules,
@@ -815,6 +848,23 @@ function RoutingFlowInner({
       });
     }
 
+    for (const g of outboundGroups) {
+      const preview = g.members
+        .slice(0, 3)
+        .map((mid) => nodeById.get(mid)?.remark || mid)
+        .join(" -> ");
+      items.push({
+        targetValue: `group:${g.id}`,
+        kind: "group",
+        title: g.name,
+        subtitle: preview || `${g.members.length}`,
+        groupKey: "__GROUPS__",
+        regionCode: g.region ?? null,
+        hopBadge: g.kind === "fallback" ? `FB ${g.members.length}` : `GRP ${g.members.length}`,
+        searchHaystack: `group ${g.kind} ${g.name} ${preview}`.toLowerCase(),
+      });
+    }
+
     for (const c of chains) {
       const hopPreview = c.hops
         .map((hid) => nodeById.get(hid)?.remark || hid)
@@ -847,7 +897,7 @@ function RoutingFlowInner({
     }
 
     return items;
-  }, [availableRegions, chains, dict.routing, mainNodeId, nodeById, nodes, regionNames, targetLabels]);
+  }, [availableRegions, chains, dict.routing, mainNodeId, nodeById, nodes, outboundGroups, regionNames, targetLabels]);
 
   const paletteCategories = useMemo(() => {
     const nodeGroups = Array.from(new Set(nodes.map((n) => n.group)));
@@ -855,6 +905,9 @@ function RoutingFlowInner({
       { key: "ALL", label: dict.routing.canvasPaletteAll },
       { key: "__AUTO__", label: dict.routing.canvasPaletteAuto },
     ];
+    if (outboundGroups.length > 0) {
+      cats.push({ key: "__GROUPS__", label: dict.routing.canvasPaletteGroups });
+    }
     if (chains.length > 0) {
       cats.push({ key: "__CHAINS__", label: dict.routing.canvasPaletteChains });
     }
@@ -862,7 +915,7 @@ function RoutingFlowInner({
       cats.push({ key: g, label: g });
     }
     return cats;
-  }, [chains.length, dict.routing, nodes]);
+  }, [chains.length, dict.routing, nodes, outboundGroups.length]);
 
   const filteredPaletteItems = useMemo(() => {
     const q = paletteSearch.trim().toLowerCase();
@@ -1600,7 +1653,12 @@ function RoutingFlowInner({
                     >
                       <div className="min-w-0 flex-1">
                         <div className="flex items-center gap-1.5">
-                          {item.kind === "chain" ? (
+                          {item.kind === "group" ? (
+                            <Layers
+                              className="h-3.5 w-3.5 shrink-0 text-[var(--accent-focus)]"
+                              strokeWidth={1.6}
+                            />
+                          ) : item.kind === "chain" ? (
                             <Waypoints
                               className="h-3.5 w-3.5 shrink-0 text-[var(--accent-focus)]"
                               strokeWidth={1.6}
