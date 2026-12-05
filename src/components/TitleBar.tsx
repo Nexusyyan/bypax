@@ -246,12 +246,15 @@ export function TitleBar({
   return (
     <header
       data-tauri-drag-region
-      className={`relative z-30 flex h-11 shrink-0 items-center justify-between gap-2 bg-[var(--bg-chrome)] select-none ${
+      className={`relative z-30 flex h-11 shrink-0 items-center justify-between gap-2 bg-[var(--bg-chrome)] select-none min-[1160px]:grid min-[1160px]:grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] ${
         isMac ? "pr-3 pl-[82px]" : showWindowControls ? "pr-0 pl-3" : "px-3"
       }`}
     >
       {/* Left: Brand Mark (non-macOS or Router Web) + Router Badge + Core Missing Pill + Update Pill */}
-      <div data-tauri-drag-region className="flex min-w-0 items-center gap-2">
+      <div
+        data-tauri-drag-region
+        className="flex min-w-0 items-center gap-2 min-[1160px]:w-full min-[1160px]:justify-self-start"
+      >
         {!isMac && (
           <>
             <span className="flex h-[26px] w-[26px] shrink-0 items-center justify-center rounded-[8px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-[var(--shadow-sm)]">
@@ -342,7 +345,7 @@ export function TitleBar({
       </div>
 
       {/* Center: Strictly 2 Calm Controls -- Mode Segmented + Unified Takeover Pill (or Gateway Pill in Router Mode) */}
-      <div className="flex shrink-0 items-center gap-2">
+      <div className="flex shrink-0 items-center gap-2 min-[1160px]:justify-self-center">
         <SegmentedControl
           value={routeMode}
           options={modeOptions}
@@ -670,11 +673,11 @@ export function TitleBar({
         )}
       </div>
 
-      {/* Right: Throughput (Down + Up) + Locale/Theme (or merged Appearance) + Web Logout + Native Window Controls */}
-      <div className="flex shrink-0 items-center gap-0.5">
-        <div className="mr-2 hidden items-center gap-2.5 whitespace-nowrap font-mono text-[11.5px] num-tabular text-[var(--text-secondary)] sm:flex">
+      {/* Right: Throughput (Fixed-Width Tabular Slots) + Locale/Theme (or merged Appearance) + Web Logout + Native Window Controls */}
+      <div className="flex shrink-0 items-center gap-0.5 min-[1160px]:justify-self-end">
+        <div className="mr-2 hidden items-center gap-2 whitespace-nowrap font-mono text-[11.5px] num-tabular text-[var(--text-secondary)] sm:flex">
           <span
-            className="inline-flex items-center gap-0.5"
+            className="inline-flex w-[84px] shrink-0 items-center justify-end gap-0.5"
             title={dict.monitor.downloadShort}
           >
             <ArrowDown
@@ -682,17 +685,17 @@ export function TitleBar({
               style={{ color: "var(--success-text)" }}
               strokeWidth={1.6}
             />
-            {formatSpeed(traffic.downBytesPerSec)}
+            <span className="truncate">{formatSpeed(traffic.downBytesPerSec)}</span>
           </span>
           <span
-            className="inline-flex items-center gap-0.5"
+            className="inline-flex w-[84px] shrink-0 items-center justify-end gap-0.5"
             title={dict.monitor.uploadShort}
           >
             <ArrowUp
               className="h-3 w-3 shrink-0 text-[var(--text-secondary)]"
               strokeWidth={1.6}
             />
-            {formatSpeed(traffic.upBytesPerSec)}
+            <span className="truncate">{formatSpeed(traffic.upBytesPerSec)}</span>
           </span>
         </div>
 
