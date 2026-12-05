@@ -1,13 +1,14 @@
 use bypax_appproxy::process::SnapshotProcessTracker;
 use bypax_core::compiler::{
-    build_app_proxy_target_bindings, CompileInput, CompilePlatform, SingBox114Compiler,
+    build_app_proxy_target_bindings_with_groups, CompileInput, CompilePlatform, SingBox114Compiler,
 };
 use bypax_core::control::ControlClient;
 use bypax_core::core_manager::CoreManager;
+use bypax_core::failover::{FailoverEvent, FallbackWatchdog};
 use bypax_core::logging::{RotatingLogFile, DEFAULT_MAX_LOG_BYTES};
 use bypax_core::model::{
     AppProxyRule, AppSettings, CaptureMode, CompileOutput, ConnectionHistoryRecord, ConnectionItem,
-    CoreInfo, NodeIR, PreflightReport, ProxyChain, XraySidecarInfo,
+    CoreInfo, LiveGroupStatus, NodeIR, OutboundGroup, PreflightReport, ProxyChain, XraySidecarInfo,
 };
 use bypax_core::netguard::{NetGuard, OsNetworkAdapter, SystemNetworkAdapter};
 use bypax_core::rule_cache::RuleCache;
@@ -233,6 +234,7 @@ pub struct AppState {
     pub app_update_cancel: Mutex<Option<Arc<AtomicBool>>>,
     pub last_update_result: Mutex<Option<UpdateApplyResult>>,
     pub last_service_error: Mutex<Option<(String, Option<String>)>>,
+    pub fallback_watchdog: Arc<FallbackWatchdog>,
 }
 
 impl AppState {
@@ -360,6 +362,7 @@ impl AppState {
             app_update_cancel: Mutex::new(None),
             last_update_result: Mutex::new(last_update_result),
             last_service_error: Mutex::new(None),
+            fallback_watchdog: Arc::new(FallbackWatchdog::new()),
         })
     }
 
@@ -521,7 +524,7 @@ impl AppState {
     }
 
     pub fn target_requires_xray(&self, target_id: &str) -> Result<bool, String> {
-        let (nodes, chains) = {
+        let (nodes, chains, groups) = {
             let store = self
                 .store
                 .lock()
@@ -529,9 +532,74 @@ impl AppState {
             (
                 store.list_nodes().map_err(|e| e.to_string())?,
                 store.list_proxy_chains().map_err(|e| e.to_string())?,
+                store.list_groups().map_err(|e| e.to_string())?,
             )
         };
-        Ok(target_id_requires_xray(target_id, &nodes, &chains))
+        Ok(target_id_requires_xray_with_groups(
+            target_id, &nodes, &chains, &groups,
+        ))
+    }
+
+    pub async fn query_live_group_states(&self) -> Vec<LiveGroupStatus> {
+        let (groups, control_port) = match self.store.lock() {
+            Ok(store) => (
+                store.list_groups().unwrap_or_default(),
+                store
+                    .load_settings()
+                    .map(|s| s.control_port)
+                    .unwrap_or(9090),
+            ),
+            Err(_) => return Vec::new(),
+        };
+        let running = self.is_core_running();
+        let client = if running {
+            ControlClient::new(control_port, &self.control_secret).ok()
+        } else {
+            None
+        };
+        self.fallback_watchdog
+            .query_live_group_states(client.as_ref(), &groups, running)
+            .await
+    }
+
+    pub async fn tick_fallback_groups(&self) -> Vec<FailoverEvent> {
+        if !self.is_core_running() {
+            return Vec::new();
+        }
+        let (groups, control_port, test_url) = match self.store.lock() {
+            Ok(store) => {
+                let groups = store.list_groups().unwrap_or_default();
+                let settings = store.load_settings().unwrap_or_default();
+                (groups, settings.control_port, settings.latency_test_url)
+            }
+            Err(_) => return Vec::new(),
+        };
+        let Ok(client) = ControlClient::new(control_port, &self.control_secret) else {
+            return Vec::new();
+        };
+        let events = self
+            .fallback_watchdog
+            .tick_due_groups(&client, &groups, &test_url)
+            .await;
+        for ev in &events {
+            let verb = if ev.is_failback {
+                "failback"
+            } else {
+                "failover"
+            };
+            let delay_str = ev
+                .delay_ms
+                .map(|ms| format!(" ({}ms)", ms))
+                .unwrap_or_default();
+            self.push_log(
+                "INFO",
+                format!(
+                    "{}: group [{}] switched {} -> {}{}",
+                    verb, ev.group_name, ev.from_member, ev.to_member, delay_str
+                ),
+            );
+        }
+        events
     }
 
     pub fn compile_with_settings(&self, settings: &AppSettings) -> Result<CompileOutput, String> {
@@ -1266,7 +1334,7 @@ impl AppState {
         app_rules: &[AppProxyRule],
         sing_box_pid: u32,
     ) -> Result<AppProxyStartConfig, String> {
-        let (nodes, chains) = {
+        let (nodes, chains, groups) = {
             let store = self
                 .store
                 .lock()
@@ -1274,9 +1342,11 @@ impl AppState {
             (
                 store.list_nodes().map_err(|e| e.to_string())?,
                 store.list_proxy_chains().map_err(|e| e.to_string())?,
+                store.list_groups().map_err(|e| e.to_string())?,
             )
         };
-        let bindings = build_app_proxy_target_bindings(app_rules, &nodes, &chains);
+        let bindings =
+            build_app_proxy_target_bindings_with_groups(app_rules, &nodes, &chains, &groups);
         let wire_rules: Vec<AppProxyRuleWire> =
             app_rules.iter().map(AppProxyRuleWire::from).collect();
         let mut exempt_pids = vec![std::process::id()];
@@ -3303,12 +3373,22 @@ fn preflight_warning_norm(s: &str) -> String {
     s.trim().to_string()
 }
 
-/// Returns `true` if the target node (including transitive `detour` hops) or `chain:<id>`
-/// requires the optional Xray outbound sidecar.
+/// Returns `true` if the target node (including transitive `detour` hops), `chain:<id>`,
+/// or `group:<id>` requires the optional Xray outbound sidecar.
+#[cfg(test)]
 pub fn target_id_requires_xray(
     target_id: &str,
     nodes: &[NodeIR],
     chains: &[ProxyChain],
+) -> bool {
+    target_id_requires_xray_with_groups(target_id, nodes, chains, &[])
+}
+
+pub fn target_id_requires_xray_with_groups(
+    target_id: &str,
+    nodes: &[NodeIR],
+    chains: &[ProxyChain],
+    groups: &[OutboundGroup],
 ) -> bool {
     let node_map: HashMap<&str, &NodeIR> = nodes.iter().map(|n| (n.id.as_str(), n)).collect();
     fn node_closure_needs_xray(start_id: &str, node_map: &HashMap<&str, &NodeIR>) -> bool {
@@ -3327,6 +3407,22 @@ pub fn target_id_requires_xray(
                 .and_then(|dep_id| node_map.get(dep_id).copied());
         }
         false
+    }
+
+    if let Some(group_id) = target_id.strip_prefix("group:") {
+        if let Some(group) = groups.iter().find(|g| g.id == group_id) {
+            return group.members.iter().any(|m| {
+                if let Some(cid) = m.strip_prefix("chain:") {
+                    chains.iter().find(|c| c.id == cid).is_some_and(|c| {
+                        c.hops.iter().any(|hop| node_closure_needs_xray(hop, &node_map))
+                    })
+                } else {
+                    let clean = m.strip_prefix("node:").unwrap_or(m);
+                    node_closure_needs_xray(clean, &node_map)
+                }
+            });
+        }
+        return false;
     }
 
     if let Some(chain_id) = target_id.strip_prefix("chain:") {
@@ -3696,6 +3792,7 @@ mod tests {
             app_update_cancel: Mutex::new(None),
             last_update_result: Mutex::new(None),
             last_service_error: Mutex::new(None),
+            fallback_watchdog: Arc::new(FallbackWatchdog::new()),
         }
     }
 

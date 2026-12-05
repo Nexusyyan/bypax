@@ -255,6 +255,7 @@ mod tests {
             urltest_url: None,
             interval: None,
             tolerance: None,
+            auto_failback: true,
             managed_by: None,
         }];
         let ports = vec![
