@@ -3,6 +3,10 @@
 @import "@xyflow/react/dist/style.css";
 
 @layer base {
+  :root {
+    interpolate-size: allow-keywords;
+  }
+
   html,
   body,
   #root {
@@ -420,6 +424,35 @@
   tr:hover .row-actions,
   tr:focus-within .row-actions {
     opacity: 1;
+  }
+
+  /* Collapsible subscription tab actions: zero width at rest, expands on hover/focus/active */
+  .sub-tab-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    inline-size: 0;
+    margin-inline-start: 0;
+    overflow: clip;
+    opacity: 0;
+    pointer-events: none;
+    white-space: nowrap;
+  }
+  @media (prefers-reduced-motion: no-preference) {
+    .sub-tab-actions {
+      transition:
+        inline-size 150ms var(--ease-out),
+        opacity 150ms var(--ease-out),
+        margin-inline-start 150ms var(--ease-out);
+    }
+  }
+  .sub-tab-actions.sub-tab-actions-open,
+  .group:hover .sub-tab-actions,
+  .group:focus-within .sub-tab-actions {
+    inline-size: auto;
+    margin-inline-start: 2px;
+    opacity: 1;
+    pointer-events: auto;
   }
 
   /* Windows native close button hover */

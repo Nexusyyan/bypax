@@ -1514,10 +1514,8 @@ export function NodesView({
                         />
                       )}
                       <span
-                        className={`ml-0.5 inline-flex items-center gap-0.5 transition-opacity ${
-                          active || isSubRefreshing
-                            ? "opacity-100"
-                            : "opacity-0 group-hover:opacity-100 group-focus-within:opacity-100"
+                        className={`sub-tab-actions ${
+                          active || isSubRefreshing ? "sub-tab-actions-open" : ""
                         }`}
                       >
                         <button
