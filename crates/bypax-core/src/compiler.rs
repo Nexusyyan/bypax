@@ -171,8 +171,19 @@ pub fn build_app_proxy_target_bindings(
     nodes: &[NodeIR],
     chains: &[ProxyChain],
 ) -> Vec<AppProxyTargetBinding> {
+    build_app_proxy_target_bindings_with_groups(app_rules, nodes, chains, &[])
+}
+
+pub fn build_app_proxy_target_bindings_with_groups(
+    app_rules: &[AppProxyRule],
+    nodes: &[NodeIR],
+    chains: &[ProxyChain],
+    groups: &[OutboundGroup],
+) -> Vec<AppProxyTargetBinding> {
     let node_map: HashMap<&str, &NodeIR> = nodes.iter().map(|n| (n.id.as_str(), n)).collect();
     let chain_map: HashMap<&str, &ProxyChain> = chains.iter().map(|c| (c.id.as_str(), c)).collect();
+    let group_map: HashMap<&str, &OutboundGroup> =
+        groups.iter().map(|g| (g.id.as_str(), g)).collect();
     let mut map: BTreeMap<String, AppProxyTargetBinding> = BTreeMap::new();
     map.insert(
         "follow".to_string(),
@@ -218,6 +229,22 @@ pub fn build_app_proxy_target_bindings(
                 AppProxyTargetBinding {
                     target: t.to_string(),
                     auth_user: format!("bx_auto_{}", sanitize_auth_suffix(region)),
+                    local_action: None,
+                },
+            );
+        } else if let Some(group_id) = t.strip_prefix("group:") {
+            let valid = group_map
+                .get(group_id)
+                .is_some_and(|g| !g.members.is_empty());
+            map.insert(
+                t.to_string(),
+                AppProxyTargetBinding {
+                    target: t.to_string(),
+                    auth_user: if valid {
+                        format!("bx_group_{}", sanitize_auth_suffix(group_id))
+                    } else {
+                        "bx_follow".to_string()
+                    },
                     local_action: None,
                 },
             );
@@ -1035,8 +1062,12 @@ impl SingBox114Compiler {
 
         let mut win_app_auth_routes: Vec<(String, String)> = Vec::new();
         if windows_app_proxy_active {
-            let bindings =
-                build_app_proxy_target_bindings(input.app_rules, input.nodes, input.chains);
+            let bindings = build_app_proxy_target_bindings_with_groups(
+                input.app_rules,
+                input.nodes,
+                input.chains,
+                input.groups,
+            );
             let mut users: Vec<Value> = Vec::new();
             let mut seen_users: BTreeSet<String> = BTreeSet::new();
 
@@ -1271,7 +1302,7 @@ impl SingBox114Compiler {
             let grp_tol = group.tolerance.unwrap_or(urltest_tolerance).clamp(10, 2000);
 
             match group.kind {
-                OutboundGroupKind::Selector => {
+                OutboundGroupKind::Selector | OutboundGroupKind::Fallback => {
                     let def = group
                         .default_member
                         .as_deref()

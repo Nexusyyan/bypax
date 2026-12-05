@@ -3440,6 +3440,7 @@ fn test_router_mode_groups_paired_ports_heterogeneous_edge_and_auth() -> anyhow:
             urltest_url: None,
             interval: None,
             tolerance: None,
+            auto_failback: true,
             managed_by: None,
         },
         OutboundGroup {
@@ -3454,6 +3455,7 @@ fn test_router_mode_groups_paired_ports_heterogeneous_edge_and_auth() -> anyhow:
             urltest_url: None,
             interval: None,
             tolerance: None,
+            auto_failback: true,
             managed_by: None,
         },
         // Heterogeneous machine: Edge-US direct-only (no CDN Edge group).
@@ -3469,6 +3471,7 @@ fn test_router_mode_groups_paired_ports_heterogeneous_edge_and_auth() -> anyhow:
             urltest_url: None,
             interval: None,
             tolerance: None,
+            auto_failback: true,
             managed_by: None,
         },
     ];
@@ -3706,5 +3709,165 @@ fn test_router_adblock_dns_rule_uses_predefined_nxdomain() -> anyhow::Result<()>
         .expect("adblock dns rule must exist");
     assert_eq!(ad_rule["action"], "predefined");
     assert_eq!(ad_rule["rcode"], "NXDOMAIN");
+    Ok(())
+}
+
+#[test]
+fn test_fallback_group_compilation_app_proxy_binding_and_route_eval() -> anyhow::Result<()> {
+    use bypax_core::compiler::build_app_proxy_target_bindings_with_groups;
+    use bypax_core::model::{AppProxyRule, OutboundGroup, OutboundGroupKind, SimpleRoutingRule};
+    use bypax_core::route_eval::evaluate_route_target_with_groups;
+
+    let mut hy2 = NodeIR::new(
+        "n-edge-hy2",
+        Protocol::Hysteria2,
+        "edge-au-01 HY2",
+        "edge-au-01.example.com",
+        18441,
+        "Self",
+    );
+    hy2.region = "AU".to_string();
+    hy2.password = Some("pw".to_string());
+
+    let mut tuic = NodeIR::new(
+        "n-edge-tuic",
+        Protocol::Tuic,
+        "edge-au-01 TUIC",
+        "edge-au-01.example.com",
+        18442,
+        "Self",
+    );
+    tuic.region = "AU".to_string();
+    tuic.uuid = Some("11111111-2222-3333-4444-555555555555".to_string());
+    tuic.password = Some("pw".to_string());
+
+    let mut anytls = NodeIR::new(
+        "n-edge-anytls",
+        Protocol::Anytls,
+        "edge-au-01 AnyTLS",
+        "edge-au-01.example.com",
+        18443,
+        "Self",
+    );
+    anytls.region = "AU".to_string();
+    anytls.password = Some("pw".to_string());
+
+    let nodes = vec![hy2, tuic, anytls];
+    let groups = vec![OutboundGroup {
+        id: "edge-au-01-safe".to_string(),
+        name: "Edge-AU-01 Failover".to_string(),
+        kind: OutboundGroupKind::Fallback,
+        members: vec![
+            "n-edge-hy2".to_string(),
+            "n-edge-tuic".to_string(),
+            "n-edge-anytls".to_string(),
+        ],
+        default_member: None,
+        machine_id: Some("edge-au-01".to_string()),
+        lane: None,
+        region: Some("AU".to_string()),
+        urltest_url: None,
+        interval: Some("30s".to_string()),
+        tolerance: None,
+        auto_failback: true,
+        managed_by: None,
+    }];
+
+    let rules = vec![SimpleRoutingRule {
+        id: "r-ai".to_string(),
+        title: "AI".to_string(),
+        title_en: "AI".to_string(),
+        description: "chatgpt.com".to_string(),
+        patterns: vec!["chatgpt.com".to_string()],
+        domain_keywords: vec![],
+        ip_cidrs: vec![],
+        process_names: vec![],
+        rule_set: None,
+        target: "group:edge-au-01-safe".to_string(),
+        enabled: true,
+        priority: 10,
+    }];
+    let app_rules = vec![AppProxyRule {
+        id: "a-cursor".to_string(),
+        name: "Cursor".to_string(),
+        enabled: true,
+        priority: 10,
+        preset_id: None,
+        process_names: vec!["Cursor.exe".to_string()],
+        path_prefixes: vec![],
+        path_contains: vec![],
+        mac_bundle_paths: vec![],
+        ignored_external_children: vec![],
+        include_children: true,
+        domains: vec![],
+        dst_cidrs: vec![],
+        dst_ports: vec![],
+        protocols: vec![],
+        target: "group:edge-au-01-safe".to_string(),
+    }];
+
+    let settings = AppSettings {
+        main_node_id: Some("group:edge-au-01-safe".to_string()),
+        app_proxy_enabled: true,
+        ..Default::default()
+    };
+
+    let bindings = build_app_proxy_target_bindings_with_groups(&app_rules, &nodes, &[], &groups);
+    assert!(
+        bindings
+            .iter()
+            .any(|b| b.target == "group:edge-au-01-safe" && b.auth_user == "bx_group_edge_au_01_safe")
+    );
+
+    let compiled = SingBox114Compiler::compile(&CompileInput {
+        nodes: &nodes,
+        chains: &[],
+        groups: &groups,
+        rules: &rules,
+        app_rules: &app_rules,
+        extra_ports: &[],
+        settings: &settings,
+        control_secret: "secret",
+        cache_db_path: None,
+        rule_cache: None,
+        platform: CompilePlatform::Windows,
+    })?;
+
+    let outbounds = compiled.config["outbounds"].as_array().expect("outbounds");
+    let grp_out = outbounds
+        .iter()
+        .find(|o| o["tag"] == "grp-edge-au-01-safe")
+        .expect("compiled fallback group outbound");
+    assert_eq!(grp_out["type"], "selector");
+    assert_eq!(grp_out["default"], "n-edge-hy2");
+    assert_eq!(
+        grp_out["outbounds"],
+        serde_json::json!(["n-edge-hy2", "n-edge-tuic", "n-edge-anytls"])
+    );
+
+    let route_rules = compiled.config["route"]["rules"]
+        .as_array()
+        .expect("route.rules");
+    assert!(route_rules.iter().any(|r| {
+        r["inbound"] == serde_json::json!(["app-proxy-in"])
+            && r["auth_user"] == serde_json::json!(["bx_group_edge_au_01_safe"])
+            && r["outbound"] == "grp-edge-au-01-safe"
+    }));
+
+    let eval = evaluate_route_target_with_groups(
+        "chatgpt.com",
+        None,
+        &settings,
+        &rules,
+        &nodes,
+        &[],
+        &groups,
+        None,
+        None,
+    );
+    assert_eq!(eval.resolved_exit_kind, "group");
+    assert_eq!(eval.resolved_exit_label, "Edge-AU-01 Failover");
+    assert_eq!(eval.resolved_node_id.as_deref(), Some("group:edge-au-01-safe"));
+    assert_eq!(eval.resolved_node_region.as_deref(), Some("AU"));
     Ok(())
 }

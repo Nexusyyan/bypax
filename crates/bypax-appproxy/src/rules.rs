@@ -845,6 +845,10 @@ fn describe_target(
             let region = t.strip_prefix("auto:").unwrap_or("ALL");
             format!("Auto Region {} ({} nodes)", region, matched.len())
         }
+        t if t.starts_with("group:") => {
+            let gid = t.strip_prefix("group:").unwrap_or_default();
+            format!("Group: {}", gid)
+        }
         t if t.starts_with("chain:") => {
             let cid = t.strip_prefix("chain:").unwrap_or("");
             if let Some(chain) = chains.iter().find(|c| c.id == cid) {
@@ -1085,6 +1089,8 @@ fn canonical_target_key(raw: &str) -> String {
                 format!("auto:{}", rest.trim().to_ascii_uppercase())
             } else if let Some(rest) = trimmed.strip_prefix("AUTO:") {
                 format!("auto:{}", rest.trim().to_ascii_uppercase())
+            } else if let Some(rest) = trimmed.strip_prefix("group:") {
+                format!("group:{}", rest.trim())
             } else if let Some(rest) = trimmed.strip_prefix("chain:") {
                 format!("chain:{}", rest.trim())
             } else if let Some(rest) = trimmed.strip_prefix("node:") {

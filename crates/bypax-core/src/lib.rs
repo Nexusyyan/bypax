@@ -3,6 +3,7 @@ pub mod compiler;
 pub mod control;
 pub mod core_manager;
 pub mod exit_ip;
+pub mod failover;
 pub mod logging;
 pub mod model;
 pub mod netguard;

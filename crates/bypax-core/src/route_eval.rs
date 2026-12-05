@@ -2,7 +2,7 @@ use crate::compiler::{
     match_auto_nodes, offline_srs_fallback_domains, MESH_AND_LOCAL_DOMAIN_SUFFIXES,
 };
 use crate::model::{
-    AppSettings, NodeIR, ProxyChain, RouteMode, RouteTestResult, SimpleRoutingRule,
+    AppSettings, NodeIR, OutboundGroup, ProxyChain, RouteMode, RouteTestResult, SimpleRoutingRule,
 };
 use crate::rule_cache::RuleCache;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -145,10 +145,37 @@ fn resolve_chain_exit(
     ))
 }
 
+fn resolve_group_exit(
+    group_id: &str,
+    groups: &[OutboundGroup],
+    nodes: &[NodeIR],
+) -> Option<(String, String, Option<String>, Option<String>)> {
+    let group = groups.iter().find(|g| g.id == group_id)?;
+    let region = group
+        .region
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .or_else(|| {
+            group.members.first().and_then(|m| {
+                let clean = m.trim().strip_prefix("node:").unwrap_or(m.trim());
+                nodes.iter().find(|n| n.id == clean).map(|n| n.region.clone())
+            })
+        });
+    Some((
+        "group".to_string(),
+        group.name.clone(),
+        Some(format!("group:{}", group.id)),
+        region,
+    ))
+}
+
 fn resolve_exit(
     target: &str,
     nodes: &[NodeIR],
     chains: &[ProxyChain],
+    groups: &[OutboundGroup],
     main_node_id: Option<&str>,
 ) -> (String, String, Option<String>, Option<String>) {
     if target == "direct" {
@@ -158,15 +185,35 @@ fn resolve_exit(
         return ("reject".to_string(), "reject".to_string(), None, None);
     }
     let main_node = main_node_id
-        .filter(|id| !id.starts_with("chain:"))
+        .filter(|id| !id.starts_with("chain:") && !id.starts_with("group:"))
         .and_then(|id| nodes.iter().find(|n| n.id == id))
         .or_else(|| nodes.first());
 
     if target == "main" {
+        if let Some(gid) = main_node_id.and_then(|id| id.strip_prefix("group:")) {
+            if let Some(resolved) = resolve_group_exit(gid, groups, nodes) {
+                return resolved;
+            }
+        }
         if let Some(cid) = main_node_id.and_then(|id| id.strip_prefix("chain:")) {
             if let Some(resolved) = resolve_chain_exit(cid, chains, nodes) {
                 return resolved;
             }
+        }
+        return match main_node {
+            Some(n) => (
+                "node".to_string(),
+                n.remark.clone(),
+                Some(n.id.clone()),
+                Some(n.region.clone()),
+            ),
+            None => ("none".to_string(), "none".to_string(), None, None),
+        };
+    }
+
+    if let Some(gid) = target.strip_prefix("group:") {
+        if let Some(resolved) = resolve_group_exit(gid, groups, nodes) {
+            return resolved;
         }
         return match main_node {
             Some(n) => (
@@ -218,7 +265,8 @@ fn resolve_exit(
         };
     }
 
-    let specific = nodes.iter().find(|n| n.id == target).or(main_node);
+    let clean = target.strip_prefix("node:").unwrap_or(target);
+    let specific = nodes.iter().find(|n| n.id == clean).or(main_node);
     match specific {
         Some(n) => (
             "node".to_string(),
@@ -316,6 +364,31 @@ pub fn evaluate_route_target(
     rule_cache: Option<&RuleCache>,
     sing_box_path: Option<&Path>,
 ) -> RouteTestResult {
+    evaluate_route_target_with_groups(
+        raw_input,
+        process_name,
+        settings,
+        rules,
+        nodes,
+        chains,
+        &[],
+        rule_cache,
+        sing_box_path,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_route_target_with_groups(
+    raw_input: &str,
+    process_name: Option<&str>,
+    settings: &AppSettings,
+    rules: &[SimpleRoutingRule],
+    nodes: &[NodeIR],
+    chains: &[ProxyChain],
+    groups: &[OutboundGroup],
+    rule_cache: Option<&RuleCache>,
+    sing_box_path: Option<&Path>,
+) -> RouteTestResult {
     let normalized = normalize_test_target(raw_input);
     let parsed_ip = normalized.parse::<IpAddr>().ok();
     let is_ip = parsed_ip.is_some();
@@ -338,7 +411,7 @@ pub fn evaluate_route_target(
             _ => "ip_is_private".to_string(),
         };
         let (kind, label, node_id, region) =
-            resolve_exit("direct", nodes, chains, settings.main_node_id.as_deref());
+            resolve_exit("direct", nodes, chains, groups, settings.main_node_id.as_deref());
         return RouteTestResult {
             input: raw_input.to_string(),
             normalized_host: normalized,
@@ -365,7 +438,7 @@ pub fn evaluate_route_target(
             .find(|s| domain_matches_suffix(&normalized, s))
         {
             let (kind, label, node_id, region) =
-                resolve_exit("direct", nodes, chains, settings.main_node_id.as_deref());
+                resolve_exit("direct", nodes, chains, groups, settings.main_node_id.as_deref());
             return RouteTestResult {
                 input: raw_input.to_string(),
                 normalized_host: normalized,
@@ -389,7 +462,7 @@ pub fn evaluate_route_target(
     // 2. Global / Direct clash_mode overrides rule list.
     if settings.route_mode == RouteMode::Direct {
         let (kind, label, node_id, region) =
-            resolve_exit("direct", nodes, chains, settings.main_node_id.as_deref());
+            resolve_exit("direct", nodes, chains, groups, settings.main_node_id.as_deref());
         return RouteTestResult {
             input: raw_input.to_string(),
             normalized_host: normalized,
@@ -411,7 +484,7 @@ pub fn evaluate_route_target(
 
     if settings.route_mode == RouteMode::Global {
         let (kind, label, node_id, region) =
-            resolve_exit("main", nodes, chains, settings.main_node_id.as_deref());
+            resolve_exit("main", nodes, chains, groups, settings.main_node_id.as_deref());
         return RouteTestResult {
             input: raw_input.to_string(),
             normalized_host: normalized,
@@ -509,7 +582,7 @@ pub fn evaluate_route_target(
 
         if let Some(reason) = matched_by {
             let (kind, label, node_id, region) =
-                resolve_exit(&rule.target, nodes, chains, settings.main_node_id.as_deref());
+                resolve_exit(&rule.target, nodes, chains, groups, settings.main_node_id.as_deref());
             return RouteTestResult {
                 input: raw_input.to_string(),
                 normalized_host: normalized,
@@ -532,7 +605,7 @@ pub fn evaluate_route_target(
 
     // 4. Fallback (`final: main-exit`).
     let (kind, label, node_id, region) =
-        resolve_exit("main", nodes, chains, settings.main_node_id.as_deref());
+        resolve_exit("main", nodes, chains, groups, settings.main_node_id.as_deref());
     RouteTestResult {
         input: raw_input.to_string(),
         normalized_host: normalized,

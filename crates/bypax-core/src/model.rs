@@ -287,6 +287,8 @@ pub enum OutboundGroupKind {
     UrlTest,
     /// Synthesizes both an internal urltest (`auto-<tag>`) and a wrapping selector (`<tag>`).
     AutoSelector,
+    /// Ordered priority failover (`selector` in sing-box + Bypax live Clash API watchdog).
+    Fallback,
 }
 
 fn default_group_kind() -> OutboundGroupKind {
@@ -316,8 +318,29 @@ pub struct OutboundGroup {
     pub interval: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tolerance: Option<u16>,
+    #[serde(default = "default_true")]
+    pub auto_failback: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub managed_by: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LiveGroupStatus {
+    pub group_id: String,
+    pub outbound_tag: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_member: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_winner: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delay_ms: Option<i32>,
+    #[serde(default)]
+    pub failed_over: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unhealthy_members: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_checked_at: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
