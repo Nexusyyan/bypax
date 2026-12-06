@@ -1498,6 +1498,15 @@ pub struct PreflightReport {
     pub deprecated_warnings: Vec<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupProbeInbound {
+    pub port: u16,
+    pub password: String,
+    #[serde(default)]
+    pub tag_users: BTreeMap<String, String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CompileOutput {
@@ -1523,6 +1532,8 @@ pub struct CompileOutput {
     pub xray_probe_ports: Vec<u16>,
     #[serde(default)]
     pub skipped_xray_auto_nodes: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_probe: Option<GroupProbeInbound>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

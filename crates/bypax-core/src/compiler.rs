@@ -1,5 +1,5 @@
 use crate::model::{
-    AppProxyRule, AppSettings, CompileOutput, DomainOverrideAction, InboundPort,
+    AppProxyRule, AppSettings, CompileOutput, DomainOverrideAction, GroupProbeInbound, InboundPort,
     MissingAppTargetWarning, MissingChainWarning, NodeIR, OutboundGroup, OutboundGroupKind,
     PreflightReport, Protocol, ProxyChain, SimpleRoutingRule,
 };
@@ -618,7 +618,20 @@ impl SingBox114Compiler {
         input: &CompileInput<'_>,
         xray_binary_path: Option<&Path>,
     ) -> Result<CompileOutput> {
+        Self::compile_with_xray_and_probe_port(input, xray_binary_path, None)
+    }
+
+    /// Same as `compile_with_xray`, with an optional process-stable loopback port pinned for
+    /// the internal `group-probe-in` inbound so repeated compiles produce identical JSON hashes.
+    pub fn compile_with_xray_and_probe_port(
+        input: &CompileInput<'_>,
+        xray_binary_path: Option<&Path>,
+        group_probe_port: Option<u16>,
+    ) -> Result<CompileOutput> {
         let mut alloc = XrayBridgeAllocator::new();
+        if let Some(port) = group_probe_port {
+            alloc = alloc.with_group_probe_port(port);
+        }
         Self::compile_with_xray_allocator(input, xray_binary_path, &mut alloc)
     }
 
@@ -931,6 +944,9 @@ impl SingBox114Compiler {
         // Build inbounds: primary mixed port + router transparent/DNS inbounds + enabled dedicated ports.
         let mut inbounds: Vec<Value> = Vec::new();
         let mut reserved_ports: HashSet<u16> = HashSet::new();
+        if input.settings.control_port > 0 {
+            reserved_ports.insert(input.settings.control_port);
+        }
 
         if router_transparent_active {
             let dns_port = if input.settings.router.dns_in_port == 0 {
@@ -1091,6 +1107,7 @@ impl SingBox114Compiler {
             } else {
                 input.settings.app_proxy_port
             };
+            reserved_ports.insert(app_port);
             inbounds.push(json!({
                 "type": "socks",
                 "tag": "app-proxy-in",
@@ -1256,7 +1273,9 @@ impl SingBox114Compiler {
             auto_tag_map.insert(auto_key.clone(), tag);
         }
 
-        // Synthesize explicit OutboundGroups (machine direct pools, CDN Edge selectors, etc.).
+        // Synthesize explicit OutboundGroups (machine direct pools, CDN Edge selectors, etc.)
+        // and collect concrete member tags so `group-probe-in` can run warm keep-alive RTT probes.
+        let mut group_probe_targets: BTreeSet<String> = BTreeSet::new();
         for gid in &reachable_groups {
             let Some(group) = group_map.get(gid.as_str()) else {
                 continue;
@@ -1280,6 +1299,9 @@ impl SingBox114Compiler {
                     continue;
                 }
                 if seen_mem.insert(tag.clone()) {
+                    if tag != "direct" {
+                        group_probe_targets.insert(tag.clone());
+                    }
                     resolved_members.push(tag);
                 }
             }
@@ -1416,6 +1438,9 @@ impl SingBox114Compiler {
         let xray_required = xray_acc.has_xray_bridges();
         let xray_missing = xray_required && xray_binary_path.is_none();
         if let Some(relay_inbound) = xray_acc.build_singbox_front_relay_inbound() {
+            if let Some(p) = relay_inbound["listen_port"].as_u64().and_then(|v| u16::try_from(v).ok()) {
+                reserved_ports.insert(p);
+            }
             inbounds.push(relay_inbound);
         }
         let xray_config = if xray_required {
@@ -1431,16 +1456,79 @@ impl SingBox114Compiler {
         };
         let xray_bridged_node_ids: Vec<String> = xray_acc.bridged_node_ids.iter().cloned().collect();
         let xray_probe_ports: Vec<u16> = xray_acc.probe_ports.clone();
+        for &p in &xray_probe_ports {
+            reserved_ports.insert(p);
+        }
+
+        // Internal loopback SOCKS5 inbound for unified warm-RTT outbound-group health probes.
+        // Uses `auth_user` routing so probes share the exact same `strip_handshake` algorithm as
+        // `tester.rs` without spawning temporary cores or touching user traffic / clash_mode.
+        let mut group_probe: Option<GroupProbeInbound> = None;
+        let mut group_probe_rules: Vec<Value> = Vec::new();
+        if !group_probe_targets.is_empty() {
+            let probe_port = match xray_acc.alloc.group_probe_port() {
+                Some(p) if p >= 1024 && !reserved_ports.contains(&p) => p,
+                _ => {
+                    let mut chosen = None;
+                    for _ in 0..16 {
+                        let candidate = xray_acc.alloc.allocate_port()?;
+                        if !reserved_ports.contains(&candidate) {
+                            chosen = Some(candidate);
+                            break;
+                        }
+                    }
+                    chosen.ok_or_else(|| anyhow!("Failed to allocate non-colliding group probe port"))?
+                }
+            };
+            reserved_ports.insert(probe_port);
+
+            let probe_password = if !input.control_secret.trim().is_empty() {
+                input.control_secret.trim().to_string()
+            } else {
+                xray_acc.alloc.secret().to_string()
+            };
+
+            let mut probe_users: Vec<Value> = Vec::with_capacity(group_probe_targets.len());
+            let mut tag_users: BTreeMap<String, String> = BTreeMap::new();
+            for (idx, target_tag) in group_probe_targets.iter().enumerate() {
+                let auth_user = format!("gp_{}", idx);
+                probe_users.push(json!({
+                    "username": auth_user,
+                    "password": probe_password,
+                }));
+                group_probe_rules.push(json!({
+                    "inbound": ["group-probe-in"],
+                    "auth_user": [auth_user],
+                    "outbound": target_tag,
+                }));
+                tag_users.insert(target_tag.clone(), auth_user);
+            }
+
+            inbounds.push(json!({
+                "type": "socks",
+                "tag": "group-probe-in",
+                "listen": "127.0.0.1",
+                "listen_port": probe_port,
+                "users": probe_users,
+            }));
+            group_probe = Some(GroupProbeInbound {
+                port: probe_port,
+                password: probe_password,
+                tag_users,
+            });
+        }
 
         // Build route rules & optional local .srs rule sets (3-tier offline fallback).
-        // 1. Reverse-relay rules (`xray-front-relay` -> front hop) MUST be placed FIRST,
-        //    BEFORE `sniff`, `hijack-dns`, `ip_is_private`, and `clash_mode`.
+        // 1. Reverse-relay rules (`xray-front-relay` -> front hop) and internal `group-probe-in`
+        //    health-probe rules MUST be placed FIRST, BEFORE `sniff`, `hijack-dns`, `ip_is_private`,
+        //    and `clash_mode`.
         // 2. TUN/utun anti-loop rule for managed `xray` sits immediately after `hijack-dns`
         //    and BEFORE `clash_mode` / `macos_app_proxy_active` / user rules.
         // 3. `clash_mode` rules sit immediately after sniff / hijack-dns / private LAN bypass and
         //    pinned dedicated ports so PATCH /configs {"mode":"direct"|"global"|"rule"} switches
         //    LAN/system traffic in 0ms without disrupting pinned machine-group ports.
         let mut route_rules: Vec<Value> = xray_acc.build_singbox_front_relay_rules();
+        route_rules.extend(group_probe_rules);
         if input.settings.sniff_enabled {
             let timeout = input.settings.sniff_timeout.trim();
             if timeout.is_empty() {
@@ -2211,6 +2299,7 @@ impl SingBox114Compiler {
             xray_bridged_node_ids,
             xray_probe_ports,
             skipped_xray_auto_nodes,
+            group_probe,
         })
     }
 

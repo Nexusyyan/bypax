@@ -198,6 +198,9 @@ impl ControlClient {
                     .filter(|s| !s.is_empty())
                     .or_else(|| meta["type"].as_str())
                     .unwrap_or("mixed");
+                if raw_inbound.to_ascii_lowercase().contains("group-probe-in") {
+                    continue;
+                }
                 let inbound = normalize_inbound_label(raw_inbound);
                 let source_kind = classify_inbound_source(raw_inbound);
                 let source_port = meta["sourcePort"]

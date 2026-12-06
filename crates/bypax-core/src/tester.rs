@@ -176,22 +176,11 @@ fn build_socks_probe_client(
         .build()?)
 }
 
-/// Measures single-node or chain real HTTP RTT over an ephemeral `socks` (SOCKS5) inbound,
-/// and if RTT succeeded AND `exit_ip_cfg` is provided, reuses the exact same warm SOCKS5
-/// `reqwest::Client` under a bounded concurrency semaphore to fetch `ExitIpInfo`.
-/// Exit IP lookup failures are strictly non-fatal and NEVER discard a valid `delay_ms`.
-#[allow(clippy::too_many_arguments)]
-async fn probe_node_rtt_and_exit_ip(
-    proxy_port: u16,
-    auth_user: &str,
-    auth_pass: &str,
+async fn measure_http_rtt_with_client(
+    http: &reqwest::Client,
     test_url: &str,
-    timeout_ms: u32,
     strip_handshake: bool,
-    exit_ip_cfg: Option<&ExitIpProbeConfig>,
-    exit_ip_sem: Option<&Arc<Semaphore>>,
-) -> Result<(i32, Option<ExitIpInfo>)> {
-    let http = build_socks_probe_client(proxy_port, auth_user, auth_pass, timeout_ms)?;
+) -> Result<i32> {
     let is_https = test_url.trim().to_ascii_lowercase().starts_with("https://");
 
     let delay_ms = if strip_handshake {
@@ -220,6 +209,42 @@ async fn probe_node_rtt_and_exit_ip(
         let _ = resp.bytes().await;
         elapsed_ms
     };
+
+    Ok(delay_ms.max(1))
+}
+
+/// Shared real-delay probe over a local authenticated SOCKS5 inbound (`socks5h://`).
+/// Used by both batch node/chain testers and live outbound-group health probing so latency
+/// metrics remain 100% consistent across Nodes, Routing, and Sidebar views.
+pub async fn measure_socks_http_rtt(
+    proxy_port: u16,
+    auth_user: &str,
+    auth_pass: &str,
+    test_url: &str,
+    timeout_ms: u32,
+    strip_handshake: bool,
+) -> Result<i32> {
+    let http = build_socks_probe_client(proxy_port, auth_user, auth_pass, timeout_ms)?;
+    measure_http_rtt_with_client(&http, test_url, strip_handshake).await
+}
+
+/// Measures single-node or chain real HTTP RTT over an ephemeral `socks` (SOCKS5) inbound,
+/// and if RTT succeeded AND `exit_ip_cfg` is provided, reuses the exact same warm SOCKS5
+/// `reqwest::Client` under a bounded concurrency semaphore to fetch `ExitIpInfo`.
+/// Exit IP lookup failures are strictly non-fatal and NEVER discard a valid `delay_ms`.
+#[allow(clippy::too_many_arguments)]
+async fn probe_node_rtt_and_exit_ip(
+    proxy_port: u16,
+    auth_user: &str,
+    auth_pass: &str,
+    test_url: &str,
+    timeout_ms: u32,
+    strip_handshake: bool,
+    exit_ip_cfg: Option<&ExitIpProbeConfig>,
+    exit_ip_sem: Option<&Arc<Semaphore>>,
+) -> Result<(i32, Option<ExitIpInfo>)> {
+    let http = build_socks_probe_client(proxy_port, auth_user, auth_pass, timeout_ms)?;
+    let delay_ms = measure_http_rtt_with_client(&http, test_url, strip_handshake).await?;
 
     let exit_ip = if let Some(cfg) = exit_ip_cfg {
         let _permit = match exit_ip_sem {

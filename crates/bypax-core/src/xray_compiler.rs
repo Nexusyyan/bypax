@@ -29,6 +29,7 @@ pub struct XrayBridgeAllocator {
     session_secret: String,
     next_id: usize,
     deterministic_next_port: Option<u16>,
+    group_probe_port: Option<u16>,
 }
 
 impl Default for XrayBridgeAllocator {
@@ -44,6 +45,7 @@ impl XrayBridgeAllocator {
             session_secret: uuid::Uuid::new_v4().simple().to_string(),
             next_id: 0,
             deterministic_next_port: None,
+            group_probe_port: None,
         }
     }
 
@@ -54,7 +56,21 @@ impl XrayBridgeAllocator {
             session_secret: secret.into(),
             next_id: 0,
             deterministic_next_port: Some(start_port.max(1024)),
+            group_probe_port: None,
         }
+    }
+
+    /// Pin the loopback port used by the internal `group-probe-in` inbound so repeated compiles
+    /// in the same process keep identical canonical JSON hashes.
+    pub fn with_group_probe_port(mut self, port: u16) -> Self {
+        if port >= 1024 {
+            self.group_probe_port = Some(port);
+        }
+        self
+    }
+
+    pub fn group_probe_port(&self) -> Option<u16> {
+        self.group_probe_port
     }
 
     pub fn secret(&self) -> &str {

@@ -1178,11 +1178,23 @@ async fn test_unified_rtt_strips_first_handshake_overhead() {
                 }
                 let req = String::from_utf8_lossy(&buf[..n]);
                 if req.starts_with("CONNECT ") {
+                    let header_end = req.find("\r\n\r\n").map(|i| i + 4).unwrap_or(n);
+                    let has_pipelined_inner = header_end < n;
                     tokio::time::sleep(Duration::from_millis(240)).await;
                     if socket
                         .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
                         .await
                         .is_err()
+                    {
+                        return;
+                    }
+                    if has_pipelined_inner
+                        && socket
+                            .write_all(
+                                b"HTTP/1.1 204 No Content\r\nConnection: keep-alive\r\n\r\n",
+                            )
+                            .await
+                            .is_err()
                     {
                         return;
                     }
@@ -1200,6 +1212,11 @@ async fn test_unified_rtt_strips_first_handshake_overhead() {
                             break;
                         }
                     }
+                } else if req.starts_with("GET ") || req.starts_with("HEAD ") {
+                    tokio::time::sleep(Duration::from_millis(240)).await;
+                    let _ = socket
+                        .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                        .await;
                 }
             });
         }
@@ -3870,4 +3887,369 @@ fn test_fallback_group_compilation_app_proxy_binding_and_route_eval() -> anyhow:
     assert_eq!(eval.resolved_node_id.as_deref(), Some("group:edge-au-01-safe"));
     assert_eq!(eval.resolved_node_region.as_deref(), Some("AU"));
     Ok(())
+}
+
+#[test]
+fn test_group_probe_inbound_compiled_deterministically_and_isolated() -> Result<()> {
+    use bypax_core::model::{OutboundGroup, OutboundGroupKind};
+    let n1 = NodeIR::new("n-edge-us-tuic", Protocol::Vless, "edge-tw-01-tuic", "203.0.113.11", 443, "Self");
+    let n2 = NodeIR::new("n-edge-us-hy2", Protocol::Vless, "edge-tw-01-hy2", "203.0.113.11", 444, "Self");
+    let nodes = vec![n1, n2];
+    let group = OutboundGroup {
+        id: "edge-tw-01-safe".to_string(),
+        name: "edge-tw-01 Failover".to_string(),
+        kind: OutboundGroupKind::Fallback,
+        members: vec!["n-edge-us-tuic".to_string(), "n-edge-us-hy2".to_string()],
+        default_member: Some("n-edge-us-tuic".to_string()),
+        machine_id: None,
+        lane: None,
+        region: Some("TW".to_string()),
+        urltest_url: None,
+        interval: Some("30s".to_string()),
+        tolerance: None,
+        auto_failback: true,
+        managed_by: None,
+    };
+    let groups = vec![group];
+    let settings = AppSettings {
+        main_node_id: Some("group:edge-tw-01-safe".to_string()),
+        ..AppSettings::default()
+    };
+
+    let input = CompileInput {
+        nodes: &nodes,
+        chains: &[],
+        groups: &groups,
+        rules: &[],
+        app_rules: &[],
+        extra_ports: &[],
+        settings: &settings,
+        control_secret: "stable-secret",
+        cache_db_path: None,
+        rule_cache: None,
+        platform: CompilePlatform::Windows,
+    };
+
+    let c1 = SingBox114Compiler::compile_with_xray_and_probe_port(&input, None, Some(18421))?;
+    let c2 = SingBox114Compiler::compile_with_xray_and_probe_port(&input, None, Some(18421))?;
+    assert_eq!(
+        serde_json::to_string(&c1.config)?,
+        serde_json::to_string(&c2.config)?,
+        "Pinned group_probe_port must keep canonical compiled config deterministic"
+    );
+
+    let probe = c1
+        .group_probe
+        .as_ref()
+        .expect("reachable group must emit group_probe metadata");
+    assert_eq!(probe.port, 18421);
+    assert_eq!(probe.password, "stable-secret");
+    assert!(probe.tag_users.contains_key("n-edge-us-tuic"));
+    assert!(probe.tag_users.contains_key("n-edge-us-hy2"));
+
+    let inbounds = c1.config["inbounds"].as_array().expect("inbounds");
+    let probe_in = inbounds
+        .iter()
+        .find(|i| i["tag"] == "group-probe-in")
+        .expect("group-probe-in inbound must exist");
+    assert_eq!(probe_in["type"], "socks");
+    assert_eq!(probe_in["listen"], "127.0.0.1");
+    assert_eq!(probe_in["listen_port"], 18421);
+
+    let rules = c1.config["route"]["rules"].as_array().expect("route.rules");
+    let first_probe_idx = rules
+        .iter()
+        .position(|r| r["inbound"] == serde_json::json!(["group-probe-in"]))
+        .expect("group-probe-in route rule must exist");
+    let sniff_idx = rules
+        .iter()
+        .position(|r| r["action"] == "sniff")
+        .expect("sniff rule must exist");
+    let clash_direct_idx = rules
+        .iter()
+        .position(|r| r["clash_mode"] == "direct")
+        .expect("clash_mode direct rule must exist");
+    assert!(
+        first_probe_idx < sniff_idx && first_probe_idx < clash_direct_idx,
+        "group-probe-in rules must sit before sniff and clash_mode rules"
+    );
+
+    // Without reachable outbound groups, group-probe-in must NOT be emitted.
+    let no_group_settings = AppSettings {
+        main_node_id: Some("n-edge-us-tuic".to_string()),
+        ..AppSettings::default()
+    };
+    let c_no_group = SingBox114Compiler::compile_with_xray_and_probe_port(
+        &CompileInput {
+            nodes: &nodes,
+            chains: &[],
+            groups: &[],
+            rules: &[],
+            app_rules: &[],
+            extra_ports: &[],
+            settings: &no_group_settings,
+            control_secret: "stable-secret",
+            cache_db_path: None,
+            rule_cache: None,
+            platform: CompilePlatform::Windows,
+        },
+        None,
+        Some(18421),
+    )?;
+    assert!(c_no_group.group_probe.is_none());
+    assert!(
+        !c_no_group.config["inbounds"]
+            .as_array()
+            .expect("inbounds")
+            .iter()
+            .any(|i| i["tag"] == "group-probe-in")
+    );
+
+    if let Some(sb) = find_test_singbox() {
+        let report = SingBox114Compiler::preflight_check(&sb, &c1.config)?;
+        assert!(
+            report.ok,
+            "sing-box check failed with group-probe-in: {}",
+            report.stderr
+        );
+        assert!(
+            report.deprecated_warnings.is_empty(),
+            "unexpected deprecation warnings: {:?}",
+            report.deprecated_warnings
+        );
+    }
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_fallback_watchdog_group_probe_matches_warm_rtt_and_hides_from_connections() {
+    use bypax_core::control::ControlClient;
+    use bypax_core::failover::FallbackWatchdog;
+    use bypax_core::model::{OutboundGroup, OutboundGroupKind};
+    use bypax_core::supervisor::spawn_managed_process;
+    use std::net::TcpListener;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener as AsyncTcpListener;
+
+    let Some(sb) = find_test_singbox() else {
+        eprintln!("Skipping live group-probe warm RTT test (set BYPAX_TEST_SINGBOX)");
+        return;
+    };
+
+    // Mock HTTP CONNECT proxy adding 240ms handshake overhead on new tunnels, 0ms on keep-alive.
+    let mock_listener = AsyncTcpListener::bind("127.0.0.1:0").await.expect("bind mock");
+    let mock_port = mock_listener.local_addr().unwrap().port();
+    let server_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = mock_listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let Ok(n) = socket.read(&mut buf).await else {
+                    return;
+                };
+                if n == 0 {
+                    return;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if req.starts_with("CONNECT ") {
+                    let header_end = req.find("\r\n\r\n").map(|i| i + 4).unwrap_or(n);
+                    let has_pipelined_inner = header_end < n;
+                    tokio::time::sleep(Duration::from_millis(240)).await;
+                    if socket
+                        .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    if has_pipelined_inner
+                        && socket
+                            .write_all(
+                                b"HTTP/1.1 204 No Content\r\nConnection: keep-alive\r\n\r\n",
+                            )
+                            .await
+                            .is_err()
+                    {
+                        return;
+                    }
+                    while let Ok(rn) = socket.read(&mut buf).await {
+                        if rn == 0 {
+                            break;
+                        }
+                        if socket
+                            .write_all(
+                                b"HTTP/1.1 204 No Content\r\nConnection: keep-alive\r\n\r\n",
+                            )
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                } else if req.starts_with("GET ") || req.starts_with("HEAD ") {
+                    tokio::time::sleep(Duration::from_millis(240)).await;
+                    let _ = socket
+                        .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                        .await;
+                }
+            });
+        }
+    });
+
+    let alloc_port = || {
+        let l = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        l.local_addr().unwrap().port()
+    };
+    let mixed_port = alloc_port();
+    let control_port = alloc_port();
+    let probe_port = alloc_port();
+
+    let primary = NodeIR::new(
+        "n-primary",
+        Protocol::Http,
+        "Mock-Primary",
+        "127.0.0.1",
+        mock_port,
+        "Test",
+    );
+    let backup = NodeIR::new(
+        "n-backup",
+        Protocol::Http,
+        "Mock-Backup",
+        "127.0.0.1",
+        mock_port,
+        "Test",
+    );
+    let nodes = vec![primary, backup];
+    let group = OutboundGroup {
+        id: "mock-failover".to_string(),
+        name: "Mock Failover".to_string(),
+        kind: OutboundGroupKind::Fallback,
+        members: vec!["n-primary".to_string(), "n-backup".to_string()],
+        default_member: Some("n-primary".to_string()),
+        machine_id: None,
+        lane: None,
+        region: Some("TW".to_string()),
+        urltest_url: None,
+        interval: Some("30s".to_string()),
+        tolerance: None,
+        auto_failback: true,
+        managed_by: None,
+    };
+    let groups = vec![group.clone()];
+
+    let settings = AppSettings {
+        mixed_port,
+        control_port,
+        main_node_id: Some("group:mock-failover".to_string()),
+        cache_file_enabled: false,
+        dns_fake_ip: false,
+        log_level: "error".to_string(),
+        ..AppSettings::default()
+    };
+
+    let secret = "probe-test-secret";
+    let compiled = SingBox114Compiler::compile_with_xray_and_probe_port(
+        &CompileInput {
+            nodes: &nodes,
+            chains: &[],
+            groups: &groups,
+            rules: &[],
+            app_rules: &[],
+            extra_ports: &[],
+            settings: &settings,
+            control_secret: secret,
+            cache_db_path: None,
+            rule_cache: None,
+            platform: CompilePlatform::Windows,
+        },
+        None,
+        Some(probe_port),
+    )
+    .expect("compile");
+
+    let tmp_dir = std::env::temp_dir().join(format!("bypax-grp-probe-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp_dir).expect("mkdir");
+    let cfg_path = tmp_dir.join("config.json");
+    std::fs::write(
+        &cfg_path,
+        serde_json::to_string_pretty(&compiled.config).unwrap(),
+    )
+    .expect("write cfg");
+
+    let _guard = spawn_managed_process(&sb, &cfg_path).expect("spawn sing-box");
+    let client = ControlClient::new(control_port, secret).expect("client");
+    assert!(
+        client.wait_ready(8000).await,
+        "isolated sing-box Clash API did not become ready"
+    );
+
+    let test_url = "http://probe.test/generate_204";
+    let watchdog = FallbackWatchdog::new();
+    watchdog.set_probe_endpoint(compiled.group_probe.clone());
+
+    // 1. Cold mode (`strip_handshake = false`) includes first-handshake overhead (>= 200ms).
+    let _ = watchdog
+        .probe_group_now(&client, &group, test_url, false)
+        .await;
+    let cold_states = watchdog
+        .query_live_group_states(Some(&client), &groups, true)
+        .await;
+    let cold_delay = cold_states[0].delay_ms.expect("cold group delay");
+    assert!(
+        cold_delay >= 200,
+        "Expected group cold delay >= 200ms, got {}ms",
+        cold_delay
+    );
+
+    // 2. Warm mode (`strip_handshake = true`) strips handshake overhead (< 120ms), matching
+    //    Nodes real-delay (`tester.rs`) 1-to-1 over the running sing-box `group-probe-in` inbound.
+    let _ = watchdog
+        .probe_group_now(&client, &group, test_url, true)
+        .await;
+    let warm_states = watchdog
+        .query_live_group_states(Some(&client), &groups, true)
+        .await;
+    let warm_delay = warm_states[0].delay_ms.expect("warm group delay");
+    assert!(
+        warm_delay < 120,
+        "Expected group warm RTT < 120ms (matching Nodes real-delay), got {}ms (group_cold={}ms)",
+        warm_delay,
+        cold_delay
+    );
+
+    // 3. Also verify profile change automatically invalidates stale cached delays when toggling
+    //    strip_handshake via `tick_due_groups`, and that direct Clash API history does not override
+    //    the watchdog's warm RTT.
+    let _ = watchdog
+        .tick_due_groups(&client, &groups, test_url, false)
+        .await;
+    let toggled_cold_states = watchdog
+        .query_live_group_states(Some(&client), &groups, true)
+        .await;
+    let toggled_cold_delay = toggled_cold_states[0]
+        .delay_ms
+        .expect("toggled cold group delay");
+    assert!(
+        toggled_cold_delay >= 200,
+        "Expected toggled strip_handshake=false tick to re-probe cold delay >= 200ms, got {}ms",
+        toggled_cold_delay
+    );
+
+    // 4. Internal group-probe-in connections must be hidden from ControlClient::get_connections().
+    let (conns, _, _, _) = client.get_connections().await.expect("get_connections");
+    assert!(
+        !conns
+            .iter()
+            .any(|c| c.inbound.to_ascii_lowercase().contains("group-probe-in")),
+        "group-probe-in connections must not leak into MonitorView: {:?}",
+        conns
+    );
+
+    drop(_guard);
+    server_task.abort();
+    let _ = std::fs::remove_dir_all(&tmp_dir);
 }

@@ -2,7 +2,8 @@ use crate::compiler::{
     auto_group_outbound_tag, auto_target_to_tag, chain_outbound_tag, group_outbound_tag,
 };
 use crate::control::ControlClient;
-use crate::model::{LiveGroupStatus, OutboundGroup, OutboundGroupKind};
+use crate::model::{GroupProbeInbound, LiveGroupStatus, OutboundGroup, OutboundGroupKind};
+use crate::tester::measure_socks_http_rtt;
 use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
@@ -34,12 +35,16 @@ struct GroupWatchState {
     manual_pin: Option<String>,
 }
 
-/// Shared priority-failover watchdog for `OutboundGroupKind::Fallback` groups.
-/// Runs across both the desktop Tauri app and headless router runtime using
-/// standard sing-box Clash API delay probes and 0ms selector switches.
+/// Shared health-probe and priority-failover watchdog for custom `OutboundGroup`s.
+/// Runs across both the desktop Tauri app and headless router runtime. When the compiled
+/// runtime exposes the internal `group-probe-in` loopback SOCKS5 inbound, probes reuse the
+/// exact same `tester::measure_socks_http_rtt` warm keep-alive algorithm as Nodes real-delay
+/// testing; otherwise it falls back gracefully to sing-box Clash API delay probes.
 #[derive(Debug, Default)]
 pub struct FallbackWatchdog {
     states: Mutex<HashMap<String, GroupWatchState>>,
+    probe_inbound: Mutex<Option<GroupProbeInbound>>,
+    last_probe_profile: Mutex<Option<(String, bool)>>,
 }
 
 pub fn parse_interval_secs(raw: Option<&str>, default_secs: u64) -> u64 {
@@ -212,13 +217,51 @@ pub fn decide_fallback_transition(
 
 async fn probe_member_with_retry(
     client: &ControlClient,
+    probe_ep: Option<&GroupProbeInbound>,
     tag: &str,
     test_url: &str,
+    strip_handshake: bool,
     retry_on_fail: bool,
 ) -> Option<i32> {
     if tag == "direct" {
         return Some(1);
     }
+    if let Some(ep) = probe_ep {
+        if let Some(auth_user) = ep.tag_users.get(tag) {
+            match measure_socks_http_rtt(
+                ep.port,
+                auth_user,
+                &ep.password,
+                test_url,
+                PROBE_TIMEOUT_MS,
+                strip_handshake,
+            )
+            .await
+            {
+                Ok(ms) if ms > 0 => return Some(ms),
+                _ => {}
+            }
+            if retry_on_fail {
+                tokio::time::sleep(Duration::from_millis(350)).await;
+                if let Ok(ms) = measure_socks_http_rtt(
+                    ep.port,
+                    auth_user,
+                    &ep.password,
+                    test_url,
+                    PROBE_TIMEOUT_MS,
+                    strip_handshake,
+                )
+                .await
+                {
+                    if ms > 0 {
+                        return Some(ms);
+                    }
+                }
+            }
+            return None;
+        }
+    }
+
     match client.get_proxy_delay(tag, test_url, PROBE_TIMEOUT_MS).await {
         Ok(ms) if ms > 0 => return Some(ms as i32),
         _ => {}
@@ -234,9 +277,90 @@ async fn probe_member_with_retry(
     None
 }
 
+fn resolve_test_url<'a>(group: &'a OutboundGroup, default_url: &'a str) -> &'a str {
+    group
+        .urltest_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(if default_url.trim().is_empty() {
+            "https://www.gstatic.com/generate_204"
+        } else {
+            default_url.trim()
+        })
+}
+
+fn resolve_active_lookup_tag<'a>(
+    group: &OutboundGroup,
+    proxies_map: &'a Map<String, Value>,
+) -> Option<&'a str> {
+    let tag = group_outbound_tag(&group.id);
+    let auto_tag = auto_group_outbound_tag(&group.id);
+    let active_member = proxies_map
+        .get(&tag)
+        .and_then(|p| p.get("now"))
+        .and_then(|v| v.as_str())?;
+    if active_member == auto_tag {
+        proxies_map
+            .get(&auto_tag)
+            .and_then(|p| p.get("now"))
+            .and_then(|v| v.as_str())
+            .or(Some(active_member))
+    } else {
+        Some(active_member)
+    }
+}
+
 impl FallbackWatchdog {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Registers or clears the active internal `group-probe-in` loopback SOCKS5 inbound
+    /// matching the currently running `sing-box` config.
+    pub fn set_probe_endpoint(&self, endpoint: Option<GroupProbeInbound>) {
+        let cleared = endpoint.is_none();
+        if let Ok(mut guard) = self.probe_inbound.lock() {
+            *guard = endpoint;
+        }
+        if cleared {
+            self.invalidate_probe_cache();
+        }
+    }
+
+    /// Clears cached member delays and probe schedules so the next watchdog tick re-measures
+    /// immediately (for example after toggling `latency_strip_handshake` or changing `latency_test_url`).
+    pub fn invalidate_probe_cache(&self) {
+        if let Ok(mut guard) = self.states.lock() {
+            for st in guard.values_mut() {
+                st.member_delays.clear();
+                st.last_tick = None;
+            }
+        }
+    }
+
+    fn sync_probe_profile(&self, default_url: &str, strip_handshake: bool) {
+        let profile = (default_url.trim().to_string(), strip_handshake);
+        let changed = self
+            .last_probe_profile
+            .lock()
+            .map(|mut guard| {
+                if guard.as_ref() != Some(&profile) {
+                    let had_prev = guard.is_some();
+                    *guard = Some(profile);
+                    had_prev
+                } else {
+                    false
+                }
+            })
+            .unwrap_or(false);
+        if changed {
+            self.invalidate_probe_cache();
+        }
+    }
+
+    fn current_probe_endpoint(&self) -> Option<GroupProbeInbound> {
+        self.probe_inbound.lock().ok().and_then(|g| g.clone())
     }
 
     /// Records a manual member selection on a group. Selecting the primary member
@@ -253,6 +377,7 @@ impl FallbackWatchdog {
             .unwrap_or(true);
         if let Ok(mut guard) = self.states.lock() {
             let entry = guard.entry(group.id.clone()).or_default();
+            entry.last_tick = None;
             if is_primary || selected_tag == auto_group_outbound_tag(&group.id) {
                 entry.manual_pin = None;
             } else {
@@ -278,12 +403,14 @@ impl FallbackWatchdog {
         client: &ControlClient,
         groups: &[OutboundGroup],
         default_url: &str,
+        strip_handshake: bool,
     ) -> Vec<FailoverEvent> {
-        let fallback_groups: Vec<&OutboundGroup> = groups
+        self.sync_probe_profile(default_url, strip_handshake);
+        let active_groups: Vec<&OutboundGroup> = groups
             .iter()
-            .filter(|g| g.kind == OutboundGroupKind::Fallback && g.members.len() > 1)
+            .filter(|g| !g.members.is_empty())
             .collect();
-        if fallback_groups.is_empty() {
+        if active_groups.is_empty() {
             return Vec::new();
         }
 
@@ -295,8 +422,9 @@ impl FallbackWatchdog {
             .and_then(|v| v.as_object().cloned())
             .unwrap_or_default();
 
+        let probe_ep = self.current_probe_endpoint();
         let mut events = Vec::new();
-        for group in fallback_groups {
+        for group in active_groups {
             let interval_secs =
                 parse_interval_secs(group.interval.as_deref(), DEFAULT_FALLBACK_INTERVAL_SECS);
             let is_due = self
@@ -309,11 +437,31 @@ impl FallbackWatchdog {
             if !is_due {
                 continue;
             }
-            if let Some(ev) = self
-                .evaluate_group_inner(client, group, default_url, &proxies_map, false)
-                .await
-            {
-                events.push(ev);
+            if group.kind == OutboundGroupKind::Fallback && ordered_member_tags(group).len() > 1 {
+                if let Some(ev) = self
+                    .evaluate_group_inner(
+                        client,
+                        probe_ep.as_ref(),
+                        group,
+                        default_url,
+                        strip_handshake,
+                        &proxies_map,
+                        false,
+                    )
+                    .await
+                {
+                    events.push(ev);
+                }
+            } else {
+                self.probe_active_member_only(
+                    client,
+                    probe_ep.as_ref(),
+                    group,
+                    default_url,
+                    strip_handshake,
+                    &proxies_map,
+                )
+                .await;
             }
         }
         events
@@ -324,7 +472,9 @@ impl FallbackWatchdog {
         client: &ControlClient,
         group: &OutboundGroup,
         default_url: &str,
+        strip_handshake: bool,
     ) -> Option<FailoverEvent> {
+        self.sync_probe_profile(default_url, strip_handshake);
         let proxies_map = client
             .get_proxies()
             .await
@@ -332,6 +482,20 @@ impl FallbackWatchdog {
             .and_then(|v| v.get("proxies").cloned())
             .and_then(|v| v.as_object().cloned())
             .unwrap_or_default();
+        let probe_ep = self.current_probe_endpoint();
+
+        if group.kind != OutboundGroupKind::Fallback || ordered_member_tags(group).len() <= 1 {
+            self.probe_active_member_only(
+                client,
+                probe_ep.as_ref(),
+                group,
+                default_url,
+                strip_handshake,
+                &proxies_map,
+            )
+            .await;
+            return None;
+        }
 
         // Explicit manual probe also clears manual pin so priority order can be restored if healthy.
         if let Ok(mut guard) = self.states.lock() {
@@ -340,15 +504,74 @@ impl FallbackWatchdog {
             }
         }
 
-        self.evaluate_group_inner(client, group, default_url, &proxies_map, true)
-            .await
+        self.evaluate_group_inner(
+            client,
+            probe_ep.as_ref(),
+            group,
+            default_url,
+            strip_handshake,
+            &proxies_map,
+            true,
+        )
+        .await
     }
 
+    async fn probe_active_member_only(
+        &self,
+        client: &ControlClient,
+        probe_ep: Option<&GroupProbeInbound>,
+        group: &OutboundGroup,
+        default_url: &str,
+        strip_handshake: bool,
+        proxies_map: &Map<String, Value>,
+    ) {
+        let base_tag = group_outbound_tag(&group.id);
+        if !proxies_map.contains_key(&base_tag) {
+            return;
+        }
+        let members = ordered_member_tags(group);
+        let Some(lookup_tag) = resolve_active_lookup_tag(group, proxies_map)
+            .map(str::to_string)
+            .or_else(|| members.first().cloned())
+        else {
+            return;
+        };
+
+        let test_url = resolve_test_url(group, default_url);
+        let delay = probe_member_with_retry(
+            client,
+            probe_ep,
+            &lookup_tag,
+            test_url,
+            strip_handshake,
+            false,
+        )
+        .await;
+
+        if let Ok(mut guard) = self.states.lock() {
+            let st = guard.entry(group.id.clone()).or_default();
+            st.last_tick = Some(Instant::now());
+            st.last_checked_at = Some(unix_now_secs());
+            if let Some(ms) = delay {
+                st.member_delays.insert(lookup_tag.clone(), ms);
+                st.unhealthy_members.retain(|m| m != &lookup_tag);
+            } else {
+                st.member_delays.remove(&lookup_tag);
+                if !st.unhealthy_members.contains(&lookup_tag) {
+                    st.unhealthy_members.push(lookup_tag);
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn evaluate_group_inner(
         &self,
         client: &ControlClient,
+        probe_ep: Option<&GroupProbeInbound>,
         group: &OutboundGroup,
         default_url: &str,
+        strip_handshake: bool,
         proxies_map: &Map<String, Value>,
         force_immediate: bool,
     ) -> Option<FailoverEvent> {
@@ -373,16 +596,7 @@ impl FallbackWatchdog {
             .position(|m| m == &current_now)
             .unwrap_or(0);
 
-        let test_url = group
-            .urltest_url
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(if default_url.trim().is_empty() {
-                "https://www.gstatic.com/generate_204"
-            } else {
-                default_url.trim()
-            });
+        let test_url = resolve_test_url(group, default_url);
 
         let manual_pinned = self
             .states
@@ -395,7 +609,15 @@ impl FallbackWatchdog {
 
         // Always probe current active member first (with 1 fast retry on failure to avoid transient jitter).
         let cur_tag = members[cur_idx].clone();
-        let cur_delay = probe_member_with_retry(client, &cur_tag, test_url, true).await;
+        let cur_delay = probe_member_with_retry(
+            client,
+            probe_ep,
+            &cur_tag,
+            test_url,
+            strip_handshake,
+            true,
+        )
+        .await;
         probes.insert(cur_tag.clone(), cur_delay);
 
         if cur_delay.is_none() {
@@ -405,7 +627,15 @@ impl FallbackWatchdog {
                 if i == cur_idx {
                     continue;
                 }
-                let delay = probe_member_with_retry(client, candidate, test_url, false).await;
+                let delay = probe_member_with_retry(
+                    client,
+                    probe_ep,
+                    candidate,
+                    test_url,
+                    strip_handshake,
+                    false,
+                )
+                .await;
                 let ok = delay.is_some();
                 probes.insert(candidate.clone(), delay);
                 if ok && !force_immediate {
@@ -415,7 +645,15 @@ impl FallbackWatchdog {
         } else if cur_idx > 0 && (group.auto_failback || force_immediate) && !manual_pinned {
             // Active backup is healthy; check higher-priority members for recovery.
             for candidate in &members[..cur_idx] {
-                let delay = probe_member_with_retry(client, candidate, test_url, false).await;
+                let delay = probe_member_with_retry(
+                    client,
+                    probe_ep,
+                    candidate,
+                    test_url,
+                    strip_handshake,
+                    false,
+                )
+                .await;
                 let ok = delay.is_some();
                 probes.insert(candidate.clone(), delay);
                 if ok && !force_immediate {
@@ -428,7 +666,15 @@ impl FallbackWatchdog {
                 if i == cur_idx {
                     continue;
                 }
-                let delay = probe_member_with_retry(client, candidate, test_url, false).await;
+                let delay = probe_member_with_retry(
+                    client,
+                    probe_ep,
+                    candidate,
+                    test_url,
+                    strip_handshake,
+                    false,
+                )
+                .await;
                 probes.insert(candidate.clone(), delay);
             }
         }
@@ -573,9 +819,8 @@ impl FallbackWatchdog {
                     .map(|d| d as i32);
 
                 let watch = state_snapshot.get(&g.id);
-                let delay_ms = clash_delay.or_else(|| {
-                    watch.and_then(|st| st.member_delays.get(lookup_tag).copied())
-                });
+                let watched_delay = watch.and_then(|st| st.member_delays.get(lookup_tag).copied());
+                let delay_ms = watched_delay.or(clash_delay);
                 let members = ordered_member_tags(g);
                 let failed_over = g.kind == OutboundGroupKind::Fallback
                     && active_member.as_deref().is_some_and(|cur| {
@@ -755,5 +1000,41 @@ mod tests {
                 is_failback: false,
             }
         );
+    }
+
+    #[test]
+    fn invalidate_probe_cache_clears_delays_and_ticks_while_keeping_manual_pin() {
+        let group = OutboundGroup {
+            id: "edge-tw-01-safe".to_string(),
+            name: "Edge-TW Failover".to_string(),
+            kind: OutboundGroupKind::Fallback,
+            members: vec!["n-1".to_string(), "n-2".to_string()],
+            default_member: Some("n-1".to_string()),
+            machine_id: None,
+            lane: None,
+            region: Some("TW".to_string()),
+            urltest_url: None,
+            interval: Some("30s".to_string()),
+            tolerance: None,
+            auto_failback: true,
+            managed_by: None,
+        };
+        let watchdog = FallbackWatchdog::new();
+        watchdog.record_manual_select(&group, "n-2");
+        {
+            let mut guard = watchdog.states.lock().expect("lock");
+            let st = guard.entry(group.id.clone()).or_default();
+            st.member_delays.insert("n-2".to_string(), 47);
+            st.last_tick = Some(Instant::now());
+        }
+
+        watchdog.invalidate_probe_cache();
+        {
+            let guard = watchdog.states.lock().expect("lock");
+            let st = guard.get(&group.id).expect("group state");
+            assert!(st.member_delays.is_empty());
+            assert!(st.last_tick.is_none());
+            assert_eq!(st.manual_pin.as_deref(), Some("n-2"));
+        }
     }
 }
