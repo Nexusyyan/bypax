@@ -31,7 +31,7 @@ use bypax_windivert::probe_windivert;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -235,6 +235,7 @@ pub struct AppState {
     pub last_update_result: Mutex<Option<UpdateApplyResult>>,
     pub last_service_error: Mutex<Option<(String, Option<String>)>>,
     pub fallback_watchdog: Arc<FallbackWatchdog>,
+    pub group_probe_port: AtomicU16,
 }
 
 impl AppState {
@@ -363,6 +364,7 @@ impl AppState {
             last_update_result: Mutex::new(last_update_result),
             last_service_error: Mutex::new(None),
             fallback_watchdog: Arc::new(FallbackWatchdog::new()),
+            group_probe_port: AtomicU16::new(0),
         })
     }
 
@@ -566,11 +568,16 @@ impl AppState {
         if !self.is_core_running() {
             return Vec::new();
         }
-        let (groups, control_port, test_url) = match self.store.lock() {
+        let (groups, control_port, test_url, strip_handshake) = match self.store.lock() {
             Ok(store) => {
                 let groups = store.list_groups().unwrap_or_default();
                 let settings = store.load_settings().unwrap_or_default();
-                (groups, settings.control_port, settings.latency_test_url)
+                (
+                    groups,
+                    settings.control_port,
+                    settings.latency_test_url,
+                    settings.latency_strip_handshake,
+                )
             }
             Err(_) => return Vec::new(),
         };
@@ -579,7 +586,7 @@ impl AppState {
         };
         let events = self
             .fallback_watchdog
-            .tick_due_groups(&client, &groups, &test_url)
+            .tick_due_groups(&client, &groups, &test_url, strip_handshake)
             .await;
         for ev in &events {
             let verb = if ev.is_failback {
@@ -602,6 +609,51 @@ impl AppState {
         events
     }
 
+    fn ensure_group_probe_port(
+        &self,
+        settings: &AppSettings,
+        extra_ports: &[bypax_core::model::InboundPort],
+    ) -> Option<u16> {
+        let mut reserved: HashSet<u16> = HashSet::new();
+        if settings.mixed_port > 0 {
+            reserved.insert(settings.mixed_port);
+        }
+        if settings.control_port > 0 {
+            reserved.insert(settings.control_port);
+        }
+        let app_port = if settings.app_proxy_port == 0 {
+            10818
+        } else {
+            settings.app_proxy_port
+        };
+        reserved.insert(app_port);
+        for p in extra_ports.iter().filter(|p| p.enabled && p.port > 0) {
+            reserved.insert(p.port);
+        }
+
+        let current = self.group_probe_port.load(Ordering::Relaxed);
+        if current >= 1024
+            && !reserved.contains(&current)
+            && (self.is_core_running()
+                || std::net::TcpListener::bind(("127.0.0.1", current)).is_ok())
+        {
+            return Some(current);
+        }
+
+        for _ in 0..16 {
+            if let Ok(listener) = std::net::TcpListener::bind("127.0.0.1:0") {
+                if let Ok(addr) = listener.local_addr() {
+                    let port = addr.port();
+                    if port >= 1024 && !reserved.contains(&port) {
+                        self.group_probe_port.store(port, Ordering::Relaxed);
+                        return Some(port);
+                    }
+                }
+            }
+        }
+        None
+    }
+
     pub fn compile_with_settings(&self, settings: &AppSettings) -> Result<CompileOutput, String> {
         let store = self
             .store
@@ -615,8 +667,9 @@ impl AppState {
         let extra_ports = store.list_inbound_ports().map_err(|e| e.to_string())?;
         let cache_db = self.paths.runtime_dir.join("cache.db");
         let xray_bin = self.xray_manager.resolve_binary_path();
+        let probe_port = self.ensure_group_probe_port(settings, &extra_ports);
 
-        SingBox114Compiler::compile_with_xray(
+        SingBox114Compiler::compile_with_xray_and_probe_port(
             &CompileInput {
                 nodes: &nodes,
                 chains: &chains,
@@ -631,6 +684,7 @@ impl AppState {
                 platform: CompilePlatform::current(),
             },
             xray_bin.as_deref(),
+            probe_port,
         )
         .map_err(|e| e.to_string())
     }
@@ -1576,6 +1630,8 @@ impl AppState {
             };
             match sb_res {
                 Ok(mut report) if report.ok => {
+                    self.fallback_watchdog
+                        .set_probe_endpoint(compiled.group_probe.clone());
                     for w in xr_report.deprecated_warnings {
                         report.deprecated_warnings.push(format!("xray: {}", w));
                     }
@@ -1610,6 +1666,8 @@ impl AppState {
                     .map_err(|e| e.to_string())?
             };
             if report.ok {
+                self.fallback_watchdog
+                    .set_probe_endpoint(compiled.group_probe.clone());
                 if let Ok(mut xr) = self.xray_supervisor.lock() {
                     xr.stop();
                 }
@@ -1731,6 +1789,8 @@ impl AppState {
             return Err(msg);
         }
 
+        self.fallback_watchdog
+            .set_probe_endpoint(compiled.group_probe.clone());
         if compiled.xray_config.is_none() {
             if let Ok(mut xr) = self.xray_supervisor.lock() {
                 xr.stop();
@@ -2029,6 +2089,7 @@ impl AppState {
 
     async fn stop_core_processes_only(&self) {
         self.flush_active_connections();
+        self.fallback_watchdog.set_probe_endpoint(None);
         if self.app_proxy_active.swap(false, Ordering::Relaxed) {
             let _ = self
                 .service_request(ServiceCommand::StopAppProxy, Duration::from_secs(3))
@@ -2969,6 +3030,12 @@ impl AppState {
             return Err(err);
         }
 
+        if prev_settings.latency_strip_handshake != settings.latency_strip_handshake
+            || prev_settings.latency_test_url != settings.latency_test_url
+        {
+            self.fallback_watchdog.invalidate_probe_cache();
+        }
+
         if cfg!(target_os = "windows") && self.app_proxy_active.load(Ordering::Relaxed) {
             if core_reloaded {
                 self.sync_app_proxy_with_helper("core reload").await;
@@ -3793,6 +3860,7 @@ mod tests {
             last_update_result: Mutex::new(None),
             last_service_error: Mutex::new(None),
             fallback_watchdog: Arc::new(FallbackWatchdog::new()),
+            group_probe_port: AtomicU16::new(0),
         }
     }
 

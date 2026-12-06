@@ -3547,7 +3547,7 @@ pub async fn probe_group_now(
     if !state.is_core_running() {
         return Ok(state.query_live_group_states().await);
     }
-    let (control_port, test_url, group_opt) = {
+    let (control_port, test_url, strip_handshake, group_opt) = {
         let store = state
             .store
             .lock()
@@ -3558,13 +3558,18 @@ pub async fn probe_group_now(
             .map_err(|e| e.to_string())?
             .into_iter()
             .find(|x| x.id == group_id);
-        (s.control_port, s.latency_test_url, g)
+        (
+            s.control_port,
+            s.latency_test_url,
+            s.latency_strip_handshake,
+            g,
+        )
     };
     if let Some(group) = group_opt {
         if let Ok(client) = ControlClient::new(control_port, &state.control_secret) {
             if let Some(ev) = state
                 .fallback_watchdog
-                .probe_group_now(&client, &group, &test_url)
+                .probe_group_now(&client, &group, &test_url, strip_handshake)
                 .await
             {
                 let verb = if ev.is_failback { "failback" } else { "failover" };

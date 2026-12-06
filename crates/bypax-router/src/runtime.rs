@@ -32,10 +32,11 @@ use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::broadcast;
@@ -129,6 +130,7 @@ pub struct RouterRuntime {
     last_error: Mutex<Option<String>>,
     reload_lock: tokio::sync::Mutex<()>,
     fallback_watchdog: Arc<FallbackWatchdog>,
+    group_probe_port: AtomicU16,
 }
 
 impl RouterRuntime {
@@ -215,6 +217,7 @@ impl RouterRuntime {
             last_error: Mutex::new(None),
             reload_lock: tokio::sync::Mutex::new(()),
             fallback_watchdog: Arc::new(FallbackWatchdog::new()),
+            group_probe_port: AtomicU16::new(0),
         });
         rt.push_log("info", "Bypax Router daemon initialized");
         Ok(rt)
@@ -302,6 +305,50 @@ impl RouterRuntime {
         }
     }
 
+    fn ensure_group_probe_port(&self, settings: &AppSettings, extra_ports: &[InboundPort]) -> Option<u16> {
+        let mut reserved: HashSet<u16> = HashSet::new();
+        if settings.mixed_port > 0 {
+            reserved.insert(settings.mixed_port);
+        }
+        if settings.control_port > 0 {
+            reserved.insert(settings.control_port);
+        }
+        if settings.router.dns_in_port > 0 {
+            reserved.insert(settings.router.dns_in_port);
+        }
+        if settings.router.redirect_port > 0 {
+            reserved.insert(settings.router.redirect_port);
+        }
+        if settings.router.tproxy_port > 0 {
+            reserved.insert(settings.router.tproxy_port);
+        }
+        for p in extra_ports.iter().filter(|p| p.enabled && p.port > 0) {
+            reserved.insert(p.port);
+        }
+
+        let current = self.group_probe_port.load(Ordering::Relaxed);
+        if current >= 1024
+            && !reserved.contains(&current)
+            && (self.is_core_running()
+                || std::net::TcpListener::bind(("127.0.0.1", current)).is_ok())
+        {
+            return Some(current);
+        }
+
+        for _ in 0..16 {
+            if let Ok(listener) = std::net::TcpListener::bind("127.0.0.1:0") {
+                if let Ok(addr) = listener.local_addr() {
+                    let port = addr.port();
+                    if port >= 1024 && !reserved.contains(&port) {
+                        self.group_probe_port.store(port, Ordering::Relaxed);
+                        return Some(port);
+                    }
+                }
+            }
+        }
+        None
+    }
+
     pub fn compile_current(&self) -> Result<CompileOutput> {
         let store = self
             .store
@@ -314,20 +361,25 @@ impl RouterRuntime {
         let extra_ports = store.list_inbound_ports()?;
         let settings = store.load_settings()?;
         let cache_db = self.paths.runtime_dir.join("cache.db");
+        let probe_port = self.ensure_group_probe_port(&settings, &extra_ports);
 
-        SingBox114Compiler::compile(&CompileInput {
-            nodes: &nodes,
-            chains: &chains,
-            groups: &groups,
-            rules: &rules,
-            app_rules: &[],
-            extra_ports: &extra_ports,
-            settings: &settings,
-            control_secret: &self.control_secret,
-            cache_db_path: Some(&cache_db),
-            rule_cache: Some(&self.rule_cache),
-            platform: CompilePlatform::current(),
-        })
+        SingBox114Compiler::compile_with_xray_and_probe_port(
+            &CompileInput {
+                nodes: &nodes,
+                chains: &chains,
+                groups: &groups,
+                rules: &rules,
+                app_rules: &[],
+                extra_ports: &extra_ports,
+                settings: &settings,
+                control_secret: &self.control_secret,
+                cache_db_path: Some(&cache_db),
+                rule_cache: Some(&self.rule_cache),
+                platform: CompilePlatform::current(),
+            },
+            None,
+            probe_port,
+        )
     }
 
     pub fn control_client(&self) -> Result<ControlClient> {
@@ -398,6 +450,10 @@ impl RouterRuntime {
             }
             report
         };
+        if report.ok {
+            self.fallback_watchdog
+                .set_probe_endpoint(compiled.group_probe.clone());
+        }
 
         if self.manage_firewall {
             let (router_cfg, nodes, ports, mixed_port) = {
@@ -472,6 +528,7 @@ impl RouterRuntime {
         if let Ok(mut sup) = self.supervisor.lock() {
             sup.stop();
         }
+        self.fallback_watchdog.set_probe_endpoint(None);
         if let Ok(mut h) = self.last_config_hash.lock() {
             *h = None;
         }
@@ -657,14 +714,15 @@ impl RouterRuntime {
         if !self.is_core_running() {
             return;
         }
-        let (groups, test_url) = match self.store.lock() {
-            Ok(store) => (
-                store.list_groups().unwrap_or_default(),
-                store
-                    .load_settings()
-                    .map(|s| s.latency_test_url)
-                    .unwrap_or_default(),
-            ),
+        let (groups, test_url, strip_handshake) = match self.store.lock() {
+            Ok(store) => {
+                let settings = store.load_settings().unwrap_or_default();
+                (
+                    store.list_groups().unwrap_or_default(),
+                    settings.latency_test_url,
+                    settings.latency_strip_handshake,
+                )
+            }
             Err(_) => return,
         };
         let Ok(client) = self.control_client() else {
@@ -672,7 +730,7 @@ impl RouterRuntime {
         };
         let events = self
             .fallback_watchdog
-            .tick_due_groups(&client, &groups, &test_url)
+            .tick_due_groups(&client, &groups, &test_url, strip_handshake)
             .await;
         if !events.is_empty() {
             for ev in &events {
@@ -1015,7 +1073,7 @@ impl RouterRuntime {
                     .as_str()
                     .ok_or_else(|| anyhow!("missing groupId"))?;
                 if self.is_core_running() {
-                    let (group_opt, test_url) = self
+                    let (group_opt, test_url, strip_handshake) = self
                         .store
                         .lock()
                         .ok()
@@ -1024,17 +1082,14 @@ impl RouterRuntime {
                                 .list_groups()
                                 .ok()
                                 .and_then(|list| list.into_iter().find(|x| x.id == group_id));
-                            let url = s
-                                .load_settings()
-                                .map(|st| st.latency_test_url)
-                                .unwrap_or_default();
-                            (g, url)
+                            let st = s.load_settings().unwrap_or_default();
+                            (g, st.latency_test_url, st.latency_strip_handshake)
                         })
-                        .unwrap_or((None, String::new()));
+                        .unwrap_or((None, String::new(), true));
                     if let (Some(group), Ok(client)) = (group_opt, self.control_client()) {
                         let _ = self
                             .fallback_watchdog
-                            .probe_group_now(&client, &group, &test_url)
+                            .probe_group_now(&client, &group, &test_url, strip_handshake)
                             .await;
                     }
                     self.emit_state_sync();
@@ -1735,6 +1790,11 @@ impl RouterRuntime {
                     store.save_settings(&new_settings)?;
                     old
                 };
+                if old_settings.latency_strip_handshake != new_settings.latency_strip_handshake
+                    || old_settings.latency_test_url != new_settings.latency_test_url
+                {
+                    self.fallback_watchdog.invalidate_probe_cache();
+                }
                 if self.is_core_running() {
                     let needs_core_or_fw = old_settings.affects_core_config(&new_settings)
                         || old_settings.router != new_settings.router;
