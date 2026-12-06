@@ -426,10 +426,12 @@
     opacity: 1;
   }
 
-  /* Collapsible subscription tab actions: zero width at rest, expands on hover/focus/active */
+  /* Collapsible subscription tab actions: zero width at rest, expands on hover/focus/active.
+     Fixed 42px target (two 20px buttons + 2px gap) avoids Chromium calc-size(auto) inline-flex wrap jitter. */
   .sub-tab-actions {
     display: inline-flex;
     align-items: center;
+    flex-shrink: 0;
     gap: 2px;
     inline-size: 0;
     margin-inline-start: 0;
@@ -449,7 +451,7 @@
   .sub-tab-actions.sub-tab-actions-open,
   .group:hover .sub-tab-actions,
   .group:focus-within .sub-tab-actions {
-    inline-size: auto;
+    inline-size: 42px;
     margin-inline-start: 2px;
     opacity: 1;
     pointer-events: auto;

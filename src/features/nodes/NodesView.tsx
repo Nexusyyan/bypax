@@ -1477,7 +1477,7 @@ export function NodesView({
                         if (didTabDragRef.current) return;
                         setActiveGroup(g);
                       }}
-                      className={`group inline-flex select-none items-center gap-1 rounded-[9px] px-2.5 py-1 text-[12px] font-medium transition-colors ${
+                      className={`group inline-flex select-none whitespace-nowrap items-center gap-1 rounded-[9px] px-2.5 py-1 text-[12px] font-medium transition-colors ${
                         isDraggingThis
                           ? "border border-dashed border-[var(--accent-focus)] bg-[var(--bg-subtle)] text-transparent opacity-55 cursor-grabbing"
                           : active
@@ -1502,8 +1502,8 @@ export function NodesView({
                         strokeWidth={1.6}
                         aria-hidden="true"
                       />
-                      <span>{label}</span>
-                      <span className="font-mono text-[11.5px] opacity-75 num-tabular">
+                      <span className="shrink-0 whitespace-nowrap">{label}</span>
+                      <span className="shrink-0 font-mono text-[11.5px] opacity-75 num-tabular">
                         {count}
                       </span>
                       {isSubFailed && (
@@ -1528,7 +1528,7 @@ export function NodesView({
                             e.stopPropagation();
                             void handleSubRefresh(linkedSub.id);
                           }}
-                          className={`flex h-5 w-5 items-center justify-center rounded-[5px] transition-colors cursor-pointer disabled:opacity-50 ${
+                          className={`flex h-5 w-5 shrink-0 items-center justify-center rounded-[5px] transition-colors cursor-pointer disabled:opacity-50 ${
                             active
                               ? "hover:bg-[var(--bg-surface)]/15"
                               : "hover:bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
@@ -1548,7 +1548,7 @@ export function NodesView({
                             e.stopPropagation();
                             openSubEditCard(linkedSub.id);
                           }}
-                          className={`flex h-5 w-5 items-center justify-center rounded-[5px] transition-colors cursor-pointer ${
+                          className={`flex h-5 w-5 shrink-0 items-center justify-center rounded-[5px] transition-colors cursor-pointer ${
                             active
                               ? "hover:bg-[var(--bg-surface)]/15"
                               : "hover:bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
@@ -1586,7 +1586,7 @@ export function NodesView({
                       if (didTabDragRef.current) return;
                       setActiveGroup(g);
                     }}
-                    className={`group inline-flex select-none items-center gap-1.5 rounded-[9px] px-2.5 py-1 text-[12px] font-medium transition-colors ${
+                    className={`group inline-flex select-none whitespace-nowrap items-center gap-1.5 rounded-[9px] px-2.5 py-1 text-[12px] font-medium transition-colors ${
                       isDraggingThis
                         ? "border border-dashed border-[var(--accent-focus)] bg-[var(--bg-subtle)] text-transparent opacity-55 cursor-grabbing"
                         : active
@@ -1613,8 +1613,8 @@ export function NodesView({
                         strokeWidth={1.6}
                       />
                     )}
-                    <span>{label}</span>
-                    <span className="font-mono text-[11.5px] opacity-75 num-tabular">
+                    <span className="shrink-0 whitespace-nowrap">{label}</span>
+                    <span className="shrink-0 font-mono text-[11.5px] opacity-75 num-tabular">
                       {count}
                     </span>
                   </button>
@@ -3912,7 +3912,7 @@ export function NodesView({
       {activeTabDrag && (
         <div
           aria-hidden="true"
-          className={`pointer-events-none fixed z-50 inline-flex select-none items-center gap-1.5 rounded-[9px] px-2.5 py-1 text-[12px] font-medium shadow-lg ring-2 ring-[var(--accent-focus)]/40 ${
+          className={`pointer-events-none fixed z-50 inline-flex select-none whitespace-nowrap items-center gap-1.5 rounded-[9px] px-2.5 py-1 text-[12px] font-medium shadow-lg ring-2 ring-[var(--accent-focus)]/40 ${
             activeTabDrag.active
               ? "bg-[var(--accent-primary)] text-[var(--accent-primary-fg)]"
               : "border border-[var(--border-strong)] bg-[var(--bg-surface)] text-[var(--text-primary)]"
@@ -3926,8 +3926,8 @@ export function NodesView({
           }}
         >
           <GripVertical className="-ml-1 h-3 w-3 shrink-0 opacity-75" strokeWidth={1.6} />
-          <span>{activeTabDrag.group}</span>
-          <span className="font-mono text-[11.5px] opacity-75 num-tabular">
+          <span className="shrink-0 whitespace-nowrap">{activeTabDrag.group}</span>
+          <span className="shrink-0 font-mono text-[11.5px] opacity-75 num-tabular">
             {activeTabDrag.count}
           </span>
         </div>

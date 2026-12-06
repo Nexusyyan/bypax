@@ -582,7 +582,7 @@ export function OutboundGroupsPanel({
 
                   {/* Quick Actions */}
                   <div className="flex shrink-0 items-center gap-0.5">
-                    {coreRunning && group.kind === "fallback" && (
+                    {coreRunning && (
                       <button
                         type="button"
                         disabled={isProbing}
