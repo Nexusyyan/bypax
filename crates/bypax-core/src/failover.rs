@@ -1005,8 +1005,8 @@ mod tests {
     #[test]
     fn invalidate_probe_cache_clears_delays_and_ticks_while_keeping_manual_pin() {
         let group = OutboundGroup {
-            id: "edge-tw-01-safe".to_string(),
-            name: "Edge-TW Failover".to_string(),
+            id: "edge-tw-safe".to_string(),
+            name: "TW Edge Failover".to_string(),
             kind: OutboundGroupKind::Fallback,
             members: vec!["n-1".to_string(), "n-2".to_string()],
             default_member: Some("n-1".to_string()),

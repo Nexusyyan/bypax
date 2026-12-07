@@ -109,6 +109,12 @@ jobs:
           }
           Write-Host "OK: all source files are pure 7-bit ASCII"
 
+      - name: Verify repository privacy hygiene
+        run: |
+          $ErrorActionPreference = 'Stop'
+          node scripts/check-privacy.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Verify tracked CoreView and locale key parity
         run: |
           $ErrorActionPreference = 'Stop'
@@ -233,6 +239,7 @@ jobs:
       - name: Build frontend bundle for Tauri context
         run: |
           pnpm install --frozen-lockfile
+          node scripts/check-privacy.mjs
           pnpm build
 
       - name: Rust Clippy (deny warnings)

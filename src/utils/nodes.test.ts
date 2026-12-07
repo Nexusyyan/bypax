@@ -413,14 +413,14 @@ describe("Bypax frontend utilities, brand hygiene & i18n parity", () => {
         ...SAMPLE_NODES[0],
         id: "n-vless-c36e1afb",
         protocol: "vless",
-        remark: "edge-hk-01 REALITY (cdn)",
+        remark: "edge-us REALITY (Edge)",
         region: "US",
       },
       {
         ...SAMPLE_NODES[0],
         id: "n-tuic-bf855003",
         protocol: "tuic",
-        remark: "AU edge-au-01 TUIC-18442",
+        remark: "AU edge-au TUIC-8443",
         region: "AU",
       },
     ];
@@ -435,12 +435,12 @@ describe("Bypax frontend utilities, brand hygiene & i18n parity", () => {
     };
 
     const mainConn = formatConnectionExit(["n-vless-c36e1afb", "main-exit"], nodeById, exitLabels);
-    expect(mainConn.label).toBe("edge-hk-01 REALITY (cdn)");
+    expect(mainConn.label).toBe("edge-us REALITY (Edge)");
     expect(mainConn.protocol).toBe("VLESS");
     expect(mainConn.groupHint).toBe("Main Exit");
 
     const autoConn = formatConnectionExit(["n-tuic-bf855003", "auto-au"], nodeById, exitLabels);
-    expect(autoConn.label).toBe("AU edge-au-01 TUIC-18442");
+    expect(autoConn.label).toBe("AU edge-au TUIC-8443");
     expect(autoConn.protocol).toBe("TUIC");
     expect(autoConn.groupHint).toBe("Auto Australia");
 
@@ -518,7 +518,7 @@ describe("Bypax frontend utilities, brand hygiene & i18n parity", () => {
       exitLabels
     );
     expect(humanized).toBe(
-      "outbound/vless[edge-hk-01 REALITY (cdn)]: outbound connection via [Auto Australia]"
+      "outbound/vless[edge-us REALITY (Edge)]: outbound connection via [Auto Australia]"
     );
   });
 
@@ -664,7 +664,7 @@ describe("Bypax frontend utilities, brand hygiene & i18n parity", () => {
         ...SAMPLE_NODES[0],
         id: "n-a1",
         protocol: "vless",
-        remark: "\u{1F1FA}\u{1F1F8} alpha-vps REALITY (cdn)",
+        remark: "\u{1F1FA}\u{1F1F8} alpha-vps REALITY (Edge)",
         server: "198.51.100.10",
         port: 443,
         region: "US",
@@ -684,9 +684,9 @@ describe("Bypax frontend utilities, brand hygiene & i18n parity", () => {
         ...SAMPLE_NODES[0],
         id: "n-a3",
         protocol: "hysteria2",
-        remark: "\u{1F1FA}\u{1F1F8} alpha-vps HY2-18441",
+        remark: "\u{1F1FA}\u{1F1F8} alpha-vps HY2-8443",
         server: "alpha.example.com",
-        port: 18441,
+        port: 8443,
         region: "US",
         realDelayMs: 78,
       },
@@ -694,9 +694,9 @@ describe("Bypax frontend utilities, brand hygiene & i18n parity", () => {
         ...SAMPLE_NODES[0],
         id: "n-b1",
         protocol: "tuic",
-        remark: "\u{1F1E6}\u{1F1FA} beta-arm TUIC-18442",
+        remark: "\u{1F1E6}\u{1F1FA} beta-arm TUIC-9443",
         server: "beta.example.com",
-        port: 18442,
+        port: 9443,
         region: "AU",
         realDelayMs: 135,
       },
@@ -752,7 +752,7 @@ describe("Bypax frontend utilities, brand hygiene & i18n parity", () => {
     const byCustomBuckets = groupEntriesByDimension(
       entries,
       "custom",
-      "Edge=cdn,cdn; Direct=hy2,tuic",
+      "Edge=edge,cdn; Direct=hy2,tuic",
       opts,
     );
     expect(byCustomBuckets.ruleError).toBeNull();

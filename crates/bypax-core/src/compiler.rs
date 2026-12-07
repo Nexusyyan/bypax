@@ -1273,7 +1273,7 @@ impl SingBox114Compiler {
             auto_tag_map.insert(auto_key.clone(), tag);
         }
 
-        // Synthesize explicit OutboundGroups (machine direct pools, CDN Edge selectors, etc.)
+        // Synthesize explicit OutboundGroups (machine direct pools, CDN/relay selectors, etc.)
         // and collect concrete member tags so `group-probe-in` can run warm keep-alive RTT probes.
         let mut group_probe_targets: BTreeSet<String> = BTreeSet::new();
         for gid in &reachable_groups {

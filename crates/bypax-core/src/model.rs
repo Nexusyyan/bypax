@@ -1058,7 +1058,7 @@ fn default_router_route_table() -> u32 {
 }
 
 fn default_router_export_host() -> String {
-    "198.51.100.4".to_string()
+    String::new()
 }
 
 fn default_router_web_port() -> u16 {

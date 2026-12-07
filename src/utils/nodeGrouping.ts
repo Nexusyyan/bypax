@@ -135,7 +135,6 @@ const PROTOCOL_TRANSPORT_TOKENS = new Set([
   "tls",
   "cdn",
   "cf",
-  "cdn",
   "direct",
   "edge",
   "relay",
@@ -209,7 +208,7 @@ function isPortOrPureNumberToken(tok: string): boolean {
 }
 
 function stripProtocolSuffixFromToken(tok: string): string {
-  // Handle compound tokens such as "TUIC-18442", "VLESS-REALITY", "HY2-8443", "WSS-443"
+  // Handle compound tokens such as "TUIC-8443", "VLESS-REALITY", "HY2-8443", "WSS-443"
   const parts = tok.split(/[-_:]/).filter(Boolean);
   if (parts.length <= 1) return tok;
   const kept = parts.filter((p) => {
@@ -248,7 +247,7 @@ export function extractMachineCluster(node: NodeIR): {
     };
   }
 
-  // Strip flags and parenthetical/bracketed qualifier tags like "(cdn)", "[CDN]", "(TLS)"
+  // Strip flags and parenthetical/bracketed qualifier tags like "(Edge)", "[CDN]", "(TLS)"
   let cleaned = rawRemark
     .replace(FLAG_PAIR_RE, " ")
     .replace(/\[[^\]]*\]/g, " ")

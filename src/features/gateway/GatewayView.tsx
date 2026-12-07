@@ -69,9 +69,9 @@ interface MachineRow {
   machineId: string;
   region: string;
   directPort: InboundPort | null;
-  cdnEdgePort: InboundPort | null;
+  cdnPort: InboundPort | null;
   directGroup: OutboundGroup | null;
-  cdnEdgeGroup: OutboundGroup | null;
+  cdnGroup: OutboundGroup | null;
 }
 
 function formatCompactCount(n: number): string {
@@ -98,7 +98,7 @@ function defaultRouterSettings(settings: AppSettings) {
       directDomainSuffixes: [],
       adblockEnabled: true,
       persistConnectionHistory: false,
-      exportHost: "198.51.100.4",
+      exportHost: "",
       portAuthEnabled: true,
       portAuthUsername: null,
       portAuthPassword: null,
@@ -109,7 +109,7 @@ function defaultRouterSettings(settings: AppSettings) {
 
 function buildPortProxyUri(port: InboundPort, settings: AppSettings): string {
   const router = defaultRouterSettings(settings);
-  const host = router.exportHost || "127.0.0.1";
+  const host = router.exportHost || "router.local";
   const proto = port.protocol === "http" ? "http" : "socks5";
   const user =
     port.username?.trim() ||
@@ -153,7 +153,7 @@ export function GatewayView({
   // Port modal state
   const [portModalOpen, setPortModalOpen] = useState(false);
   const [editingPortId, setEditingPortId] = useState<string | null>(null);
-  const [portNumDraft, setPortNumDraft] = useState("7894");
+  const [portNumDraft, setPortNumDraft] = useState("10810");
   const [portListenDraft, setPortListenDraft] = useState("0.0.0.0");
   const [portProtoDraft, setPortProtoDraft] = useState("mixed");
   const [portNoteDraft, setPortNoteDraft] = useState("");
@@ -203,9 +203,9 @@ export function GatewayView({
           machineId: key,
           region: "",
           directPort: null,
-          cdnEdgePort: null,
+          cdnPort: null,
           directGroup: null,
-          cdnEdgeGroup: null,
+          cdnGroup: null,
         };
         rowsMap.set(key, row);
       }
@@ -216,7 +216,7 @@ export function GatewayView({
       if (!g.machineId) continue;
       const row = ensureRow(g.machineId);
       if (!row.region && g.region) row.region = g.region;
-      if (g.lane === "cdn") row.cdnEdgeGroup = g;
+      if (g.lane === "cdn") row.cdnGroup = g;
       else if (g.lane === "direct") row.directGroup = g;
     }
 
@@ -241,8 +241,8 @@ export function GatewayView({
         }
       }
       if (p.lane === "cdn") {
-        row.cdnEdgePort = p;
-        if (linkedGroup) row.cdnEdgeGroup = linkedGroup;
+        row.cdnPort = p;
+        if (linkedGroup) row.cdnGroup = linkedGroup;
       } else {
         row.directPort = p;
         if (linkedGroup) row.directGroup = linkedGroup;
@@ -250,8 +250,8 @@ export function GatewayView({
     }
 
     const rows = Array.from(rowsMap.values()).sort((a, b) => {
-      const pa = a.directPort?.port ?? a.cdnEdgePort?.port ?? 99999;
-      const pb = b.directPort?.port ?? b.cdnEdgePort?.port ?? 99999;
+      const pa = a.directPort?.port ?? a.cdnPort?.port ?? 99999;
+      const pb = b.directPort?.port ?? b.cdnPort?.port ?? 99999;
       return pa - pb || a.machineId.localeCompare(b.machineId);
     });
     return { machineRows: rows, standalonePorts: standalone };
@@ -376,7 +376,7 @@ export function GatewayView({
     const used = new Set(extraPorts.map((p) => p.port));
     const basePort =
       prefill?.suggestedPort ??
-      (prefill?.lane === "cdn" ? 10810 : prefill?.lane === "standalone" ? 10809 : 7890);
+      (prefill?.lane === "cdn" ? 10820 : prefill?.lane === "standalone" ? 10809 : 10810);
     let candidate = basePort;
     while (used.has(candidate) && candidate < 65000) candidate += 1;
 
@@ -386,7 +386,7 @@ export function GatewayView({
     setPortProtoDraft("mixed");
     setPortNoteDraft(
       prefill?.machineId
-        ? `${prefill.machineId} ${prefill.lane === "cdn" ? "CDN Edge" : "Direct"}`
+        ? `${prefill.machineId} ${prefill.lane === "cdn" ? "CDN" : "Direct"}`
         : "",
     );
     setPortTargetDraft(groups[0] ? `group:${groups[0].id}` : "direct");
@@ -452,7 +452,7 @@ export function GatewayView({
     setEditingGroupId(null);
     setGroupNameDraft(
       prefill?.machineId
-        ? `${prefill.machineId} ${prefill.lane === "cdn" ? "CDN Edge" : "Direct"}`
+        ? `${prefill.machineId} ${prefill.lane === "cdn" ? "CDN" : "Direct"}`
         : "",
     );
     setGroupKindDraft(prefill?.lane === "cdn" ? "selector" : "auto_selector");
@@ -550,14 +550,14 @@ export function GatewayView({
                 lane,
                 suggestedPort:
                   lane === "cdn" && row.directPort
-                    ? row.directPort.port + 100
+                    ? row.directPort.port + 10
                     : undefined,
               })
             }
             className="ui-btn-ghost h-6 px-2 text-[11px] text-[var(--text-secondary)]"
           >
             <Plus className="h-3 w-3" strokeWidth={1.6} />
-            {lane === "cdn" ? dict.gateway.addCdnEdge : dict.gateway.addDirect}
+            {lane === "cdn" ? dict.gateway.addCdnLane : dict.gateway.addDirect}
           </button>
         </div>
       );
@@ -1062,7 +1062,7 @@ export function GatewayView({
                 <div className="hidden grid-cols-12 gap-3 bg-[var(--bg-subtle)]/50 px-4 py-2 text-center text-[11px] font-medium text-[var(--text-secondary)] @2xl:grid">
                   <div className="col-span-3 text-center">{dict.gateway.colMachine}</div>
                   <div className="col-span-5 text-center">{dict.gateway.colDirectLane}</div>
-                  <div className="col-span-4 text-center">{dict.gateway.colCdnEdgeLane}</div>
+                  <div className="col-span-4 text-center">{dict.gateway.colCdnLane}</div>
                 </div>
 
                 {machineRows.map((row) => (
@@ -1084,7 +1084,7 @@ export function GatewayView({
                           {row.machineId}
                         </div>
                         <div className="truncate text-[11px] text-[var(--text-secondary)]">
-                          {row.directGroup?.name || row.cdnEdgeGroup?.name || row.region || "VPS"}
+                          {row.directGroup?.name || row.cdnGroup?.name || row.region || "VPS"}
                         </div>
                       </div>
                     </div>
@@ -1094,7 +1094,7 @@ export function GatewayView({
                     </div>
 
                     <div className="@2xl:col-span-4">
-                      {renderLaneCell(row, "cdn", row.cdnEdgePort, row.cdnEdgeGroup)}
+                      {renderLaneCell(row, "cdn", row.cdnPort, row.cdnGroup)}
                     </div>
                   </div>
                 ))}
@@ -1403,7 +1403,7 @@ export function GatewayView({
                     className="ui-input h-8 w-full px-2"
                   >
                     <option value="direct">{dict.gateway.laneDirect}</option>
-                    <option value="cdn">{dict.gateway.laneCdnEdge}</option>
+                    <option value="cdn">{dict.gateway.laneCdn}</option>
                     <option value="standalone">{dict.gateway.laneStandalone}</option>
                   </select>
                 </div>
@@ -1595,7 +1595,7 @@ export function GatewayView({
                     className="ui-input h-8 w-full px-2"
                   >
                     <option value="direct">{dict.gateway.laneDirect}</option>
-                    <option value="cdn">{dict.gateway.laneCdnEdge}</option>
+                    <option value="cdn">{dict.gateway.laneCdn}</option>
                     <option value="standalone">{dict.gateway.laneStandalone}</option>
                   </select>
                 </div>

@@ -16,25 +16,28 @@ Cross-platform app routing and proxy workbench built with Rust, Tauri v2, and Re
   - `src/` -- React + TypeScript bilingual UI (`src/locales/{en,zh-CN}.json`, 7 views: `Nodes`, `Apps`, `Routing`, `DNS`, `Monitor`, `Core`, `Settings`)
   - `DESIGN.md` -- Canonical **Studio Slate** UI design system (`#F6F7F9/#FFFFFF/#0F172A` Light, `#0B1120/#0D1117/#161B22` Dark) and Rainbow Overpass X brand specification
   - `skills/bypax-agent/SKILL.md` -- Bundled AI Agent skill guide for Antigravity, Claude Code, and Cursor
-  - `scripts/` -- `generate-bypax-assets.mjs`, `fetch-core.ps1`, `fetch-windivert.ps1`
+  - `scripts/` -- `check-privacy.mjs`, `generate-bypax-assets.mjs`, `fetch-core.ps1`, `fetch-windivert.ps1`
   - `.github/workflows/{ci,release}.yml` -- Automated cross-platform CI (`windows-latest`, `macos-latest`, `ubuntu-latest`) and idempotent Release matrix
 
 ## Verification Commands
 
 ```powershell
 # 1. Pure 7-bit ASCII source check (zero non-ASCII bytes in source/scripts/workflows)
-node "scripts/check-ascii.mjs" --root "."
+node -e 'const fs=require("fs"),p=require("path"),ex=/\.(rs|ts|tsx|js|jsx|mjs|py|ps1|yml|yaml)$/,bad=[];(function w(d){for(const e of fs.readdirSync(d,{withFileTypes:true})){if(["target","node_modules","dist",".git"].includes(e.name))continue;const f=p.join(d,e.name);if(e.isDirectory())w(f);else if(ex.test(e.name)&&fs.readFileSync(f).some(b=>b>127))bad.push(f);}})(".");if(bad.length){console.error("Non-ASCII:",bad);process.exit(1);}console.log("OK: pure 7-bit ASCII");'
 
-# 2. Frontend typecheck, unit tests, and production bundle
+# 2. Generic repository privacy & secret hygiene check
+node scripts/check-privacy.mjs
+
+# 3. Frontend typecheck, unit tests, and production bundle
 pnpm typecheck
 pnpm test
 pnpm build
 
-# 3. Rust workspace lint (deny warnings) and full tests
+# 4. Rust workspace lint (deny warnings) and full tests
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 
-# 4. Release binaries (CLI, privileged service, and standalone Tauri GUI)
+# 5. Release binaries (CLI, privileged service, and standalone Tauri GUI)
 cargo build --release -p bypax-cli -p bypax-service
 pnpm tauri build --no-bundle
 ```

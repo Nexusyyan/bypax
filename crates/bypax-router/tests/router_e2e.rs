@@ -37,7 +37,7 @@ async fn router_http_rpc_auth_groups_ports_and_subscription_export_e2e() -> anyh
 
     let auth_header = format!("Bearer {}", rt.api_token);
 
-    // 3. Import nodes for edge-au-01 (direct + cdn) and gcp (direct-only).
+    // 3. Import nodes for edge-au (direct + cdn) and edge-us (direct-only).
     let import_resp: Value = http
         .post(format!("{}/api/rpc/import_nodes", base))
         .header("Authorization", &auth_header)
@@ -47,28 +47,28 @@ async fn router_http_rpc_auth_groups_ports_and_subscription_export_e2e() -> anyh
                 "outbounds": [
                     {
                         "type": "hysteria2",
-                        "tag": "AU edge-au-01 HY2",
+                        "tag": "AU edge-au HY2",
                         "server": "198.51.100.10",
-                        "server_port": 18441,
+                        "server_port": 8443,
                         "password": "p1",
-                        "tls": { "enabled": true, "server_name": "arm.example.com" }
+                        "tls": { "enabled": true, "server_name": "au.example.com" }
                     },
                     {
                         "type": "vless",
-                        "tag": "AU edge-au-01 CDN Edge",
+                        "tag": "AU edge-au CDN",
                         "server": "127.0.0.1",
-                        "server_port": 18081,
+                        "server_port": 20443,
                         "uuid": "11111111-2222-3333-4444-555555555555",
-                        "tls": { "enabled": true, "server_name": "ws-arm.example.com" },
-                        "transport": { "type": "ws", "path": "/ws", "headers": { "Host": "ws-arm.example.com" } }
+                        "tls": { "enabled": true, "server_name": "ws-au.example.com" },
+                        "transport": { "type": "ws", "path": "/ws", "headers": { "Host": "ws-au.example.com" } }
                     },
                     {
                         "type": "hysteria2",
-                        "tag": "US edge HY2",
+                        "tag": "US edge-us HY2",
                         "server": "198.51.100.20",
                         "server_port": 443,
                         "password": "p2",
-                        "tls": { "enabled": true, "server_name": "edge-us.example.com" }
+                        "tls": { "enabled": true, "server_name": "us.example.com" }
                     }
                 ]
             }))?
@@ -79,35 +79,35 @@ async fn router_http_rpc_auth_groups_ports_and_subscription_export_e2e() -> anyh
         .await?;
     let imported = import_resp["nodes"].as_array().expect("imported nodes");
     assert_eq!(imported.len(), 3);
-    let arm_hy2_id = imported[0]["id"].as_str().unwrap().to_string();
-    let arm_wss_id = imported[1]["id"].as_str().unwrap().to_string();
-    let edge_us_hy2_id = imported[2]["id"].as_str().unwrap().to_string();
+    let au_hy2_id = imported[0]["id"].as_str().unwrap().to_string();
+    let au_wss_id = imported[1]["id"].as_str().unwrap().to_string();
+    let us_hy2_id = imported[2]["id"].as_str().unwrap().to_string();
 
-    // 4. Create OutboundGroups (paired Direct + CDN Edge for edge-au-01; Direct-only for Edge-US).
+    // 4. Create OutboundGroups (paired Direct + CDN for edge-au; Direct-only for edge-us).
     for grp in [
         json!({
-            "id": "edge-au-01-direct",
-            "name": "edge-au-01 Direct",
+            "id": "edge-au-direct",
+            "name": "edge-au Direct",
             "kind": "auto_selector",
-            "members": [arm_hy2_id],
-            "machineId": "edge-au-01",
+            "members": [au_hy2_id],
+            "machineId": "edge-au",
             "lane": "direct",
             "region": "AU"
         }),
         json!({
-            "id": "edge-au-01-cdn",
-            "name": "edge-au-01 CDN Edge",
+            "id": "edge-au-cdn",
+            "name": "edge-au CDN",
             "kind": "selector",
-            "members": [arm_wss_id],
-            "machineId": "edge-au-01",
+            "members": [au_wss_id],
+            "machineId": "edge-au",
             "lane": "cdn",
             "region": "AU"
         }),
         json!({
             "id": "edge-us-direct",
-            "name": "Edge-US Direct",
+            "name": "edge-us Direct",
             "kind": "auto_selector",
-            "members": [edge_us_hy2_id],
+            "members": [us_hy2_id],
             "machineId": "edge-us",
             "lane": "direct",
             "region": "US"
@@ -122,35 +122,35 @@ async fn router_http_rpc_auth_groups_ports_and_subscription_export_e2e() -> anyh
         assert!(resp.status().is_success());
     }
 
-    // 5. Bind paired ports (7891/10811 for edge-au-01, 7894 for Edge-US, 10808 Home Direct).
+    // 5. Bind paired ports (10801/10803 for edge-au, 10802 for edge-us, 10808 Home Direct).
     for port in [
         json!({
-            "id": "port-7891",
-            "port": 7891,
-            "note": "Router edge-au-01 Direct",
-            "noteEn": "Router edge-au-01 Direct",
-            "target": "group:edge-au-01-direct",
+            "id": "port-10801",
+            "port": 10801,
+            "note": "Router edge-au Direct",
+            "noteEn": "Router edge-au Direct",
+            "target": "group:edge-au-direct",
             "enabled": true,
             "allowLan": true,
-            "machineId": "edge-au-01",
+            "machineId": "edge-au",
             "lane": "direct"
         }),
         json!({
-            "id": "port-10811",
-            "port": 10811,
-            "note": "Router edge-au-01 CDN Edge",
-            "noteEn": "Router edge-au-01 CDN Edge",
-            "target": "group:edge-au-01-cdn",
+            "id": "port-10803",
+            "port": 10803,
+            "note": "Router edge-au CDN",
+            "noteEn": "Router edge-au CDN",
+            "target": "group:edge-au-cdn",
             "enabled": true,
             "allowLan": true,
-            "machineId": "edge-au-01",
+            "machineId": "edge-au",
             "lane": "cdn"
         }),
         json!({
-            "id": "port-7894",
-            "port": 7894,
-            "note": "Router Edge-US Direct",
-            "noteEn": "Router Edge-US Direct",
+            "id": "port-10802",
+            "port": 10802,
+            "note": "Router edge-us Direct",
+            "noteEn": "Router edge-us Direct",
             "target": "group:edge-us-direct",
             "enabled": true,
             "allowLan": true,
@@ -165,7 +165,7 @@ async fn router_http_rpc_auth_groups_ports_and_subscription_export_e2e() -> anyh
             "target": "direct",
             "enabled": true,
             "allowLan": false,
-            "listenAddr": "198.51.100.4"
+            "listenAddr": "198.51.100.1"
         }),
     ] {
         let resp = http
@@ -186,7 +186,7 @@ async fn router_http_rpc_auth_groups_ports_and_subscription_export_e2e() -> anyh
 
     let sub_uri = http
         .get(format!(
-            "{}/api/v1/export/subscription?token={}&format=uri&host=198.51.100.4",
+            "{}/api/v1/export/subscription?token={}&format=uri&host=198.51.100.1",
             base, rt.sub_token
         ))
         .send()
@@ -195,10 +195,10 @@ async fn router_http_rpc_auth_groups_ports_and_subscription_export_e2e() -> anyh
         .await?;
     let lines: Vec<&str> = sub_uri.lines().collect();
     assert_eq!(lines.len(), 4);
-    assert!(lines[0].contains("@198.51.100.4:7891#"));
-    assert!(lines[1].contains("@198.51.100.4:7894#"));
-    assert!(lines[2].contains("@198.51.100.4:10811#"));
-    assert!(lines[3].contains("@198.51.100.4:10808#"));
+    assert!(lines[0].contains("@198.51.100.1:10801#"));
+    assert!(lines[1].contains("@198.51.100.1:10802#"));
+    assert!(lines[2].contains("@198.51.100.1:10803#"));
+    assert!(lines[3].contains("@198.51.100.1:10808#"));
 
     // 7. Verify bootstrap payload shape for React Web UI.
     let boot: Value = http
@@ -220,7 +220,7 @@ async fn router_http_rpc_auth_groups_ports_and_subscription_export_e2e() -> anyh
         .header("Authorization", &auth_header)
         .json(&json!({
             "payload": {
-                "mainNodeId": "group:edge-au-01-cdn",
+                "mainNodeId": "group:edge-au-cdn",
                 "routingRules": [
                     {
                         "id": "r-ai-test",
@@ -232,7 +232,7 @@ async fn router_http_rpc_auth_groups_ports_and_subscription_export_e2e() -> anyh
                         "ipCidrs": [],
                         "processNames": [],
                         "ruleSet": null,
-                        "target": "group:edge-au-01-cdn",
+                        "target": "group:edge-au-cdn",
                         "enabled": true,
                         "priority": 15
                     }
@@ -247,7 +247,7 @@ async fn router_http_rpc_auth_groups_ports_and_subscription_export_e2e() -> anyh
     assert!(
         r_rules.iter().any(|r| {
             r.get("domain_suffix") == Some(&json!(["gemini.google.com"]))
-                && r.get("outbound") == Some(&json!("grp-edge-au-01-cdn"))
+                && r.get("outbound") == Some(&json!("grp-edge-au-cdn"))
         }),
         "batch_assign_routing must compile updated routing rule"
     );
@@ -259,9 +259,9 @@ async fn router_http_rpc_auth_groups_ports_and_subscription_export_e2e() -> anyh
         .json(&json!({
             "case": {
                 "id": "",
-                "name": "Gemini via AU CDN Edge",
+                "name": "Gemini via AU CDN",
                 "targetHost": "gemini.google.com",
-                "expectedTarget": "group:edge-au-01-cdn"
+                "expectedTarget": "group:edge-au-cdn"
             }
         }))
         .send()

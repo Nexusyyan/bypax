@@ -144,12 +144,12 @@ enum CtlAction {
         #[command(subcommand)]
         action: NodeAction,
     },
-    /// Manage OutboundGroups (machine direct pools, CDN Edge selectors)
+    /// Manage OutboundGroups (machine direct pools, CDN/relay selectors)
     Group {
         #[command(subcommand)]
         action: GroupAction,
     },
-    /// Manage dedicated inbound proxy ports (e.g. paired 789x / 1081x / 10808)
+    /// Manage dedicated inbound proxy ports (e.g. direct / CDN / standalone ports)
     Port {
         #[command(subcommand)]
         action: PortAction,

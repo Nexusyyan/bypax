@@ -105,7 +105,7 @@ fn build_port_remark(
         port.note.trim().to_string()
     } else if let Some(ref m) = port.machine_id {
         match port.lane.as_deref() {
-            Some("cdn") => format!("Router {} CDN Edge", m),
+            Some("cdn") => format!("Router {} CDN", m),
             Some("direct") => format!("Router {} Direct", m),
             _ => format!("Router {}", m),
         }
@@ -136,7 +136,7 @@ pub fn render_client_subscription(
         .unwrap_or_else(|| {
             let h = settings.router.export_host.trim();
             if h.is_empty() {
-                "198.51.100.4"
+                "router.local"
             } else {
                 h
             }
@@ -218,7 +218,7 @@ pub fn render_client_subscription(
 
 pub fn build_subscription_url(host: &str, web_port: u16, sub_token: &str, format: &str) -> String {
     let clean_host = if host.trim().is_empty() {
-        "198.51.100.4"
+        "router.local"
     } else {
         host.trim()
     };
@@ -244,12 +244,12 @@ mod tests {
     #[test]
     fn exports_uri_base64_and_singbox_with_unified_auth_and_flags() {
         let groups = vec![OutboundGroup {
-            id: "edge-au-01-direct".to_string(),
-            name: "edge-au-01 Direct".to_string(),
+            id: "edge-au-direct".to_string(),
+            name: "edge-au Direct".to_string(),
             kind: OutboundGroupKind::AutoSelector,
             members: Vec::new(),
             default_member: None,
-            machine_id: Some("edge-au-01".to_string()),
+            machine_id: Some("edge-au".to_string()),
             lane: Some("direct".to_string()),
             region: Some("AU".to_string()),
             urltest_url: None,
@@ -260,11 +260,11 @@ mod tests {
         }];
         let ports = vec![
             InboundPort {
-                id: "p-7891".to_string(),
-                port: 7891,
-                note: "Router edge-au-01 Direct".to_string(),
-                note_en: "Router edge-au-01 Direct".to_string(),
-                target: "group:edge-au-01-direct".to_string(),
+                id: "p-10801".to_string(),
+                port: 10801,
+                note: "Router edge-au Direct".to_string(),
+                note_en: "Router edge-au Direct".to_string(),
+                target: "group:edge-au-direct".to_string(),
                 enabled: true,
                 allow_lan: true,
                 export_to_clients: true,
@@ -296,7 +296,7 @@ mod tests {
         let settings = AppSettings {
             router: RouterSettings {
                 enabled: true,
-                export_host: "198.51.100.4".to_string(),
+                export_host: "198.51.100.1".to_string(),
                 port_auth_enabled: true,
                 port_auth_username: Some("mac".to_string()),
                 port_auth_password: Some("sec+ret".to_string()),
@@ -308,8 +308,8 @@ mod tests {
         let uri_out = render_client_subscription(&ports, &groups, &[], &settings, None, "uri");
         let lines: Vec<&str> = uri_out.lines().collect();
         assert_eq!(lines.len(), 2);
-        assert!(lines[0].starts_with("socks5://mac:sec%2Bret@198.51.100.4:7891#"));
-        assert!(lines[1].starts_with("socks5://mac:sec%2Bret@198.51.100.4:10808#"));
+        assert!(lines[0].starts_with("socks5://mac:sec%2Bret@198.51.100.1:10801#"));
+        assert!(lines[1].starts_with("socks5://mac:sec%2Bret@198.51.100.1:10808#"));
 
         let b64_out = render_client_subscription(&ports, &groups, &[], &settings, None, "base64");
         let decoded = String::from_utf8(
@@ -325,5 +325,14 @@ mod tests {
         assert_eq!(v["outbounds"].as_array().unwrap().len(), 2);
         assert_eq!(v["outbounds"][0]["username"], "mac");
         assert_eq!(v["outbounds"][0]["password"], "sec+ret");
+
+        // Verify empty export_host falls back cleanly to neutral "router.local".
+        let mut empty_host_settings = settings.clone();
+        empty_host_settings.router.export_host = String::new();
+        let fallback_out =
+            render_client_subscription(&ports, &groups, &[], &empty_host_settings, None, "uri");
+        assert!(fallback_out.contains("@router.local:10801#"));
+        let fallback_url = build_subscription_url("", 8880, "tok", "base64");
+        assert!(fallback_url.starts_with("http://router.local:8880/"));
     }
 }

@@ -396,7 +396,7 @@ pub fn render_nft_ruleset(
         out.push_str("    }\n\n");
     }
 
-    // Input defense-in-depth: strictly restrict Web UI & dedicated proxy ports to LAN + NetBird + lo.
+    // Input defense-in-depth: strictly restrict Web UI & dedicated proxy ports to LAN + Mesh VPN + lo.
     out.push_str("    chain input {\n");
     out.push_str("        type filter hook input priority filter - 5; policy accept;\n");
     if !cfg.service_ports.is_empty() {
@@ -828,7 +828,7 @@ mod tests {
             tproxy_mark: 101,
             route_table: 100,
             web_port: 8880,
-            service_ports: vec![7890, 7891, 10810, 8880, 10808],
+            service_ports: vec![8880, 10801, 10802, 10803, 10808],
             direct_v4: vec!["198.51.100.10/32".to_string()],
             direct_v6: Vec::new(),
         };
@@ -843,7 +843,7 @@ mod tests {
         assert!(script.contains("iifname \"br-lan\" meta nfproto { ipv4, ipv6 } udp dport 53 counter redirect to :53"));
         assert!(script.contains("tproxy ip6 to [::1]:5332"));
         assert!(script.contains("priority mangle + 5"));
-        assert!(script.contains("7890, 7891, 10810, 8880, 10808"));
+        assert!(script.contains("8880, 10801, 10802, 10803, 10808"));
         // Empty direct_v6 set must NOT emit empty `elements = { }` or reference `@direct_v6`.
         assert!(!script.contains("ip6 daddr @direct_v6"));
     }
@@ -852,7 +852,7 @@ mod tests {
     fn collects_only_public_proxy_ips_and_skips_loopback_splice() {
         let nodes = vec![
             NodeIR::new("n1", bypax_core::model::Protocol::Hysteria2, "Pub", "198.51.100.11", 443, "g"),
-            NodeIR::new("n2", bypax_core::model::Protocol::Vless, "Splice", "127.0.0.1", 18080, "g"),
+            NodeIR::new("n2", bypax_core::model::Protocol::Vless, "Splice", "127.0.0.1", 20443, "g"),
             NodeIR::new("n3", bypax_core::model::Protocol::Vless, "Domain", "example.com", 443, "g"),
             NodeIR::new("n4", bypax_core::model::Protocol::Vless, "V6", "2001:db8::1", 443, "g"),
         ];

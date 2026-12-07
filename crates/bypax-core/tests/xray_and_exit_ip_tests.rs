@@ -28,11 +28,13 @@ fn find_local_xray_binary() -> Option<PathBuf> {
             return Some(pb);
         }
     }
-    #[cfg(windows)]
-    {
-        let fallback = PathBuf::from(r"C:\Program Files\Xray\xray.exe");
-        if fallback.is_file() {
-            return Some(fallback);
+    let bin = if cfg!(windows) { "xray.exe" } else { "xray" };
+    if let Ok(path_var) = std::env::var("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let cand = dir.join(bin);
+            if cand.is_file() {
+                return Some(cand);
+            }
         }
     }
     None

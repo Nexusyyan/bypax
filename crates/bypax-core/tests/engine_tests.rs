@@ -579,10 +579,10 @@ fn test_multi_format_parsers_uri_base64_json_yaml() {
         "tuic://22222222-2222-2222-2222-222222222222:tuicpass@sg1.example.com:20443?congestion_control=bbr#SG-TUIC",
         "anytls://anypass@us2.example.com:443?sni=us2.example.com#US-AnyTLS",
         "wireguard://PRIVKEY@1.2.3.4:51820?publickey=PUBKEY&address=10.0.0.2/32#DE-WG",
-        "http://alice:secret@au1.example.com:8080#\u{1f1e6}\u{1f1fa}%20edge-au-01-http",
+        "http://alice:secret@au1.example.com:8080#\u{1f1e6}\u{1f1fa}%20edge-au-http",
         "https://bob:pw@au2.example.com:443#AU-HTTPS-Proxy",
         "socks5://suser:spass@au3.example.com:1080#AU-SOCKS5",
-        "socks://c3VzZXI6c3Bhc3M=@au4.example.com:1080#AU-ProxyCore-SOCKS",
+        "socks://c3VzZXI6c3Bhc3M=@au4.example.com:1080#AU-Base64-SOCKS",
     ]
     .join("\n");
 
@@ -1459,7 +1459,7 @@ fn test_hysteria2_parsers_obfs_mport_and_singbox_compile() {
                 "type": "hysteria2",
                 "tag": "JP-HY2-Obfs",
                 "server": "jp-hy2.example.com",
-                "server_port": 18441,
+                "server_port": 8443,
                 "password": "secret-hy2-password",
                 "up_mbps": 50,
                 "down_mbps": 200,
@@ -1493,7 +1493,7 @@ fn test_hysteria2_parsers_obfs_mport_and_singbox_compile() {
 
     let j0 = &parsed_json.nodes[0];
     assert_eq!(j0.protocol, Protocol::Hysteria2);
-    assert_eq!(j0.port, 18441);
+    assert_eq!(j0.port, 8443);
     assert_eq!(j0.password.as_deref(), Some("secret-hy2-password"));
     assert_eq!(j0.obfs_type.as_deref(), Some("salamander"));
     assert_eq!(j0.obfs_password.as_deref(), Some("salamander-obfs-key"));
@@ -1584,7 +1584,7 @@ proxies:
     let c_obfs = compile_proxy_outbound(j0);
     assert_eq!(c_obfs["obfs"]["type"], "salamander");
     assert_eq!(c_obfs["obfs"]["password"], "salamander-obfs-key");
-    assert_eq!(c_obfs["server_port"], 18441);
+    assert_eq!(c_obfs["server_port"], 8443);
     assert!(c_obfs.get("server_ports").is_none());
 
     let c_yaml = compile_proxy_outbound(y0);
@@ -1784,7 +1784,7 @@ fn test_cgnat_mesh_vpn_bypass_compiler_dns_and_rule_set_mirrors() {
 
     // 4. Route evaluator matches CGNAT IPs and NetBird/Tailscale domains consistently.
     let res_cgnat = evaluate_route_target(
-        "198.51.100.101:18089",
+        "100.100.0.1:8443",
         None,
         &settings,
         &rules,
@@ -3428,15 +3428,15 @@ fn test_legacy_same_name_subscriptions_require_explicit_disambiguation_before_co
 }
 
 #[test]
-fn test_router_mode_groups_paired_ports_heterogeneous_edge_and_auth() -> anyhow::Result<()> {
+fn test_router_mode_groups_paired_ports_heterogeneous_and_auth() -> anyhow::Result<()> {
     use bypax_core::model::{OutboundGroup, OutboundGroupKind, RouterSettings};
 
     let mut nodes = vec![
-        NodeIR::new("n-arm-hy2", Protocol::Hysteria2, "AU edge-au-01 HY2", "198.51.100.10", 18441, "edge-au-01"),
-        NodeIR::new("n-arm-vless", Protocol::Vless, "AU edge-au-01 VLESS", "198.51.100.10", 18444, "edge-au-01"),
-        NodeIR::new("n-arm-wss", Protocol::Vless, "AU edge-au-01 CDN Edge", "127.0.0.1", 18081, "edge-au-01"),
-        NodeIR::new("n-edge-us-hy2", Protocol::Hysteria2, "US edge HY2", "198.51.100.20", 443, "gcp"),
-        NodeIR::new("n-edge-us-anytls", Protocol::Anytls, "US edge AnyTLS", "198.51.100.20", 8443, "gcp"),
+        NodeIR::new("n-au-hy2", Protocol::Hysteria2, "AU edge-au HY2", "198.51.100.10", 8443, "edge-au"),
+        NodeIR::new("n-au-vless", Protocol::Vless, "AU edge-au VLESS", "198.51.100.10", 9443, "edge-au"),
+        NodeIR::new("n-au-wss", Protocol::Vless, "AU edge-au CDN", "127.0.0.1", 20443, "edge-au"),
+        NodeIR::new("n-us-hy2", Protocol::Hysteria2, "US edge-us HY2", "198.51.100.20", 443, "edge-us"),
+        NodeIR::new("n-us-anytls", Protocol::Anytls, "US edge-us AnyTLS", "198.51.100.20", 8443, "edge-us"),
         NodeIR::new("n-unused-dead", Protocol::Vless, "Dead Unused Node", "198.51.100.99", 443, "junk"),
     ];
     for n in &mut nodes {
@@ -3446,12 +3446,12 @@ fn test_router_mode_groups_paired_ports_heterogeneous_edge_and_auth() -> anyhow:
 
     let groups = vec![
         OutboundGroup {
-            id: "edge-au-01-direct".to_string(),
-            name: "edge-au-01 Direct".to_string(),
+            id: "edge-au-direct".to_string(),
+            name: "edge-au Direct".to_string(),
             kind: OutboundGroupKind::AutoSelector,
-            members: vec!["n-arm-hy2".to_string(), "n-arm-vless".to_string()],
+            members: vec!["n-au-hy2".to_string(), "n-au-vless".to_string()],
             default_member: None,
-            machine_id: Some("edge-au-01".to_string()),
+            machine_id: Some("edge-au".to_string()),
             lane: Some("direct".to_string()),
             region: Some("AU".to_string()),
             urltest_url: None,
@@ -3461,12 +3461,12 @@ fn test_router_mode_groups_paired_ports_heterogeneous_edge_and_auth() -> anyhow:
             managed_by: None,
         },
         OutboundGroup {
-            id: "edge-au-01-cdn".to_string(),
-            name: "edge-au-01 CDN Edge".to_string(),
+            id: "edge-au-cdn".to_string(),
+            name: "edge-au CDN".to_string(),
             kind: OutboundGroupKind::Selector,
-            members: vec!["n-arm-wss".to_string()],
+            members: vec!["n-au-wss".to_string()],
             default_member: None,
-            machine_id: Some("edge-au-01".to_string()),
+            machine_id: Some("edge-au".to_string()),
             lane: Some("cdn".to_string()),
             region: Some("AU".to_string()),
             urltest_url: None,
@@ -3475,14 +3475,14 @@ fn test_router_mode_groups_paired_ports_heterogeneous_edge_and_auth() -> anyhow:
             auto_failback: true,
             managed_by: None,
         },
-        // Heterogeneous machine: Edge-US direct-only (no CDN Edge group).
+        // Heterogeneous machine: edge-us direct-only (no CDN group).
         OutboundGroup {
             id: "edge-us-direct".to_string(),
-            name: "Edge-US Direct".to_string(),
+            name: "edge-us Direct".to_string(),
             kind: OutboundGroupKind::AutoSelector,
-            members: vec!["n-edge-us-hy2".to_string(), "n-edge-us-anytls".to_string()],
+            members: vec!["n-us-hy2".to_string(), "n-us-anytls".to_string()],
             default_member: None,
-            machine_id: Some("gcp".to_string()),
+            machine_id: Some("edge-us".to_string()),
             lane: Some("direct".to_string()),
             region: Some("US".to_string()),
             urltest_url: None,
@@ -3495,38 +3495,38 @@ fn test_router_mode_groups_paired_ports_heterogeneous_edge_and_auth() -> anyhow:
 
     let ports = vec![
         InboundPort {
-            id: "port-7891".to_string(),
-            port: 7891,
-            note: "edge-au-01 Direct".to_string(),
-            note_en: "edge-au-01 Direct".to_string(),
-            target: "group:edge-au-01-direct".to_string(),
+            id: "port-10801".to_string(),
+            port: 10801,
+            note: "edge-au Direct".to_string(),
+            note_en: "edge-au Direct".to_string(),
+            target: "group:edge-au-direct".to_string(),
             enabled: true,
             allow_lan: true,
-            machine_id: Some("edge-au-01".to_string()),
+            machine_id: Some("edge-au".to_string()),
             lane: Some("direct".to_string()),
             ..Default::default()
         },
         InboundPort {
-            id: "port-10811".to_string(),
-            port: 10811,
-            note: "edge-au-01 CDN Edge".to_string(),
-            note_en: "edge-au-01 CDN Edge".to_string(),
-            target: "group:edge-au-01-cdn".to_string(),
+            id: "port-10802".to_string(),
+            port: 10802,
+            note: "edge-au CDN".to_string(),
+            note_en: "edge-au CDN".to_string(),
+            target: "group:edge-au-cdn".to_string(),
             enabled: true,
             allow_lan: true,
-            machine_id: Some("edge-au-01".to_string()),
+            machine_id: Some("edge-au".to_string()),
             lane: Some("cdn".to_string()),
             ..Default::default()
         },
         InboundPort {
-            id: "port-7894".to_string(),
-            port: 7894,
-            note: "Edge-US Direct".to_string(),
-            note_en: "Edge-US Direct".to_string(),
+            id: "port-10803".to_string(),
+            port: 10803,
+            note: "edge-us Direct".to_string(),
+            note_en: "edge-us Direct".to_string(),
             target: "group:edge-us-direct".to_string(),
             enabled: true,
             allow_lan: true,
-            machine_id: Some("gcp".to_string()),
+            machine_id: Some("edge-us".to_string()),
             lane: Some("direct".to_string()),
             ..Default::default()
         },
@@ -3539,7 +3539,7 @@ fn test_router_mode_groups_paired_ports_heterogeneous_edge_and_auth() -> anyhow:
             target: "direct".to_string(),
             enabled: true,
             allow_lan: false,
-            listen_addr: Some("198.51.100.4".to_string()),
+            listen_addr: Some("198.51.100.1".to_string()),
             ..Default::default()
         },
     ];
@@ -3588,24 +3588,24 @@ fn test_router_mode_groups_paired_ports_heterogeneous_edge_and_auth() -> anyhow:
     assert!(tags.contains(&"dns-in"));
     assert!(tags.contains(&"redirect-in"));
     assert!(tags.contains(&"tproxy-in"));
-    assert!(tags.contains(&"port-7891"));
-    assert!(tags.contains(&"port-10811"));
-    assert!(tags.contains(&"port-7894"));
+    assert!(tags.contains(&"port-10801"));
+    assert!(tags.contains(&"port-10802"));
+    assert!(tags.contains(&"port-10803"));
     assert!(tags.contains(&"port-home-direct"));
     assert!(!tags.contains(&"in-10808"), "extra port 10808 should cleanly override default mixed port");
 
-    let p7894 = inbounds.iter().find(|i| i["tag"] == "port-7894").unwrap();
-    assert_eq!(p7894["users"][0]["username"], "macuser");
-    assert_eq!(p7894["users"][0]["password"], "macpass");
+    let p10803 = inbounds.iter().find(|i| i["tag"] == "port-10803").unwrap();
+    assert_eq!(p10803["users"][0]["username"], "macuser");
+    assert_eq!(p10803["users"][0]["password"], "macpass");
     let phome = inbounds.iter().find(|i| i["tag"] == "port-home-direct").unwrap();
-    assert_eq!(phome["listen"], "198.51.100.4");
+    assert_eq!(phome["listen"], "198.51.100.1");
 
     // Check synthesized AutoSelector + Selector outbounds.
     let outbounds = compiled.config["outbounds"].as_array().unwrap();
     let ob_tags: Vec<&str> = outbounds.iter().filter_map(|o| o["tag"].as_str()).collect();
-    assert!(ob_tags.contains(&"grp-edge-au-01-direct"));
-    assert!(ob_tags.contains(&"auto-grp-edge-au-01-direct"));
-    assert!(ob_tags.contains(&"grp-edge-au-01-cdn"));
+    assert!(ob_tags.contains(&"grp-edge-au-direct"));
+    assert!(ob_tags.contains(&"auto-grp-edge-au-direct"));
+    assert!(ob_tags.contains(&"grp-edge-au-cdn"));
     assert!(ob_tags.contains(&"grp-edge-us-direct"));
     assert!(ob_tags.contains(&"auto-grp-edge-us-direct"));
     assert!(!ob_tags.contains(&"n-unused-dead"));
@@ -3615,19 +3615,19 @@ fn test_router_mode_groups_paired_ports_heterogeneous_edge_and_auth() -> anyhow:
 
     // Dedicated ports with bypass_route_mode must sit BEFORE clash_mode:direct and clash_mode:global!
     let r_rules = route["rules"].as_array().unwrap();
-    let idx_p7894 = r_rules
+    let idx_p10803 = r_rules
         .iter()
-        .position(|r| r["inbound"] == serde_json::json!(["port-7894"]))
-        .expect("port-7894 rule");
+        .position(|r| r["inbound"] == serde_json::json!(["port-10803"]))
+        .expect("port-10803 rule");
     let idx_clash_direct = r_rules
         .iter()
         .position(|r| r["clash_mode"] == "direct")
         .expect("clash_mode direct rule");
     assert!(
-        idx_p7894 < idx_clash_direct,
+        idx_p10803 < idx_clash_direct,
         "dedicated port rules must precede clash_mode rules"
     );
-    assert_eq!(r_rules[idx_p7894]["outbound"], "grp-edge-us-direct");
+    assert_eq!(r_rules[idx_p10803]["outbound"], "grp-edge-us-direct");
 
     // Store persistence round-trip for outbound_groups.
     let tmp = tempfile::tempdir()?;
@@ -3638,7 +3638,7 @@ fn test_router_mode_groups_paired_ports_heterogeneous_edge_and_auth() -> anyhow:
     let loaded_groups = store.list_groups()?;
     assert_eq!(loaded_groups.len(), 3);
     assert_eq!(loaded_groups[2].id, "edge-us-direct");
-    assert!(store.delete_group("edge-au-01-cdn")?);
+    assert!(store.delete_group("edge-au-cdn")?);
     assert_eq!(store.list_groups()?.len(), 2);
 
     // If real sing-box binary is available, run preflight check (strip default_mark on non-Linux hosts).
@@ -3738,9 +3738,9 @@ fn test_fallback_group_compilation_app_proxy_binding_and_route_eval() -> anyhow:
     let mut hy2 = NodeIR::new(
         "n-edge-hy2",
         Protocol::Hysteria2,
-        "edge-au-01 HY2",
-        "edge-au-01.example.com",
-        18441,
+        "edge-au HY2",
+        "edge-au.example.com",
+        8443,
         "Self",
     );
     hy2.region = "AU".to_string();
@@ -3749,9 +3749,9 @@ fn test_fallback_group_compilation_app_proxy_binding_and_route_eval() -> anyhow:
     let mut tuic = NodeIR::new(
         "n-edge-tuic",
         Protocol::Tuic,
-        "edge-au-01 TUIC",
-        "edge-au-01.example.com",
-        18442,
+        "edge-au TUIC",
+        "edge-au.example.com",
+        9443,
         "Self",
     );
     tuic.region = "AU".to_string();
@@ -3761,9 +3761,9 @@ fn test_fallback_group_compilation_app_proxy_binding_and_route_eval() -> anyhow:
     let mut anytls = NodeIR::new(
         "n-edge-anytls",
         Protocol::Anytls,
-        "edge-au-01 AnyTLS",
-        "edge-au-01.example.com",
-        18443,
+        "edge-au AnyTLS",
+        "edge-au.example.com",
+        10443,
         "Self",
     );
     anytls.region = "AU".to_string();
@@ -3771,8 +3771,8 @@ fn test_fallback_group_compilation_app_proxy_binding_and_route_eval() -> anyhow:
 
     let nodes = vec![hy2, tuic, anytls];
     let groups = vec![OutboundGroup {
-        id: "edge-au-01-safe".to_string(),
-        name: "Edge-AU-01 Failover".to_string(),
+        id: "edge-au-safe".to_string(),
+        name: "Edge-AU Failover".to_string(),
         kind: OutboundGroupKind::Fallback,
         members: vec![
             "n-edge-hy2".to_string(),
@@ -3780,7 +3780,7 @@ fn test_fallback_group_compilation_app_proxy_binding_and_route_eval() -> anyhow:
             "n-edge-anytls".to_string(),
         ],
         default_member: None,
-        machine_id: Some("edge-au-01".to_string()),
+        machine_id: Some("edge-au".to_string()),
         lane: None,
         region: Some("AU".to_string()),
         urltest_url: None,
@@ -3800,7 +3800,7 @@ fn test_fallback_group_compilation_app_proxy_binding_and_route_eval() -> anyhow:
         ip_cidrs: vec![],
         process_names: vec![],
         rule_set: None,
-        target: "group:edge-au-01-safe".to_string(),
+        target: "group:edge-au-safe".to_string(),
         enabled: true,
         priority: 10,
     }];
@@ -3820,11 +3820,11 @@ fn test_fallback_group_compilation_app_proxy_binding_and_route_eval() -> anyhow:
         dst_cidrs: vec![],
         dst_ports: vec![],
         protocols: vec![],
-        target: "group:edge-au-01-safe".to_string(),
+        target: "group:edge-au-safe".to_string(),
     }];
 
     let settings = AppSettings {
-        main_node_id: Some("group:edge-au-01-safe".to_string()),
+        main_node_id: Some("group:edge-au-safe".to_string()),
         app_proxy_enabled: true,
         ..Default::default()
     };
@@ -3833,7 +3833,7 @@ fn test_fallback_group_compilation_app_proxy_binding_and_route_eval() -> anyhow:
     assert!(
         bindings
             .iter()
-            .any(|b| b.target == "group:edge-au-01-safe" && b.auth_user == "bx_group_edge_au_01_safe")
+            .any(|b| b.target == "group:edge-au-safe" && b.auth_user == "bx_group_edge_au_safe")
     );
 
     let compiled = SingBox114Compiler::compile(&CompileInput {
@@ -3853,7 +3853,7 @@ fn test_fallback_group_compilation_app_proxy_binding_and_route_eval() -> anyhow:
     let outbounds = compiled.config["outbounds"].as_array().expect("outbounds");
     let grp_out = outbounds
         .iter()
-        .find(|o| o["tag"] == "grp-edge-au-01-safe")
+        .find(|o| o["tag"] == "grp-edge-au-safe")
         .expect("compiled fallback group outbound");
     assert_eq!(grp_out["type"], "selector");
     assert_eq!(grp_out["default"], "n-edge-hy2");
@@ -3867,8 +3867,8 @@ fn test_fallback_group_compilation_app_proxy_binding_and_route_eval() -> anyhow:
         .expect("route.rules");
     assert!(route_rules.iter().any(|r| {
         r["inbound"] == serde_json::json!(["app-proxy-in"])
-            && r["auth_user"] == serde_json::json!(["bx_group_edge_au_01_safe"])
-            && r["outbound"] == "grp-edge-au-01-safe"
+            && r["auth_user"] == serde_json::json!(["bx_group_edge_au_safe"])
+            && r["outbound"] == "grp-edge-au-safe"
     }));
 
     let eval = evaluate_route_target_with_groups(
@@ -3883,8 +3883,8 @@ fn test_fallback_group_compilation_app_proxy_binding_and_route_eval() -> anyhow:
         None,
     );
     assert_eq!(eval.resolved_exit_kind, "group");
-    assert_eq!(eval.resolved_exit_label, "Edge-AU-01 Failover");
-    assert_eq!(eval.resolved_node_id.as_deref(), Some("group:edge-au-01-safe"));
+    assert_eq!(eval.resolved_exit_label, "Edge-AU Failover");
+    assert_eq!(eval.resolved_node_id.as_deref(), Some("group:edge-au-safe"));
     assert_eq!(eval.resolved_node_region.as_deref(), Some("AU"));
     Ok(())
 }
@@ -3892,15 +3892,15 @@ fn test_fallback_group_compilation_app_proxy_binding_and_route_eval() -> anyhow:
 #[test]
 fn test_group_probe_inbound_compiled_deterministically_and_isolated() -> Result<()> {
     use bypax_core::model::{OutboundGroup, OutboundGroupKind};
-    let n1 = NodeIR::new("n-edge-us-tuic", Protocol::Vless, "edge-tw-01-tuic", "203.0.113.11", 443, "Self");
-    let n2 = NodeIR::new("n-edge-us-hy2", Protocol::Vless, "edge-tw-01-hy2", "203.0.113.11", 444, "Self");
+    let n1 = NodeIR::new("n-node-tuic", Protocol::Vless, "node-tw-tuic", "203.0.113.10", 443, "Self");
+    let n2 = NodeIR::new("n-node-hy2", Protocol::Vless, "node-tw-hy2", "203.0.113.10", 444, "Self");
     let nodes = vec![n1, n2];
     let group = OutboundGroup {
-        id: "edge-tw-01-safe".to_string(),
-        name: "edge-tw-01 Failover".to_string(),
+        id: "node-tw-safe".to_string(),
+        name: "node-tw Failover".to_string(),
         kind: OutboundGroupKind::Fallback,
-        members: vec!["n-edge-us-tuic".to_string(), "n-edge-us-hy2".to_string()],
-        default_member: Some("n-edge-us-tuic".to_string()),
+        members: vec!["n-node-tuic".to_string(), "n-node-hy2".to_string()],
+        default_member: Some("n-node-tuic".to_string()),
         machine_id: None,
         lane: None,
         region: Some("TW".to_string()),
@@ -3912,7 +3912,7 @@ fn test_group_probe_inbound_compiled_deterministically_and_isolated() -> Result<
     };
     let groups = vec![group];
     let settings = AppSettings {
-        main_node_id: Some("group:edge-tw-01-safe".to_string()),
+        main_node_id: Some("group:node-tw-safe".to_string()),
         ..AppSettings::default()
     };
 
@@ -3944,8 +3944,8 @@ fn test_group_probe_inbound_compiled_deterministically_and_isolated() -> Result<
         .expect("reachable group must emit group_probe metadata");
     assert_eq!(probe.port, 18421);
     assert_eq!(probe.password, "stable-secret");
-    assert!(probe.tag_users.contains_key("n-edge-us-tuic"));
-    assert!(probe.tag_users.contains_key("n-edge-us-hy2"));
+    assert!(probe.tag_users.contains_key("n-node-tuic"));
+    assert!(probe.tag_users.contains_key("n-node-hy2"));
 
     let inbounds = c1.config["inbounds"].as_array().expect("inbounds");
     let probe_in = inbounds
@@ -3976,7 +3976,7 @@ fn test_group_probe_inbound_compiled_deterministically_and_isolated() -> Result<
 
     // Without reachable outbound groups, group-probe-in must NOT be emitted.
     let no_group_settings = AppSettings {
-        main_node_id: Some("n-edge-us-tuic".to_string()),
+        main_node_id: Some("n-node-tuic".to_string()),
         ..AppSettings::default()
     };
     let c_no_group = SingBox114Compiler::compile_with_xray_and_probe_port(

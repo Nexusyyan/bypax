@@ -140,7 +140,7 @@ export function SettingsView({
     directDomainSuffixes: [],
     adblockEnabled: true,
     persistConnectionHistory: false,
-    exportHost: "198.51.100.4",
+    exportHost: "",
     portAuthEnabled: true,
     portAuthUsername: null,
     portAuthPassword: null,
@@ -491,10 +491,11 @@ export function SettingsView({
                 <input
                   type="text"
                   value={exportHostDraft}
+                  placeholder="router.local"
                   onChange={(e) => setExportHostDraft(e.target.value)}
                   onBlur={() => {
                     const v = exportHostDraft.trim();
-                    if (v && v !== routerCfg.exportHost) commitRouter({ exportHost: v });
+                    if (v !== routerCfg.exportHost) commitRouter({ exportHost: v });
                   }}
                   className="ui-input h-8 w-full px-3 font-mono text-[12px]"
                 />
