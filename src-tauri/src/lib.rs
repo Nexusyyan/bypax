@@ -116,10 +116,17 @@ pub fn run() {
                 let mut interval = tokio::time::interval(Duration::from_secs(5));
                 loop {
                     interval.tick().await;
-                    if let Some(st) = hb_handle.try_state::<AppState>() {
-                        if st.send_service_heartbeat().await {
-                            let _ = hb_handle.emit("bypax-state-sync", ());
-                        }
+                    let Some(st) = hb_handle.try_state::<AppState>() else {
+                        continue;
+                    };
+                    if st.is_app_exiting() {
+                        break;
+                    }
+                    if st.is_shutting_down() {
+                        continue;
+                    }
+                    if st.send_service_heartbeat().await && !st.is_shutting_down() {
+                        let _ = hb_handle.emit("bypax-state-sync", ());
                     }
                 }
             });
@@ -382,7 +389,7 @@ pub fn run() {
                     .iter()
                     .filter(|st| st.cached_locally && !st.fallback_mode)
                     .count();
-                if synced > 0 {
+                if synced > 0 && !state.is_shutting_down() {
                     state.push_log(
                         "INFO",
                         format!(
@@ -392,7 +399,9 @@ pub fn run() {
                         ),
                     );
                     let _ = state.reload_core_if_running_async().await;
-                    let _ = srs_handle.emit("bypax-state-sync", ());
+                    if !state.is_shutting_down() {
+                        let _ = srs_handle.emit("bypax-state-sync", ());
+                    }
                 }
             });
 
@@ -406,6 +415,12 @@ pub fn run() {
                     let Some(state) = sub_handle.try_state::<AppState>() else {
                         continue;
                     };
+                    if state.is_app_exiting() {
+                        break;
+                    }
+                    if state.is_shutting_down() {
+                        continue;
+                    }
                     let subs = match state.store.lock() {
                         Ok(s) => s.list_subscriptions().unwrap_or_default(),
                         Err(_) => continue,
@@ -469,9 +484,11 @@ pub fn run() {
                             }
                         }
                     }
-                    if refreshed_any {
+                    if refreshed_any && !state.is_shutting_down() {
                         let _ = state.reload_core_if_running_async().await;
-                        let _ = sub_handle.emit("bypax-state-sync", ());
+                        if !state.is_shutting_down() {
+                            let _ = sub_handle.emit("bypax-state-sync", ());
+                        }
                     }
                 }
             });
@@ -486,6 +503,9 @@ pub fn run() {
                     let Some(state) = bg_handle.try_state::<AppState>() else {
                         continue;
                     };
+                    if state.is_app_exiting() {
+                        break;
+                    }
                     let running = state.is_core_running();
                     // Fail-open guard: on Windows, if local sing-box dies unexpectedly while
                     // WinDivert App Proxy is capturing, immediately stop capture to prevent a blackhole.
@@ -504,11 +524,22 @@ pub fn run() {
                                 Duration::from_secs(2),
                             )
                             .await;
+                        if state.is_shutting_down() {
+                            state.push_log(
+                                "INFO",
+                                "app-proxy: paused capture during OS session shutdown",
+                            );
+                            continue;
+                        }
                         state.push_log(
                             "WARN",
                             "app-proxy: paused capture because local proxy core stopped unexpectedly",
                         );
                         let _ = bg_handle.emit("bypax-state-sync", ());
+                    }
+
+                    if state.is_shutting_down() {
+                        continue;
                     }
 
                     let capture = state.current_capture_mode();
@@ -594,11 +625,14 @@ pub fn run() {
                     let Some(state) = fw_handle.try_state::<AppState>() else {
                         continue;
                     };
-                    if !state.is_core_running() {
+                    if state.is_app_exiting() {
+                        break;
+                    }
+                    if state.is_shutting_down() || !state.is_core_running() {
                         continue;
                     }
                     let events = state.tick_fallback_groups().await;
-                    if !events.is_empty() {
+                    if !events.is_empty() && !state.is_shutting_down() {
                         let _ = fw_handle.emit("bypax-state-sync", ());
                     }
                 }
@@ -708,8 +742,16 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("Failed to build Bypax desktop application");
 
-    app.run(|app_handle, event| {
-        if let RunEvent::Exit = event {
+    app.run(|app_handle, event| match event {
+        RunEvent::ExitRequested { code: Some(_), .. } => {
+            if let Some(state) = app_handle.try_state::<AppState>() {
+                state.mark_shutting_down();
+            }
+        }
+        RunEvent::Exit => {
+            if let Some(state) = app_handle.try_state::<AppState>() {
+                state.mark_shutting_down();
+            }
             if let Some(guard) = app_handle.try_state::<CtlServerGuard>() {
                 if let Ok(mut slot) = guard.0.lock() {
                     if let Some(tx) = slot.take() {
@@ -721,6 +763,7 @@ pub fn run() {
                 state.shutdown_cleanly();
             }
         }
+        _ => {}
     });
 }
 

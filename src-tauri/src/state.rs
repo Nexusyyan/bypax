@@ -236,6 +236,7 @@ pub struct AppState {
     pub last_service_error: Mutex<Option<(String, Option<String>)>>,
     pub fallback_watchdog: Arc<FallbackWatchdog>,
     pub group_probe_port: AtomicU16,
+    pub shutting_down: AtomicBool,
 }
 
 impl AppState {
@@ -365,7 +366,20 @@ impl AppState {
             last_service_error: Mutex::new(None),
             fallback_watchdog: Arc::new(FallbackWatchdog::new()),
             group_probe_port: AtomicU16::new(0),
+            shutting_down: AtomicBool::new(false),
         })
+    }
+
+    pub fn mark_shutting_down(&self) {
+        self.shutting_down.store(true, Ordering::Release);
+    }
+
+    pub fn is_app_exiting(&self) -> bool {
+        self.shutting_down.load(Ordering::Acquire)
+    }
+
+    pub fn is_shutting_down(&self) -> bool {
+        self.is_app_exiting() || bypax_core::core_manager::is_os_shutting_down()
     }
 
     pub fn platform_name(&self) -> &'static str {
@@ -474,7 +488,8 @@ impl AppState {
             .lock()
             .map(|mut s| (s.is_running(), s.active_bridge_count()))
             .unwrap_or((false, 0));
-        self.xray_manager.info(running, active_bridges)
+        self.xray_manager
+            .info_with_shutdown(running, active_bridges, self.is_shutting_down())
     }
 
     pub fn collect_exempt_exe_paths(&self) -> Vec<String> {
@@ -701,20 +716,14 @@ impl AppState {
     }
 
     pub fn build_core_info(&self) -> CoreInfo {
-        let installed = self.core_manager.is_installed();
-        let version = self.core_manager.detect_version();
-        let sha256 = self.core_manager.sha256_of_binary().ok().flatten();
+        let (installed, bin_path, version, sha256) =
+            self.core_manager.binary_meta(self.is_shutting_down());
         let running = self.is_core_running();
         let netguard_armed = self
             .netguard
             .lock()
             .map(|g| g.is_armed())
             .unwrap_or(false);
-
-        let bin_path = self
-            .core_manager
-            .resolve_binary_path()
-            .unwrap_or_else(|| self.core_manager.binary_path());
 
         CoreInfo {
             installed,
@@ -3357,6 +3366,7 @@ impl AppState {
     }
 
     pub fn shutdown_cleanly(&self) {
+        self.mark_shutting_down();
         self.flush_active_connections();
 
         let stop_app = self.app_proxy_active.swap(false, Ordering::Relaxed);
@@ -3861,6 +3871,7 @@ mod tests {
             last_service_error: Mutex::new(None),
             fallback_watchdog: Arc::new(FallbackWatchdog::new()),
             group_probe_port: AtomicU16::new(0),
+            shutting_down: AtomicBool::new(false),
         }
     }
 
@@ -4745,5 +4756,46 @@ mod tests {
             assert_eq!(err_proxy, "XRAY_NOT_INSTALLED");
             assert!(!state.netguard.lock().unwrap().is_armed());
         }
+    }
+
+    #[test]
+    fn shutdown_state_guards_core_and_xray_info_probes() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let os = Arc::new(Mutex::new(TestOsProxyState::default()));
+        let core_st = Arc::new(Mutex::new(MockCoreState {
+            running: false,
+            active_port: None,
+            next_preflight_ok: true,
+            next_apply_err: None,
+            next_apply_err_stops_core: false,
+            events: Arc::clone(&os),
+        }));
+        let state = build_isolated_test_state_with(
+            tmp.path(),
+            Arc::new(TestMockNetAdapter {
+                state: Arc::clone(&os),
+            }),
+            Box::new(MockLocalCoreRuntime {
+                state: Arc::clone(&core_st),
+            }),
+        );
+        std::fs::write(state.core_manager.binary_path(), b"mock-sing-box").unwrap();
+        std::fs::write(state.xray_manager.binary_path(), b"mock-xray").unwrap();
+
+        assert!(!state.is_app_exiting());
+        state.mark_shutting_down();
+        assert!(state.is_app_exiting());
+        assert!(state.is_shutting_down());
+
+        // Cold cache under shutdown must not spawn child probes or hash files on disk.
+        let core_info = state.build_core_info();
+        assert!(core_info.installed);
+        assert_eq!(core_info.version, None);
+        assert_eq!(core_info.sha256, None);
+
+        let xray_info = state.build_xray_info();
+        assert!(xray_info.installed);
+        assert_eq!(xray_info.version, None);
+        assert_eq!(xray_info.sha256, None);
     }
 }
