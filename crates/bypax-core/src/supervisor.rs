@@ -202,6 +202,9 @@ fn attach_kill_on_close_job(child: &Child) -> Option<WindowsJobGuard> {
 }
 
 pub fn spawn_managed_process(sing_box_path: &Path, config_path: &Path) -> Result<ManagedProcess> {
+    if crate::core_manager::is_os_shutting_down() {
+        anyhow::bail!("OS session is shutting down; refusing to spawn sing-box");
+    }
     let mut cmd = Command::new(sing_box_path);
     cmd.arg("run")
         .arg("-c")
@@ -231,6 +234,9 @@ pub fn spawn_managed_process(sing_box_path: &Path, config_path: &Path) -> Result
 /// Spawns a non-elevated managed `xray` sidecar process (`xray run -c <config>`) bound to a
 /// Windows Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) for zero-orphan lifecycle guarantees.
 pub fn spawn_managed_xray_process(xray_path: &Path, config_path: &Path) -> Result<ManagedProcess> {
+    if crate::core_manager::is_os_shutting_down() {
+        anyhow::bail!("OS session is shutting down; refusing to spawn xray");
+    }
     let mut cmd = Command::new(xray_path);
     cmd.arg("run")
         .arg("-c")

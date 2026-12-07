@@ -9,7 +9,8 @@ use std::cmp::Ordering;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{Duration, Instant};
+use std::sync::Mutex;
+use std::time::{Duration, Instant, SystemTime};
 
 pub const PINNED_CORE_VERSION: &str = "v1.14.4";
 pub const PINNED_WIN_AMD64_ZIP_SHA256: &str =
@@ -63,14 +64,204 @@ pub struct CoreDownloadProgressEvent {
     pub target_version: Option<String>,
 }
 
+/// Returns `true` when the Windows desktop session is actively shutting down
+/// (`GetSystemMetrics(SM_SHUTTINGDOWN) != 0`). Launching new console/Win32 child
+/// processes during session teardown fails DLL initialization with `0xc0000142`
+/// (`STATUS_DLL_INIT_FAILED`) and triggers modal Application Error popups from CSRSS.
+pub fn is_os_shutting_down() -> bool {
+    #[cfg(windows)]
+    {
+        use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_SHUTTINGDOWN};
+        // SAFETY: `GetSystemMetrics` is a side-effect-free, thread-safe Win32 query.
+        unsafe { GetSystemMetrics(SM_SHUTTINGDOWN) != 0 }
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BinaryFingerprint {
+    path: PathBuf,
+    len: u64,
+    modified: Option<SystemTime>,
+}
+
+impl BinaryFingerprint {
+    pub(crate) fn for_path(path: &Path) -> Option<Self> {
+        let meta = std::fs::metadata(path).ok()?;
+        if !meta.is_file() {
+            return None;
+        }
+        Some(Self {
+            path: path.to_path_buf(),
+            len: meta.len(),
+            modified: meta.modified().ok(),
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+struct CachedBinaryMeta {
+    fingerprint: BinaryFingerprint,
+    version: Option<String>,
+    version_probed: bool,
+    sha256: Option<String>,
+}
+
+/// Thread-safe per-binary metadata cache keyed by `(path, len, modified)` so repeated
+/// UI/RPC status polls never re-spawn `<core> version` or re-hash large binaries on disk.
+/// During OS/app shutdown, cache misses return `None` without spawning child processes or
+/// poisoning the cache.
+#[derive(Default)]
+pub(crate) struct BinaryMetaCache {
+    inner: Mutex<Option<CachedBinaryMeta>>,
+}
+
+impl BinaryMetaCache {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn invalidate(&self) {
+        if let Ok(mut guard) = self.inner.lock() {
+            *guard = None;
+        }
+    }
+
+    pub(crate) fn store_known(&self, path: &Path, version: Option<String>, sha256: Option<String>) {
+        let Some(fingerprint) = BinaryFingerprint::for_path(path) else {
+            self.invalidate();
+            return;
+        };
+        if let Ok(mut guard) = self.inner.lock() {
+            *guard = Some(CachedBinaryMeta {
+                fingerprint,
+                version_probed: version.is_some(),
+                version,
+                sha256,
+            });
+        }
+    }
+
+    pub(crate) fn get_or_probe_version<F>(
+        &self,
+        path: &Path,
+        shutting_down: bool,
+        probe: F,
+    ) -> Option<String>
+    where
+        F: FnOnce(&Path) -> Option<String>,
+    {
+        let fingerprint = BinaryFingerprint::for_path(path)?;
+        let Ok(mut guard) = self.inner.lock() else {
+            return if shutting_down { None } else { probe(path) };
+        };
+
+        if let Some(cached) = guard.as_ref() {
+            if cached.fingerprint == fingerprint && cached.version_probed {
+                return cached.version.clone();
+            }
+        }
+
+        if shutting_down {
+            return None;
+        }
+
+        let probed = probe(path);
+        match guard.as_mut() {
+            Some(cached) if cached.fingerprint == fingerprint => {
+                cached.version = probed.clone();
+                cached.version_probed = true;
+            }
+            _ => {
+                *guard = Some(CachedBinaryMeta {
+                    fingerprint,
+                    version: probed.clone(),
+                    version_probed: true,
+                    sha256: None,
+                });
+            }
+        }
+        probed
+    }
+
+    pub(crate) fn get_or_compute_sha256(
+        &self,
+        path: &Path,
+        shutting_down: bool,
+    ) -> Result<Option<String>> {
+        let Some(fingerprint) = BinaryFingerprint::for_path(path) else {
+            self.invalidate();
+            return Ok(None);
+        };
+        let Ok(mut guard) = self.inner.lock() else {
+            if shutting_down {
+                return Ok(None);
+            }
+            return Ok(Some(compute_file_sha256(path)?));
+        };
+
+        if let Some(cached) = guard.as_ref() {
+            if cached.fingerprint == fingerprint {
+                if let Some(ref sha) = cached.sha256 {
+                    return Ok(Some(sha.clone()));
+                }
+            }
+        }
+
+        if shutting_down {
+            return Ok(None);
+        }
+
+        let sha = compute_file_sha256(path)?;
+        match guard.as_mut() {
+            Some(cached) if cached.fingerprint == fingerprint => {
+                cached.sha256 = Some(sha.clone());
+            }
+            _ => {
+                *guard = Some(CachedBinaryMeta {
+                    fingerprint,
+                    version: None,
+                    version_probed: false,
+                    sha256: Some(sha.clone()),
+                });
+            }
+        }
+        Ok(Some(sha))
+    }
+
+    pub(crate) fn probe_info<F>(
+        &self,
+        path: &Path,
+        shutting_down: bool,
+        probe_version: F,
+    ) -> (Option<String>, Option<String>)
+    where
+        F: FnOnce(&Path) -> Option<String>,
+    {
+        let version = self.get_or_probe_version(path, shutting_down, probe_version);
+        let sha256 = self
+            .get_or_compute_sha256(path, shutting_down)
+            .ok()
+            .flatten();
+        (version, sha256)
+    }
+}
+
 pub struct CoreManager {
     core_dir: PathBuf,
+    meta_cache: BinaryMetaCache,
 }
 
 impl CoreManager {
     pub fn new(core_dir: PathBuf) -> Self {
         let _ = std::fs::create_dir_all(&core_dir);
-        Self { core_dir }
+        Self {
+            core_dir,
+            meta_cache: BinaryMetaCache::new(),
+        }
     }
 
     pub fn binary_path(&self) -> PathBuf {
@@ -126,14 +317,38 @@ impl CoreManager {
 
     pub fn sha256_of_binary(&self) -> Result<Option<String>> {
         let Some(path) = self.resolve_binary_path() else {
+            self.meta_cache.invalidate();
             return Ok(None);
         };
-        Ok(Some(compute_file_sha256(&path)?))
+        self.meta_cache
+            .get_or_compute_sha256(&path, is_os_shutting_down())
     }
 
     pub fn detect_version(&self) -> Option<String> {
-        let path = self.resolve_binary_path()?;
-        detect_version_at(&path)
+        let path = match self.resolve_binary_path() {
+            Some(p) => p,
+            None => {
+                self.meta_cache.invalidate();
+                return None;
+            }
+        };
+        self.meta_cache
+            .get_or_probe_version(&path, is_os_shutting_down(), detect_version_at)
+    }
+
+    /// Resolves installation status, binary path, cached version, and cached SHA-256 in one pass.
+    /// When `shutting_down` (or `is_os_shutting_down()`) is `true`, uncached probes are skipped
+    /// to avoid spawning `sing-box version` during Windows session teardown.
+    pub fn binary_meta(&self, shutting_down: bool) -> (bool, PathBuf, Option<String>, Option<String>) {
+        let Some(resolved) = self.resolve_binary_path() else {
+            self.meta_cache.invalidate();
+            return (false, self.binary_path(), None, None);
+        };
+        let shutdown = shutting_down || is_os_shutting_down();
+        let (version, sha256) = self
+            .meta_cache
+            .probe_info(&resolved, shutdown, detect_version_at);
+        (true, resolved, version, sha256)
     }
 
     /// Copies and validates a user-supplied official sing-box binary into a staging file
@@ -181,6 +396,8 @@ impl CoreManager {
         let version = detect_version_at(&dest)
             .ok_or_else(|| anyhow!("Installed binary failed `sing-box version` check"))?;
         let sha = compute_file_sha256(&dest)?;
+        self.meta_cache
+            .store_known(&dest, Some(version.clone()), Some(sha.clone()));
         Ok((version, sha))
     }
 
@@ -195,6 +412,7 @@ impl CoreManager {
             let _ = std::fs::remove_file(&dest);
         }
         std::fs::rename(&backup, &dest)?;
+        self.meta_cache.invalidate();
         Ok(true)
     }
 
@@ -652,7 +870,7 @@ fn extract_singbox_from_targz(_bytes: &[u8]) -> Result<Vec<u8>> {
 }
 
 pub fn detect_version_at(path: &Path) -> Option<String> {
-    if !path.is_file() {
+    if is_os_shutting_down() || !path.is_file() {
         return None;
     }
     let mut cmd = Command::new(path);
@@ -780,5 +998,111 @@ mod tests {
         assert!(mgr.rollback_binary().unwrap());
         assert_eq!(std::fs::read(&dest).unwrap(), b"healthy-old");
         assert!(!backup.exists());
+    }
+
+    #[test]
+    fn binary_meta_cache_reuses_probe_and_invalidates_on_file_change() {
+        use std::cell::Cell;
+
+        let dir = tempdir().unwrap();
+        let bin = dir.path().join("fake-core.bin");
+        std::fs::write(&bin, b"v1-payload").unwrap();
+
+        let cache = BinaryMetaCache::new();
+        let probe_calls = Cell::new(0usize);
+
+        let v1 = cache.get_or_probe_version(&bin, false, |_| {
+            probe_calls.set(probe_calls.get() + 1);
+            Some("v1.14.4".to_string())
+        });
+        assert_eq!(v1.as_deref(), Some("v1.14.4"));
+        assert_eq!(probe_calls.get(), 1);
+
+        // Second and third queries on unchanged file must reuse cache with 0 extra spawns.
+        let v2 = cache.get_or_probe_version(&bin, false, |_| {
+            probe_calls.set(probe_calls.get() + 1);
+            Some("v9.9.9".to_string())
+        });
+        assert_eq!(v2.as_deref(), Some("v1.14.4"));
+        assert_eq!(probe_calls.get(), 1);
+
+        let sha1 = cache.get_or_compute_sha256(&bin, false).unwrap();
+        assert!(sha1.is_some());
+
+        // Overwriting with different length changes fingerprint and triggers a fresh probe.
+        std::fs::write(&bin, b"v2-payload-longer").unwrap();
+        let v3 = cache.get_or_probe_version(&bin, false, |_| {
+            probe_calls.set(probe_calls.get() + 1);
+            Some("v1.15.0".to_string())
+        });
+        assert_eq!(v3.as_deref(), Some("v1.15.0"));
+        assert_eq!(probe_calls.get(), 2);
+
+        let sha2 = cache.get_or_compute_sha256(&bin, false).unwrap();
+        assert_ne!(sha1, sha2);
+    }
+
+    #[test]
+    fn binary_meta_cache_skips_probe_during_shutdown_without_poisoning() {
+        use std::cell::Cell;
+
+        let dir = tempdir().unwrap();
+        let bin = dir.path().join("fake-core.bin");
+        std::fs::write(&bin, b"binary-bytes").unwrap();
+
+        let cache = BinaryMetaCache::new();
+        let probe_calls = Cell::new(0usize);
+
+        // Cold cache + shutdown: must not spawn probe or hash disk, and must not poison cache.
+        let (cold_ver, cold_sha) = cache.probe_info(&bin, true, |_| {
+            probe_calls.set(probe_calls.get() + 1);
+            Some("v1.14.4".to_string())
+        });
+        assert_eq!(cold_ver, None);
+        assert_eq!(cold_sha, None);
+        assert_eq!(probe_calls.get(), 0);
+
+        // Normal runtime call after cancelled shutdown must still probe once and populate cache.
+        let (warm_ver, warm_sha) = cache.probe_info(&bin, false, |_| {
+            probe_calls.set(probe_calls.get() + 1);
+            Some("v1.14.4".to_string())
+        });
+        assert_eq!(warm_ver.as_deref(), Some("v1.14.4"));
+        assert!(warm_sha.is_some());
+        assert_eq!(probe_calls.get(), 1);
+
+        // Warm cache + shutdown: serves cached metadata immediately with 0 subprocess spawns.
+        let (shutdown_ver, shutdown_sha) = cache.probe_info(&bin, true, |_| {
+            probe_calls.set(probe_calls.get() + 1);
+            Some("should-not-run".to_string())
+        });
+        assert_eq!(shutdown_ver.as_deref(), Some("v1.14.4"));
+        assert_eq!(shutdown_sha, warm_sha);
+        assert_eq!(probe_calls.get(), 1);
+    }
+
+    #[test]
+    fn binary_meta_cache_handles_sha256_before_version_probe() {
+        use std::cell::Cell;
+
+        let dir = tempdir().unwrap();
+        let bin = dir.path().join("fake-core.bin");
+        std::fs::write(&bin, b"order-test-bytes").unwrap();
+
+        let cache = BinaryMetaCache::new();
+        let probe_calls = Cell::new(0usize);
+
+        let sha = cache.get_or_compute_sha256(&bin, false).unwrap();
+        assert!(sha.is_some());
+
+        let ver = cache.get_or_probe_version(&bin, false, |_| {
+            probe_calls.set(probe_calls.get() + 1);
+            Some("v1.14.4".to_string())
+        });
+        assert_eq!(ver.as_deref(), Some("v1.14.4"));
+        assert_eq!(probe_calls.get(), 1);
+
+        // Cached SHA-256 remains preserved after version probe.
+        assert_eq!(cache.get_or_compute_sha256(&bin, true).unwrap(), sha);
     }
 }

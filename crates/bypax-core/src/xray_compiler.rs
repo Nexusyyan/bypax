@@ -602,6 +602,9 @@ pub fn preflight_check_xray(xray_path: &Path, config: &Value) -> Result<Prefligh
             xray_path.display()
         ));
     }
+    if crate::core_manager::is_os_shutting_down() {
+        anyhow::bail!("OS session is shutting down; skipping xray preflight check");
+    }
     let tmp_dir =
         std::env::temp_dir().join(format!("bypax-xray-preflight-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&tmp_dir)?;

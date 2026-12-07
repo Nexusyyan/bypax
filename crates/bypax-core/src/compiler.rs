@@ -2311,6 +2311,9 @@ impl SingBox114Compiler {
                 sing_box_path.display()
             ));
         }
+        if crate::core_manager::is_os_shutting_down() {
+            anyhow::bail!("OS session is shutting down; skipping sing-box preflight check");
+        }
         let tmp_dir =
             std::env::temp_dir().join(format!("bypax-preflight-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&tmp_dir)?;

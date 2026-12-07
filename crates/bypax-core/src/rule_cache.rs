@@ -127,6 +127,9 @@ impl RuleCache {
         if !sing_box_path.exists() {
             return None;
         }
+        if crate::core_manager::is_os_shutting_down() {
+            return None;
+        }
         let srs_path = self.local_srs_path(tag)?;
         let mut cmd = Command::new(sing_box_path);
         cmd.arg("rule-set")

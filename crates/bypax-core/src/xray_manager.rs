@@ -1,5 +1,6 @@
 use crate::core_manager::{
-    compute_file_sha256, CoreDownloadProgressEvent, CoreUpdateCheckReport,
+    compute_file_sha256, is_os_shutting_down, BinaryMetaCache, CoreDownloadProgressEvent,
+    CoreUpdateCheckReport,
 };
 use crate::model::XraySidecarInfo;
 use crate::updater::{
@@ -39,12 +40,16 @@ pub struct XrayReleaseInfo {
 
 pub struct XrayManager {
     core_dir: PathBuf,
+    meta_cache: BinaryMetaCache,
 }
 
 impl XrayManager {
     pub fn new(core_dir: PathBuf) -> Self {
         let _ = std::fs::create_dir_all(&core_dir);
-        Self { core_dir }
+        Self {
+            core_dir,
+            meta_cache: BinaryMetaCache::new(),
+        }
     }
 
     pub fn binary_path(&self) -> PathBuf {
@@ -88,23 +93,48 @@ impl XrayManager {
 
     pub fn sha256_of_binary(&self) -> Result<Option<String>> {
         let Some(path) = self.resolve_binary_path() else {
+            self.meta_cache.invalidate();
             return Ok(None);
         };
-        Ok(Some(compute_file_sha256(&path)?))
+        self.meta_cache
+            .get_or_compute_sha256(&path, is_os_shutting_down())
     }
 
     pub fn detect_version(&self) -> Option<String> {
-        let path = self.resolve_binary_path()?;
-        detect_xray_version_at(&path)
+        let path = match self.resolve_binary_path() {
+            Some(p) => p,
+            None => {
+                self.meta_cache.invalidate();
+                return None;
+            }
+        };
+        self.meta_cache
+            .get_or_probe_version(&path, is_os_shutting_down(), detect_xray_version_at)
     }
 
     pub fn info(&self, running: bool, active_bridges: usize) -> XraySidecarInfo {
+        self.info_with_shutdown(running, active_bridges, false)
+    }
+
+    pub fn info_with_shutdown(
+        &self,
+        running: bool,
+        active_bridges: usize,
+        shutting_down: bool,
+    ) -> XraySidecarInfo {
         let resolved = self.resolve_binary_path();
         let installed = resolved.is_some();
-        let version = resolved.as_deref().and_then(detect_xray_version_at);
-        let sha256 = resolved
-            .as_deref()
-            .and_then(|p| compute_file_sha256(p).ok());
+        let (version, sha256) = match resolved.as_deref() {
+            Some(path) => {
+                let shutdown = shutting_down || is_os_shutting_down();
+                self.meta_cache
+                    .probe_info(path, shutdown, detect_xray_version_at)
+            }
+            None => {
+                self.meta_cache.invalidate();
+                (None, None)
+            }
+        };
         let binary_path = resolved
             .unwrap_or_else(|| self.binary_path())
             .to_string_lossy()
@@ -163,6 +193,8 @@ impl XrayManager {
         let version = detect_xray_version_at(&dest)
             .ok_or_else(|| anyhow!("Installed binary failed `xray version` check"))?;
         let sha = compute_file_sha256(&dest)?;
+        self.meta_cache
+            .store_known(&dest, Some(version.clone()), Some(sha.clone()));
         Ok((version, sha))
     }
 
@@ -178,6 +210,7 @@ impl XrayManager {
         }
         std::fs::rename(&backup, &dest)?;
         ensure_executable_bit(&dest)?;
+        self.meta_cache.invalidate();
         Ok(true)
     }
 
@@ -208,6 +241,7 @@ impl XrayManager {
         if candidate.is_file() {
             let _ = std::fs::remove_file(&candidate);
         }
+        self.meta_cache.invalidate();
         Ok(existed)
     }
 
@@ -697,7 +731,7 @@ pub fn parse_xray_version_output(stdout: &str) -> Option<String> {
 }
 
 pub fn detect_xray_version_at(path: &Path) -> Option<String> {
-    if !path.is_file() {
+    if is_os_shutting_down() || !path.is_file() {
         return None;
     }
     let mut cmd = Command::new(path);
@@ -852,5 +886,39 @@ SHA2-512= deadbeef
         }
         let extracted = extract_xray_binary_from_zip(&cursor.into_inner()).unwrap();
         assert_eq!(extracted, b"valid-xray-bytes");
+    }
+
+    #[test]
+    fn xray_info_respects_shutdown_guard_and_uninstall_invalidation() {
+        let dir = tempdir().unwrap();
+        let mgr = XrayManager::new(dir.path().to_path_buf());
+        let bin = mgr.binary_path();
+        std::fs::write(&bin, b"dummy-xray-payload").unwrap();
+
+        // Cold cache + shutdown: installed is true, but version/sha256 skip spawning/hashing.
+        let cold = mgr.info_with_shutdown(false, 0, true);
+        assert!(cold.installed);
+        assert_eq!(cold.version, None);
+        assert_eq!(cold.sha256, None);
+
+        // Warm cache directly and confirm shutdown serves cached metadata without re-probing.
+        mgr.meta_cache.store_known(
+            &bin,
+            Some("v26.11.9".to_string()),
+            Some("deadbeef".to_string()),
+        );
+        let warm = mgr.info_with_shutdown(true, 2, true);
+        assert!(warm.installed);
+        assert!(warm.running);
+        assert_eq!(warm.active_bridges, 2);
+        assert_eq!(warm.version.as_deref(), Some("v26.11.9"));
+        assert_eq!(warm.sha256.as_deref(), Some("deadbeef"));
+
+        // Uninstalling clears cached metadata cleanly.
+        assert!(mgr.uninstall_binary().unwrap());
+        let after = mgr.info_with_shutdown(false, 0, true);
+        assert!(!after.installed);
+        assert_eq!(after.version, None);
+        assert_eq!(after.sha256, None);
     }
 }
