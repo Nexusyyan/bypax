@@ -4253,3 +4253,815 @@ async fn test_fallback_watchdog_group_probe_matches_warm_rtt_and_hides_from_conn
     server_task.abort();
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+fn test_app_proxy_explicit_rules_cover_primary_mixed_port_on_macos_and_windows() {
+    let nodes = build_all_8_protocol_nodes();
+    let rules = default_simple_rules();
+    let mut app_rules = sample_app_proxy_rules();
+    app_rules.push(AppProxyRule {
+        id: "r-follow-app".to_string(),
+        name: "Follow App".to_string(),
+        enabled: true,
+        priority: 40,
+        preset_id: None,
+        process_names: vec!["curl".to_string(), "curl.exe".to_string()],
+        path_prefixes: vec![],
+        path_contains: vec![],
+        mac_bundle_paths: vec![],
+        ignored_external_children: vec![],
+        include_children: false,
+        domains: vec![],
+        dst_cidrs: vec![],
+        dst_ports: vec![],
+        protocols: vec![],
+        target: "follow".to_string(),
+    });
+    app_rules.push(AppProxyRule {
+        id: "r-direct-win-path".to_string(),
+        name: "Local Tool Direct".to_string(),
+        enabled: true,
+        priority: 50,
+        preset_id: None,
+        process_names: vec!["LocalTool.exe".to_string()],
+        path_prefixes: vec![r"C:\Program Files\LocalTool\".to_string()],
+        path_contains: vec![r"\Vendor\LocalTool".to_string()],
+        mac_bundle_paths: vec!["/Applications/LocalTool.app".to_string()],
+        ignored_external_children: vec![],
+        include_children: false,
+        domains: vec![DomainOverride {
+            pattern: "*.override.example".to_string(),
+            action: DomainOverrideAction::Proxy,
+        }],
+        dst_cidrs: vec![],
+        dst_ports: vec![],
+        protocols: vec![],
+        target: "direct".to_string(),
+    });
+
+    let extra_ports = vec![InboundPort {
+        id: "port-pinned-jp".to_string(),
+        note: "Pinned JP".to_string(),
+        note_en: "Pinned JP".to_string(),
+        enabled: true,
+        protocol: "mixed".to_string(),
+        port: 10899,
+        allow_lan: false,
+        bypass_route_mode: true,
+        target: "n-vless".to_string(),
+        ..Default::default()
+    }];
+
+    // 1. macOS App Proxy with custom mixed port (7890) + extra port:
+    //    - Explicit L7 overrides & non-follow rules MUST match ["tun-in", "in-7890"] (never extra port)
+    //    - Trailing invert:true direct gate MUST remain strictly ["tun-in"]
+    //    - Rule order: clash_mode:direct < App Proxy explicit < tun-in invert gate < clash_mode:global
+    let mac_settings = AppSettings {
+        main_node_id: Some("n-vmess".to_string()),
+        mixed_port: 7890,
+        app_proxy_enabled: true,
+        tun_enabled: false,
+        find_process: false,
+        ..Default::default()
+    };
+    let mac_compiled = SingBox114Compiler::compile(&CompileInput {
+        nodes: &nodes,
+        chains: &[],
+        groups: &[],
+        rules: &rules,
+        app_rules: &app_rules,
+        extra_ports: &extra_ports,
+        settings: &mac_settings,
+        control_secret: "mac-mixed-app",
+        cache_db_path: None,
+        rule_cache: None,
+        platform: CompilePlatform::MacOs,
+    })
+    .expect("compile macos mixed-port app proxy");
+
+    assert_eq!(mac_compiled.config["route"]["find_process"], true);
+    let mac_rules = mac_compiled.config["route"]["rules"].as_array().unwrap();
+
+    let idx_direct = mac_rules
+        .iter()
+        .position(|r| r["clash_mode"] == "direct")
+        .expect("clash_mode: direct");
+    let idx_global = mac_rules
+        .iter()
+        .position(|r| r["clash_mode"] == "global")
+        .expect("clash_mode: global");
+
+    let idx_pinned_node = mac_rules
+        .iter()
+        .position(|r| {
+            r["type"] == "logical"
+                && r["outbound"] == "n-vless"
+                && r["rules"].as_array().is_some_and(|sub| {
+                    sub.iter()
+                        .any(|s| s["inbound"] == serde_json::json!(["tun-in", "in-7890"]))
+                })
+        })
+        .expect("macOS explicit app rule must cover both tun-in and primary mixed port in-7890");
+
+    let idx_l7_override = mac_rules
+        .iter()
+        .position(|r| {
+            r["type"] == "logical"
+                && r["outbound"] == "direct"
+                && r["rules"].as_array().is_some_and(|sub| {
+                    sub.iter()
+                        .any(|s| s["inbound"] == serde_json::json!(["tun-in", "in-7890"]))
+                        && sub
+                            .iter()
+                            .any(|s| s["domain_suffix"] == serde_json::json!(["local.internal"]))
+                })
+        })
+        .expect("macOS L7 domain override must cover both tun-in and in-7890");
+
+    let idx_invert_gate = mac_rules
+        .iter()
+        .position(|r| {
+            r["type"] == "logical"
+                && r["outbound"] == "direct"
+                && r["rules"].as_array().is_some_and(|sub| {
+                    sub.iter()
+                        .any(|s| s["inbound"] == serde_json::json!(["tun-in"]))
+                        && sub.iter().any(|s| s["invert"] == true)
+                })
+        })
+        .expect("macOS invert:true direct gate must remain strictly scoped to tun-in");
+
+    assert!(idx_direct < idx_l7_override);
+    assert!(idx_l7_override < idx_pinned_node);
+    assert!(idx_pinned_node < idx_invert_gate);
+    assert!(idx_invert_gate < idx_global);
+
+    // Extra port must never be included in App Proxy rules, and `follow` must emit no explicit rule.
+    assert!(!mac_rules.iter().any(|r| {
+        r["type"] == "logical"
+            && r["rules"].as_array().is_some_and(|sub| {
+                sub.iter().any(|s| {
+                    s["inbound"]
+                        .as_array()
+                        .is_some_and(|arr| arr.iter().any(|v| v == "port-pinned-jp"))
+                })
+            })
+    }));
+
+    // 2. Windows App Proxy with find_process=false in settings:
+    //    - Compiler MUST force route.find_process = true
+    //    - Keeps app-proxy-in auth_user rules AND emits primary mixed port process rules
+    //    - Uses Windows case-insensitive backslash-aware process_path_regex (no /Applications/ bundle)
+    //    - Emits NO invert:true direct gate
+    let win_settings = AppSettings {
+        main_node_id: Some("n-vmess".to_string()),
+        mixed_port: 10808,
+        app_proxy_enabled: true,
+        app_proxy_port: 10818,
+        tun_enabled: false,
+        find_process: false,
+        ..Default::default()
+    };
+    let win_compiled = SingBox114Compiler::compile(&CompileInput {
+        nodes: &nodes,
+        chains: &[],
+        groups: &[],
+        rules: &rules,
+        app_rules: &app_rules,
+        extra_ports: &extra_ports,
+        settings: &win_settings,
+        control_secret: "win-mixed-app",
+        cache_db_path: None,
+        rule_cache: None,
+        platform: CompilePlatform::Windows,
+    })
+    .expect("compile windows mixed-port app proxy");
+
+    assert_eq!(win_compiled.config["route"]["find_process"], true);
+    let win_rules = win_compiled.config["route"]["rules"].as_array().unwrap();
+    let win_idx_direct = win_rules
+        .iter()
+        .position(|r| r["clash_mode"] == "direct")
+        .expect("win direct");
+    let win_idx_global = win_rules
+        .iter()
+        .position(|r| r["clash_mode"] == "global")
+        .expect("win global");
+
+    let win_idx_mixed_vless = win_rules
+        .iter()
+        .position(|r| {
+            r["type"] == "logical"
+                && r["outbound"] == "n-vless"
+                && r["rules"].as_array().is_some_and(|sub| {
+                    sub.iter()
+                        .any(|s| s["inbound"] == serde_json::json!(["in-10808"]))
+                        && sub.iter().any(|s| {
+                            s["process_path_regex"].as_array().is_some_and(|arr| {
+                                arr.iter().any(|v| {
+                                    v.as_str()
+                                        .is_some_and(|re| re.contains("(?i)") && re.contains(r"Antigravity\.exe$"))
+                                })
+                            })
+                        })
+                })
+        })
+        .expect("Windows explicit app rule must cover primary mixed port in-10808");
+
+    let win_direct_tool_rule = win_rules
+        .iter()
+        .find(|r| {
+            r["type"] == "logical"
+                && r["outbound"] == "direct"
+                && r["rules"].as_array().is_some_and(|sub| {
+                    sub.iter()
+                        .any(|s| s["inbound"] == serde_json::json!(["in-10808"]))
+                        && sub.iter().any(|s| {
+                            s["process_path_regex"].as_array().is_some_and(|arr| {
+                                arr.iter().any(|v| {
+                                    v.as_str().is_some_and(|re| {
+                                        re.contains(r"(?i)^C:[\\/]Program Files[\\/]LocalTool")
+                                    })
+                                })
+                            })
+                        })
+                })
+        })
+        .expect("Windows path_prefixes rule must emit case-insensitive Win32 separator regex");
+
+    let win_regexes_json = win_direct_tool_rule.to_string();
+    assert!(
+        !win_regexes_json.contains("/Applications/LocalTool.app"),
+        "Windows process matcher must ignore macOS bundle paths: {}",
+        win_regexes_json
+    );
+    assert!(win_idx_direct < win_idx_mixed_vless);
+    assert!(win_idx_mixed_vless < win_idx_global);
+    assert!(
+        !win_rules.iter().any(|r| {
+            r["rules"]
+                .as_array()
+                .is_some_and(|sub| sub.iter().any(|s| s["invert"] == true))
+        }),
+        "Windows config must not emit an invert:true direct gate"
+    );
+
+    // 3. When App Proxy is OFF or Global TUN is ON, zero App Proxy rules are emitted on in-10808.
+    for (app_en, tun_en) in [(false, false), (false, true)] {
+        let s = AppSettings {
+            main_node_id: Some("n-vmess".to_string()),
+            mixed_port: 10808,
+            app_proxy_enabled: app_en,
+            tun_enabled: tun_en,
+            ..Default::default()
+        };
+        for platform in [CompilePlatform::MacOs, CompilePlatform::Windows] {
+            let compiled = SingBox114Compiler::compile(&CompileInput {
+                nodes: &nodes,
+                chains: &[],
+                groups: &[],
+                rules: &rules,
+                app_rules: &app_rules,
+                extra_ports: &[],
+                settings: &s,
+                control_secret: "inactive-app",
+                cache_db_path: None,
+                rule_cache: None,
+                platform,
+            })
+            .expect("compile inactive app proxy");
+            let rlist = compiled.config["route"]["rules"].as_array().unwrap();
+            assert!(
+                !rlist.iter().any(|r| {
+                    r["type"] == "logical"
+                        && r["rules"].as_array().is_some_and(|sub| {
+                            sub.iter().any(|x| x.get("process_path_regex").is_some())
+                        })
+                }),
+                "No process_path_regex app rules may be emitted when app_proxy_enabled={app_en}, tun_enabled={tun_en}"
+            );
+        }
+    }
+
+    if let Some(sb) = find_test_singbox() {
+        for (label, cfg) in [
+            ("macOS mixed+tun App Proxy", &mac_compiled.config),
+            ("Windows mixed+app-proxy-in App Proxy", &win_compiled.config),
+        ] {
+            let report = SingBox114Compiler::preflight_check(&sb, cfg).expect("preflight");
+            assert!(
+                report.ok,
+                "{label} sing-box check failed: {}",
+                report.stderr
+            );
+            assert!(
+                report.deprecated_warnings.is_empty(),
+                "{label} deprecation warnings: {:?}",
+                report.deprecated_warnings
+            );
+        }
+    }
+}
+
+#[test]
+fn test_route_eval_full_honors_app_proxy_precedence_over_system_proxy_and_global() {
+    use bypax_core::route_eval::evaluate_route_target_full;
+
+    let nodes = build_all_8_protocol_nodes();
+    let rules = default_simple_rules();
+    let app_rules = vec![
+        AppProxyRule {
+            id: "preset-antigravity".to_string(),
+            name: "Antigravity".to_string(),
+            enabled: true,
+            priority: 10,
+            preset_id: Some("antigravity".to_string()),
+            process_names: vec![
+                "Antigravity".to_string(),
+                "agy".to_string(),
+                "agy.exe".to_string(),
+                "language_server".to_string(),
+            ],
+            path_prefixes: vec![],
+            path_contains: vec!["Antigravity".to_string()],
+            mac_bundle_paths: vec!["/Applications/Antigravity.app".to_string()],
+            ignored_external_children: vec![],
+            include_children: true,
+            domains: vec![DomainOverride {
+                pattern: "*.corp.localtest".to_string(),
+                action: DomainOverrideAction::Direct,
+            }],
+            dst_cidrs: vec![],
+            dst_ports: vec![],
+            protocols: vec![],
+            target: "n-vless".to_string(),
+        },
+        AppProxyRule {
+            id: "r-follow".to_string(),
+            name: "Follow App".to_string(),
+            enabled: true,
+            priority: 20,
+            preset_id: None,
+            process_names: vec!["curl".to_string()],
+            path_prefixes: vec![],
+            path_contains: vec![],
+            mac_bundle_paths: vec![],
+            ignored_external_children: vec![],
+            include_children: false,
+            domains: vec![],
+            dst_cidrs: vec![],
+            dst_ports: vec![],
+            protocols: vec![],
+            target: "follow".to_string(),
+        },
+    ];
+
+    let mut settings = AppSettings {
+        main_node_id: Some("n-vmess".to_string()),
+        route_mode: RouteMode::Rule,
+        app_proxy_enabled: true,
+        tun_enabled: false,
+        ..Default::default()
+    };
+
+    // Rule mode: `agy` hitting google.com hits App Proxy (`n-vless`), NOT `r-google` / `main`.
+    let agy_rule = evaluate_route_target_full(
+        "https://colab.research.google.com/notebook",
+        Some("agy"),
+        &settings,
+        &rules,
+        &app_rules,
+        &nodes,
+        &[],
+        &[],
+        None,
+        None,
+    );
+    assert_eq!(agy_rule.resolved_node_id.as_deref(), Some("n-vless"));
+    assert_eq!(agy_rule.matched_rule_id.as_deref(), Some("preset-antigravity"));
+    assert_eq!(agy_rule.matched_by, "app_proxy:preset-antigravity");
+
+    // Full path match works for both macOS bundle path and Windows backslash path.
+    let mac_bundle_hit = evaluate_route_target_full(
+        "googleapis.com",
+        Some("/Applications/Antigravity.app/Contents/MacOS/Antigravity Helper"),
+        &settings,
+        &rules,
+        &app_rules,
+        &nodes,
+        &[],
+        &[],
+        None,
+        None,
+    );
+    assert_eq!(mac_bundle_hit.resolved_node_id.as_deref(), Some("n-vless"));
+
+    let win_path_hit = evaluate_route_target_full(
+        "googleapis.com",
+        Some(r"C:\Users\dev\.local\bin\agy.exe"),
+        &settings,
+        &rules,
+        &app_rules,
+        &nodes,
+        &[],
+        &[],
+        None,
+        None,
+    );
+    assert_eq!(win_path_hit.resolved_node_id.as_deref(), Some("n-vless"));
+
+    // Per-rule L7 domain override takes precedence over the rule's process-level target.
+    let l7_direct = evaluate_route_target_full(
+        "git.corp.localtest",
+        Some("agy"),
+        &settings,
+        &rules,
+        &app_rules,
+        &nodes,
+        &[],
+        &[],
+        None,
+        None,
+    );
+    assert_eq!(l7_direct.target, "direct");
+    assert_eq!(l7_direct.matched_by, "app_proxy_domain:*.corp.localtest:direct");
+
+    // Unconfigured app (Chrome) and `follow` app still follow System Proxy routing.
+    let chrome_rule = evaluate_route_target_full(
+        "colab.research.google.com",
+        Some("Google Chrome"),
+        &settings,
+        &rules,
+        &app_rules,
+        &nodes,
+        &[],
+        &[],
+        None,
+        None,
+    );
+    assert_eq!(chrome_rule.resolved_node_id.as_deref(), Some("n-vmess"));
+    assert_ne!(chrome_rule.matched_rule_id.as_deref(), Some("preset-antigravity"));
+
+    let follow_rule = evaluate_route_target_full(
+        "colab.research.google.com",
+        Some("curl"),
+        &settings,
+        &rules,
+        &app_rules,
+        &nodes,
+        &[],
+        &[],
+        None,
+        None,
+    );
+    assert_eq!(follow_rule.resolved_node_id.as_deref(), Some("n-vmess"));
+
+    // Global mode: `agy` stays pinned to `n-vless`, while Chrome switches to `main` (`n-vmess`).
+    settings.route_mode = RouteMode::Global;
+    let agy_global = evaluate_route_target_full(
+        "colab.research.google.com",
+        Some("agy"),
+        &settings,
+        &rules,
+        &app_rules,
+        &nodes,
+        &[],
+        &[],
+        None,
+        None,
+    );
+    assert_eq!(agy_global.resolved_node_id.as_deref(), Some("n-vless"));
+    assert_eq!(agy_global.matched_by, "app_proxy:preset-antigravity");
+
+    let chrome_global = evaluate_route_target_full(
+        "colab.research.google.com",
+        Some("Google Chrome"),
+        &settings,
+        &rules,
+        &app_rules,
+        &nodes,
+        &[],
+        &[],
+        None,
+        None,
+    );
+    assert_eq!(chrome_global.matched_by, "clash_mode:global");
+    assert_eq!(chrome_global.resolved_node_id.as_deref(), Some("n-vmess"));
+
+    // Direct mode: emergency all-direct overrides App Proxy.
+    settings.route_mode = RouteMode::Direct;
+    let agy_direct = evaluate_route_target_full(
+        "colab.research.google.com",
+        Some("agy"),
+        &settings,
+        &rules,
+        &app_rules,
+        &nodes,
+        &[],
+        &[],
+        None,
+        None,
+    );
+    assert_eq!(agy_direct.target, "direct");
+    assert_eq!(agy_direct.matched_by, "clash_mode:direct");
+
+    // App Proxy OFF (or TUN ON): `agy` falls through to Global/Routing rules.
+    settings.route_mode = RouteMode::Global;
+    settings.app_proxy_enabled = false;
+    let agy_off = evaluate_route_target_full(
+        "colab.research.google.com",
+        Some("agy"),
+        &settings,
+        &rules,
+        &app_rules,
+        &nodes,
+        &[],
+        &[],
+        None,
+        None,
+    );
+    assert_eq!(agy_off.matched_by, "clash_mode:global");
+    assert_eq!(agy_off.resolved_node_id.as_deref(), Some("n-vmess"));
+}
+
+#[tokio::test]
+async fn test_live_singbox_mixed_port_app_proxy_find_process_overrides_global_mode() {
+    let Some(sb) = find_test_singbox() else {
+        eprintln!("SKIP live mixed-port find_process test: sing-box binary not found");
+        return;
+    };
+
+    use bypax_core::supervisor::spawn_managed_process;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener as TokioTcpListener;
+
+    // Spin up two local HTTP-proxy-compatible backends via raw SOCKS5-no-auth stubs:
+    //   - `n-main` returns "EXIT:MAIN"
+    //   - `n-app`  returns "EXIT:APP"
+    async fn spawn_stub_socks5(tag_reply: &'static str) -> (u16, tokio::task::JoinHandle<()>) {
+        let listener = TokioTcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut hdr = [0u8; 2];
+                    if sock.read_exact(&mut hdr).await.is_err() || hdr[0] != 0x05 {
+                        return;
+                    }
+                    let mut methods = vec![0u8; hdr[1] as usize];
+                    if sock.read_exact(&mut methods).await.is_err() {
+                        return;
+                    }
+                    let _ = sock.write_all(&[0x05, 0x00]).await;
+                    let mut req = [0u8; 4];
+                    if sock.read_exact(&mut req).await.is_err() {
+                        return;
+                    }
+                    match req[3] {
+                        0x01 => {
+                            let mut b = [0u8; 6];
+                            if sock.read_exact(&mut b).await.is_err() {
+                                return;
+                            }
+                        }
+                        0x03 => {
+                            let mut l = [0u8; 1];
+                            if sock.read_exact(&mut l).await.is_err() {
+                                return;
+                            }
+                            let mut b = vec![0u8; l[0] as usize + 2];
+                            if sock.read_exact(&mut b).await.is_err() {
+                                return;
+                            }
+                        }
+                        0x04 => {
+                            let mut b = [0u8; 18];
+                            if sock.read_exact(&mut b).await.is_err() {
+                                return;
+                            }
+                        }
+                        _ => return,
+                    }
+                    let _ = sock
+                        .write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 80])
+                        .await;
+                    let mut http_buf = [0u8; 2048];
+                    let _ = sock.read(&mut http_buf).await;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        tag_reply.len(),
+                        tag_reply
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+        (port, handle)
+    }
+
+    let (main_port, main_task) = spawn_stub_socks5("EXIT:MAIN").await;
+    let (app_port, app_task) = spawn_stub_socks5("EXIT:APP").await;
+
+    let sb_exe_name = sb
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "sing-box".to_string());
+
+    let alloc_port = || {
+        let l = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        l.local_addr().unwrap().port()
+    };
+    let entry_port = alloc_port();
+    let mixed_port = alloc_port();
+    let app_in_port = alloc_port();
+    let control_port = alloc_port();
+    let secret = "live-mixed-app-proxy-secret";
+
+    let nodes = vec![
+        NodeIR::new("n-main", Protocol::Socks, "Main-Stub", "127.0.0.1", main_port, "Local"),
+        NodeIR::new("n-app", Protocol::Socks, "App-Stub", "127.0.0.1", app_port, "Local"),
+        NodeIR::new(
+            "n-loop-to-mixed",
+            Protocol::Socks,
+            "Loop-To-Mixed",
+            "127.0.0.1",
+            mixed_port,
+            "Local",
+        ),
+    ];
+    // Routing rule explicitly sends `probe.example.com` to `n-main`, proving App Proxy
+    // on `in-<mixed_port>` outranks both Rule-mode routing rules and `clash_mode: global`.
+    let routing_rules = vec![SimpleRoutingRule {
+        id: "r-probe-main".to_string(),
+        title: "Probe Main".to_string(),
+        title_en: "Probe Main".to_string(),
+        description: "Test routing rule".to_string(),
+        enabled: true,
+        priority: 10,
+        rule_set: None,
+        patterns: vec!["probe.example.com".to_string()],
+        domain_keywords: vec![],
+        ip_cidrs: vec![],
+        process_names: vec![],
+        target: "n-main".to_string(),
+    }];
+    // Extra port forwards through `n-loop-to-mixed` so the non-root `sing-box` process itself
+    // dials `in-<mixed_port>` (Darwin non-root `pcblist_n` exposes the calling process's own sockets,
+    // while in production macOS App Proxy `sing-box` runs as root via `com.bypax.service`).
+    let extra_ports = vec![InboundPort {
+        id: "port-loop-entry".to_string(),
+        note: "Loop Entry".to_string(),
+        note_en: "Loop Entry".to_string(),
+        enabled: true,
+        protocol: "mixed".to_string(),
+        port: entry_port,
+        allow_lan: false,
+        bypass_route_mode: true,
+        target: "n-loop-to-mixed".to_string(),
+        ..Default::default()
+    }];
+    let app_rules = vec![AppProxyRule {
+        id: "r-self-singbox".to_string(),
+        name: "Sing-Box Self Process".to_string(),
+        enabled: true,
+        priority: 10,
+        preset_id: None,
+        process_names: vec![sb_exe_name],
+        path_prefixes: vec![],
+        path_contains: vec![],
+        mac_bundle_paths: vec![],
+        ignored_external_children: vec![],
+        include_children: false,
+        domains: vec![DomainOverride {
+            pattern: "*.override-direct.example".to_string(),
+            action: DomainOverrideAction::Reject,
+        }],
+        dst_cidrs: vec![],
+        dst_ports: vec![],
+        protocols: vec![],
+        target: "n-app".to_string(),
+    }];
+    let settings = AppSettings {
+        main_node_id: Some("n-main".to_string()),
+        mixed_port,
+        app_proxy_port: app_in_port,
+        control_port,
+        app_proxy_enabled: true,
+        tun_enabled: false,
+        find_process: false,
+        route_mode: RouteMode::Rule,
+        cache_file_enabled: false,
+        ..Default::default()
+    };
+
+    // Compile with CompilePlatform::Windows so no privileged tun-in is created while testing the
+    // exact compiled `in-<mixed_port>` + `find_process` + `process_path_regex` route rules live.
+    let compiled = SingBox114Compiler::compile(&CompileInput {
+        nodes: &nodes,
+        chains: &[],
+        groups: &[],
+        rules: &routing_rules,
+        app_rules: &app_rules,
+        extra_ports: &extra_ports,
+        settings: &settings,
+        control_secret: secret,
+        cache_db_path: None,
+        rule_cache: None,
+        platform: CompilePlatform::Windows,
+    })
+    .expect("compile live mixed-port app proxy");
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "bypax-live-app-mixed-{}-{}",
+        std::process::id(),
+        mixed_port
+    ));
+    std::fs::create_dir_all(&tmp_dir).expect("mkdir");
+    let cfg_path = tmp_dir.join("config.json");
+    std::fs::write(
+        &cfg_path,
+        serde_json::to_string_pretty(&compiled.config).unwrap(),
+    )
+    .expect("write cfg");
+
+    let _guard = spawn_managed_process(&sb, &cfg_path).expect("spawn sing-box");
+    let client = ControlClient::new(control_port, secret).expect("client");
+    assert!(
+        client.wait_ready(8000).await,
+        "isolated sing-box Clash API did not become ready"
+    );
+
+    let app_matched_client = reqwest::Client::builder()
+        .proxy(reqwest::Proxy::http(format!("http://127.0.0.1:{}", entry_port)).unwrap())
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let unmatched_client = reqwest::Client::builder()
+        .proxy(reqwest::Proxy::http(format!("http://127.0.0.1:{}", mixed_port)).unwrap())
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+
+    // 1. In Rule mode, matched process via primary mixed port MUST outrank `r-probe-main` -> EXIT:APP.
+    let body_rule = app_matched_client
+        .get("http://probe.example.com/")
+        .send()
+        .await
+        .expect("rule-mode matched mixed proxy request")
+        .text()
+        .await
+        .unwrap();
+    assert_eq!(
+        body_rule, "EXIT:APP",
+        "App Proxy rule on primary mixed port must override routing rule r-probe-main"
+    );
+
+    // 2. Unmatched process hitting primary mixed port MUST still follow System Proxy routing -> EXIT:MAIN.
+    let body_unmatched = unmatched_client
+        .get("http://probe.example.com/")
+        .send()
+        .await
+        .expect("rule-mode unmatched mixed proxy request")
+        .text()
+        .await
+        .unwrap();
+    assert_eq!(
+        body_unmatched, "EXIT:MAIN",
+        "Unmatched process on primary mixed port must remain on System Proxy routing"
+    );
+
+    // 3. Switch to Global mode at runtime: explicit App Proxy pin MUST STILL route to EXIT:APP.
+    client.set_mode("global").await.expect("switch to global");
+    let body_global = app_matched_client
+        .get("http://probe.example.com/")
+        .send()
+        .await
+        .expect("global-mode matched mixed proxy request")
+        .text()
+        .await
+        .unwrap();
+    assert_eq!(
+        body_global, "EXIT:APP",
+        "Explicit App Proxy rule on primary mixed port must outrank clash_mode:global"
+    );
+
+    // 4. Per-rule L7 domain override (reject) MUST also trigger on primary mixed port.
+    let rejected = app_matched_client
+        .get("http://sub.override-direct.example/")
+        .send()
+        .await;
+    assert!(
+        rejected.is_err() || rejected.as_ref().is_ok_and(|r| !r.status().is_success()),
+        "L7 domain reject override on primary mixed port must block request, got {:?}",
+        rejected
+    );
+
+    drop(_guard);
+    main_task.abort();
+    app_task.abort();
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

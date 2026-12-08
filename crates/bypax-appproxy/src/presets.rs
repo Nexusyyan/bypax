@@ -51,10 +51,12 @@ pub fn list_app_presets() -> Vec<AppPresetDef> {
                 "Antigravity IDE, language server, and spawned MCP/CLI child processes.".into(),
             process_names: vec![
                 "Antigravity.exe".into(),
+                "agy.exe".into(),
                 "language_server.exe".into(),
                 "language_server_windows_x64.exe".into(),
                 "ls_core.exe".into(),
                 "Antigravity".into(),
+                "agy".into(),
                 "language_server".into(),
                 "language_server_macos_arm".into(),
                 "language_server_macos_x64".into(),
@@ -268,6 +270,12 @@ fn probe_installed_preset_paths(preset_id: &str, mac_bundles: &[String]) -> Vec<
                     }
                 }
             }
+            if preset_id == "antigravity" {
+                let agy_cli = Path::new(&home).join(".local/bin/agy");
+                if agy_cli.exists() {
+                    found.push(agy_cli.to_string_lossy().to_string());
+                }
+            }
         }
         if preset_id == "git" && Path::new("/usr/bin/git").exists() {
             found.push("/usr/bin/git".to_string());
@@ -350,6 +358,14 @@ mod tests {
                 "steam"
             ]
         );
+        let agy_rule = preset_to_rule("antigravity", "main", 10).unwrap();
+        assert_eq!(agy_rule.id, "preset-antigravity");
+        assert!(agy_rule.process_names.contains(&"agy".to_string()));
+        assert!(agy_rule.process_names.contains(&"agy.exe".to_string()));
+        assert!(agy_rule
+            .mac_bundle_paths
+            .contains(&"/Applications/Antigravity.app".to_string()));
+
         let rule = preset_to_rule("cursor", "main", 20).unwrap();
         assert_eq!(rule.id, "preset-cursor");
         assert_eq!(rule.target, "main");

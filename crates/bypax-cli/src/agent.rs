@@ -6,7 +6,7 @@ use bypax_core::core_manager::CoreManager;
 use bypax_core::exit_ip::ExitIpProbeConfig;
 use bypax_core::model::{AppProxyRule, CaptureMode, NodeIR, RouteMode};
 use bypax_core::netguard::NetGuard;
-use bypax_core::route_eval::evaluate_route_target_with_groups;
+use bypax_core::route_eval::evaluate_route_target_full;
 use bypax_core::rule_cache::RuleCache;
 use bypax_core::storage::{redact_settings_for_cli, DataPaths, Store};
 use bypax_core::tester::{batch_real_delay_ext, BatchTestOptions};
@@ -687,17 +687,19 @@ impl AgentClient {
         let store = self.open_store()?;
         let settings = store.load_settings()?;
         let rules = store.list_rules()?;
+        let app_rules = store.list_app_proxy_rules()?;
         let nodes = store.list_nodes()?;
         let chains = store.list_proxy_chains()?;
         let groups = store.list_groups()?;
         let rule_cache = RuleCache::new(self.paths.rule_sets_dir.clone());
         let core_mgr = CoreManager::new(self.paths.core_dir.clone());
         let bin = core_mgr.resolve_binary_path();
-        let res = evaluate_route_target_with_groups(
+        let res = evaluate_route_target_full(
             input,
             process_name.as_deref(),
             &settings,
             &rules,
+            &app_rules,
             &nodes,
             &chains,
             &groups,

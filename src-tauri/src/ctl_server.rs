@@ -5,7 +5,7 @@ use bypax_core::compiler::chain_outbound_tag;
 use bypax_core::control::ControlClient;
 use bypax_core::exit_ip::ExitIpProbeConfig;
 use bypax_core::model::{AppProxyRule, CaptureMode, NodeIR, RouteMode};
-use bypax_core::route_eval::evaluate_route_target_with_groups;
+use bypax_core::route_eval::evaluate_route_target_full;
 use bypax_core::storage::redact_settings_for_cli;
 use bypax_core::tester::{batch_real_delay_ext, BatchTestOptions};
 use bypax_core::updater::{fetch_text_via_channels, CURRENT_APP_VERSION};
@@ -570,7 +570,7 @@ async fn dispatch_ctl_request(
             input,
             process_name,
         } => {
-            let (settings, rules, nodes, chains, groups) = {
+            let (settings, rules, app_rules, nodes, chains, groups) = {
                 let store = state
                     .store
                     .lock()
@@ -578,17 +578,19 @@ async fn dispatch_ctl_request(
                 (
                     store.load_settings().map_err(|e| e.to_string())?,
                     store.list_rules().map_err(|e| e.to_string())?,
+                    store.list_app_proxy_rules().map_err(|e| e.to_string())?,
                     store.list_nodes().map_err(|e| e.to_string())?,
                     store.list_proxy_chains().map_err(|e| e.to_string())?,
                     store.list_groups().map_err(|e| e.to_string())?,
                 )
             };
             let sb = state.core_manager.resolve_binary_path();
-            let res = evaluate_route_target_with_groups(
+            let res = evaluate_route_target_full(
                 &input,
                 process_name.as_deref(),
                 &settings,
                 &rules,
+                &app_rules,
                 &nodes,
                 &chains,
                 &groups,

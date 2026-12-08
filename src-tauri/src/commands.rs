@@ -22,7 +22,7 @@ use bypax_core::model::{
     SubscriptionUndoInfo, SubscriptionUndoResult, TrafficSample, XraySidecarInfo,
 };
 use bypax_core::parser::{parse_payload, ImportSummary};
-use bypax_core::route_eval::evaluate_route_target_with_groups;
+use bypax_core::route_eval::evaluate_route_target_full;
 use bypax_core::rule_cache::RuleSetStatus;
 use bypax_core::storage::{classify_platform, extract_host, rule_preset_catalog};
 use bypax_core::tester::{
@@ -1892,7 +1892,7 @@ pub fn test_route_target(
     input: String,
     process_name: Option<String>,
 ) -> Result<RouteTestResult, String> {
-    let (settings, rules, nodes, chains, groups) = {
+    let (settings, rules, app_rules, nodes, chains, groups) = {
         let store = state
             .store
             .lock()
@@ -1900,17 +1900,19 @@ pub fn test_route_target(
         (
             store.load_settings().map_err(|e| e.to_string())?,
             store.list_rules().map_err(|e| e.to_string())?,
+            store.list_app_proxy_rules().map_err(|e| e.to_string())?,
             store.list_nodes().map_err(|e| e.to_string())?,
             store.list_proxy_chains().map_err(|e| e.to_string())?,
             store.list_groups().map_err(|e| e.to_string())?,
         )
     };
     let sb = state.core_manager.resolve_binary_path();
-    Ok(evaluate_route_target_with_groups(
+    Ok(evaluate_route_target_full(
         &input,
         process_name.as_deref(),
         &settings,
         &rules,
+        &app_rules,
         &nodes,
         &chains,
         &groups,

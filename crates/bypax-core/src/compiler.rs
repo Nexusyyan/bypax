@@ -993,6 +993,7 @@ impl SingBox114Compiler {
                 .extra_ports
                 .iter()
                 .any(|p| p.enabled && p.port == input.settings.mixed_port);
+        let mut primary_mixed_tag: Option<String> = None;
         if input.settings.mixed_port > 0
             && !extra_overrides_mixed
             && !reserved_ports.contains(&input.settings.mixed_port)
@@ -1002,12 +1003,14 @@ impl SingBox114Compiler {
             } else {
                 "127.0.0.1"
             };
+            let tag = format!("in-{}", input.settings.mixed_port);
             inbounds.push(json!({
                 "type": "mixed",
-                "tag": format!("in-{}", input.settings.mixed_port),
+                "tag": tag,
                 "listen": listen_addr,
                 "listen_port": input.settings.mixed_port,
             }));
+            primary_mixed_tag = Some(tag);
             reserved_ports.insert(input.settings.mixed_port);
         }
 
@@ -1607,8 +1610,10 @@ impl SingBox114Compiler {
         // Return allocator back to caller (dropping held listeners once compile finishes).
         *bridge_alloc = xray_acc.alloc;
 
-        // Windows App Proxy single-port SOCKS5 `auth_user` routing (explicit non-follow pins).
-        // `bx_follow` intentionally falls through to clash_mode & standard routing rules.
+        // Windows App Proxy single-port SOCKS5 `auth_user` routing (explicit non-follow pins),
+        // plus primary mixed-port `find_process` rules so proxy-aware apps dialing `in-<mixed_port>`
+        // still honor explicit App Proxy rules instead of silently bypassing them.
+        // `bx_follow` / `target: "follow"` intentionally falls through to clash_mode & routing rules.
         if windows_app_proxy_active {
             for (auth_user, target) in &win_app_auth_routes {
                 let clean_target = target.strip_prefix("node:").unwrap_or(target);
@@ -1633,100 +1638,41 @@ impl SingBox114Compiler {
                     }));
                 }
             }
+
+            if let Some(ref mixed_tag) = primary_mixed_tag {
+                let mixed_inbounds = vec![mixed_tag.as_str()];
+                emit_explicit_process_app_rules(
+                    input.app_rules,
+                    CompilePlatform::Windows,
+                    &mixed_inbounds,
+                    &auto_tag_map,
+                    &reachable,
+                    &reachable_chains,
+                    &reachable_groups,
+                    &mut route_rules,
+                );
+            }
         }
 
-        // macOS zero-cert App Proxy path routing over `tun-in` + nested `invert: true` direct gate.
-        // Scoped strictly to `inbound: ["tun-in"]` so `:10808` System Proxy traffic is never gated.
+        // macOS zero-cert App Proxy path routing over `tun-in` + primary mixed port (`in-<mixed_port>`),
+        // paired with a trailing nested `invert: true` direct gate scoped strictly to `tun-in` so
+        // unconfigured System Proxy traffic is never forced direct.
         if macos_app_proxy_active {
-            let mut sorted_app_rules: Vec<&AppProxyRule> =
-                input.app_rules.iter().filter(|r| r.enabled).collect();
-            sorted_app_rules.sort_by_key(|r| r.priority);
-
-            let mut all_enabled_proc_matchers: Vec<Value> = Vec::new();
-            for app_rule in sorted_app_rules {
-                let Some(proc_matcher) = build_macos_process_matcher(app_rule) else {
-                    continue;
-                };
-                all_enabled_proc_matchers.push(proc_matcher.clone());
-
-                let clean_target = app_rule.target.trim();
-                let resolved_target = if clean_target.is_empty() || clean_target == "follow" {
-                    None
-                } else {
-                    let stripped = clean_target.strip_prefix("node:").unwrap_or(clean_target);
-                    let valid_chain = stripped
-                        .strip_prefix("chain:")
-                        .is_some_and(|cid| reachable_chains.contains(cid));
-                    let valid_group = stripped
-                        .strip_prefix("group:")
-                        .is_some_and(|gid| reachable_groups.contains(gid));
-                    if matches!(stripped, "direct" | "reject" | "main")
-                        || stripped.starts_with("auto:")
-                        || valid_chain
-                        || valid_group
-                        || reachable.contains(stripped)
-                    {
-                        Some(resolve_compiled_outbound(
-                            stripped,
-                            &auto_tag_map,
-                            &reachable,
-                            &reachable_chains,
-                            &reachable_groups,
-                        ))
-                    } else {
-                        // Missing node or broken chain safely falls back to `follow`.
-                        None
-                    }
-                };
-
-                // Emit per-rule L7 domain overrides before process-level routing.
-                for dom in &app_rule.domains {
-                    if let Some(dom_matcher) = build_domain_override_matcher(&dom.pattern) {
-                        let mut and_rules = vec![
-                            json!({ "inbound": ["tun-in"] }),
-                            proc_matcher.clone(),
-                            dom_matcher,
-                        ];
-                        append_optional_l4_matchers(app_rule, &mut and_rules);
-                        let mut r_obj = Map::new();
-                        r_obj.insert("type".to_string(), json!("logical"));
-                        r_obj.insert("mode".to_string(), json!("and"));
-                        r_obj.insert("rules".to_string(), Value::Array(and_rules));
-                        match dom.action {
-                            DomainOverrideAction::Reject => {
-                                r_obj.insert("action".to_string(), json!("reject"));
-                            }
-                            DomainOverrideAction::Direct => {
-                                r_obj.insert("outbound".to_string(), json!("direct"));
-                            }
-                            DomainOverrideAction::Proxy => {
-                                let out = resolved_target
-                                    .as_deref()
-                                    .filter(|o| *o != "direct" && *o != "reject")
-                                    .unwrap_or("main-exit");
-                                r_obj.insert("outbound".to_string(), json!(out));
-                            }
-                        }
-                        route_rules.push(Value::Object(r_obj));
-                    }
-                }
-
-                // Emit process-level explicit target rule (follow rules skip this and fall through).
-                if let Some(ref resolved) = resolved_target {
-                    let mut and_rules = vec![json!({ "inbound": ["tun-in"] }), proc_matcher];
-                    append_optional_l4_matchers(app_rule, &mut and_rules);
-                    let mut r_obj = Map::new();
-                    r_obj.insert("type".to_string(), json!("logical"));
-                    r_obj.insert("mode".to_string(), json!("and"));
-                    r_obj.insert("rules".to_string(), Value::Array(and_rules));
-                    if resolved == "reject" {
-                        r_obj.insert("action".to_string(), json!("reject"));
-                    } else {
-                        r_obj.insert("outbound".to_string(), json!(resolved));
-                    }
-                    route_rules.push(Value::Object(r_obj));
-                }
+            let mut explicit_inbounds: Vec<&str> = vec!["tun-in"];
+            if let Some(ref mixed_tag) = primary_mixed_tag {
+                explicit_inbounds.push(mixed_tag.as_str());
             }
+
+            let all_enabled_proc_matchers = emit_explicit_process_app_rules(
+                input.app_rules,
+                CompilePlatform::MacOs,
+                &explicit_inbounds,
+                &auto_tag_map,
+                &reachable,
+                &reachable_chains,
+                &reachable_groups,
+                &mut route_rules,
+            );
 
             // Nested `invert: true` direct gate: any `tun-in` flow NOT from an enabled app goes direct.
             if all_enabled_proc_matchers.is_empty() {
@@ -2195,7 +2141,10 @@ impl SingBox114Compiler {
             json!(if router_active {
                 false
             } else {
-                input.settings.find_process || macos_app_proxy_active || force_tun_xray_exempt
+                input.settings.find_process
+                    || macos_app_proxy_active
+                    || windows_app_proxy_active
+                    || force_tun_xray_exempt
             }),
         );
         if router_active
@@ -2974,6 +2923,149 @@ pub fn offline_srs_fallback_domains(tag: &str) -> Vec<&'static str> {
         "geosite-youtube" => vec!["youtube.com", "youtu.be", "googlevideo.com"],
         "geosite-telegram" => vec!["telegram.org", "t.me"],
         _ => Vec::new(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_explicit_process_app_rules(
+    app_rules: &[AppProxyRule],
+    platform: CompilePlatform,
+    explicit_inbounds: &[&str],
+    auto_tag_map: &HashMap<String, String>,
+    reachable: &BTreeSet<String>,
+    reachable_chains: &BTreeSet<String>,
+    reachable_groups: &BTreeSet<String>,
+    route_rules: &mut Vec<Value>,
+) -> Vec<Value> {
+    let mut sorted_app_rules: Vec<&AppProxyRule> =
+        app_rules.iter().filter(|r| r.enabled).collect();
+    sorted_app_rules.sort_by_key(|r| r.priority);
+
+    let mut all_enabled_proc_matchers: Vec<Value> = Vec::new();
+    for app_rule in sorted_app_rules {
+        let proc_matcher = match platform {
+            CompilePlatform::Windows => build_windows_process_matcher(app_rule),
+            CompilePlatform::MacOs => build_macos_process_matcher(app_rule),
+            CompilePlatform::Linux => None,
+        };
+        let Some(proc_matcher) = proc_matcher else {
+            continue;
+        };
+        all_enabled_proc_matchers.push(proc_matcher.clone());
+
+        let clean_target = app_rule.target.trim();
+        let resolved_target = if clean_target.is_empty() || clean_target == "follow" {
+            None
+        } else {
+            let stripped = clean_target.strip_prefix("node:").unwrap_or(clean_target);
+            let valid_chain = stripped
+                .strip_prefix("chain:")
+                .is_some_and(|cid| reachable_chains.contains(cid));
+            let valid_group = stripped
+                .strip_prefix("group:")
+                .is_some_and(|gid| reachable_groups.contains(gid));
+            if matches!(stripped, "direct" | "reject" | "main")
+                || stripped.starts_with("auto:")
+                || valid_chain
+                || valid_group
+                || reachable.contains(stripped)
+            {
+                Some(resolve_compiled_outbound(
+                    stripped,
+                    auto_tag_map,
+                    reachable,
+                    reachable_chains,
+                    reachable_groups,
+                ))
+            } else {
+                // Missing node or broken chain safely falls back to `follow`.
+                None
+            }
+        };
+
+        // Emit per-rule L7 domain overrides before process-level routing.
+        for dom in &app_rule.domains {
+            if let Some(dom_matcher) = build_domain_override_matcher(&dom.pattern) {
+                let mut and_rules = vec![
+                    json!({ "inbound": explicit_inbounds }),
+                    proc_matcher.clone(),
+                    dom_matcher,
+                ];
+                append_optional_l4_matchers(app_rule, &mut and_rules);
+                let mut r_obj = Map::new();
+                r_obj.insert("type".to_string(), json!("logical"));
+                r_obj.insert("mode".to_string(), json!("and"));
+                r_obj.insert("rules".to_string(), Value::Array(and_rules));
+                match dom.action {
+                    DomainOverrideAction::Reject => {
+                        r_obj.insert("action".to_string(), json!("reject"));
+                    }
+                    DomainOverrideAction::Direct => {
+                        r_obj.insert("outbound".to_string(), json!("direct"));
+                    }
+                    DomainOverrideAction::Proxy => {
+                        let out = resolved_target
+                            .as_deref()
+                            .filter(|o| *o != "direct" && *o != "reject")
+                            .unwrap_or("main-exit");
+                        r_obj.insert("outbound".to_string(), json!(out));
+                    }
+                }
+                route_rules.push(Value::Object(r_obj));
+            }
+        }
+
+        // Emit process-level explicit target rule (follow rules skip this and fall through).
+        if let Some(ref resolved) = resolved_target {
+            let mut and_rules = vec![json!({ "inbound": explicit_inbounds }), proc_matcher];
+            append_optional_l4_matchers(app_rule, &mut and_rules);
+            let mut r_obj = Map::new();
+            r_obj.insert("type".to_string(), json!("logical"));
+            r_obj.insert("mode".to_string(), json!("and"));
+            r_obj.insert("rules".to_string(), Value::Array(and_rules));
+            if resolved == "reject" {
+                r_obj.insert("action".to_string(), json!("reject"));
+            } else {
+                r_obj.insert("outbound".to_string(), json!(resolved));
+            }
+            route_rules.push(Value::Object(r_obj));
+        }
+    }
+
+    all_enabled_proc_matchers
+}
+
+fn windows_path_regex_fragment(raw: &str) -> String {
+    raw.split(['\\', '/'])
+        .map(regex::escape)
+        .collect::<Vec<String>>()
+        .join(r"[\\/]")
+}
+
+fn build_windows_process_matcher(rule: &AppProxyRule) -> Option<Value> {
+    let mut path_regexes: Vec<String> = Vec::new();
+    for prefix in &rule.path_prefixes {
+        let trimmed = prefix.trim();
+        if !trimmed.is_empty() {
+            path_regexes.push(format!("(?i)^{}.*", windows_path_regex_fragment(trimmed)));
+        }
+    }
+    for sub in &rule.path_contains {
+        let trimmed = sub.trim();
+        if !trimmed.is_empty() {
+            path_regexes.push(format!("(?i).*{}.*", windows_path_regex_fragment(trimmed)));
+        }
+    }
+    for proc_name in &rule.process_names {
+        let trimmed = proc_name.trim();
+        if !trimmed.is_empty() {
+            path_regexes.push(format!(r"(?i)(?:^|[\\/]){}$", regex::escape(trimmed)));
+        }
+    }
+    if path_regexes.is_empty() {
+        None
+    } else {
+        Some(json!({ "process_path_regex": path_regexes }))
     }
 }
 

@@ -1,10 +1,13 @@
 use crate::compiler::{
-    match_auto_nodes, offline_srs_fallback_domains, MESH_AND_LOCAL_DOMAIN_SUFFIXES,
+    match_auto_nodes, offline_srs_fallback_domains, validate_chain_hops,
+    MESH_AND_LOCAL_DOMAIN_SUFFIXES,
 };
 use crate::model::{
-    AppSettings, NodeIR, OutboundGroup, ProxyChain, RouteMode, RouteTestResult, SimpleRoutingRule,
+    AppProxyRule, AppSettings, DomainOverrideAction, NodeIR, OutboundGroup, ProxyChain, RouteMode,
+    RouteTestResult, SimpleRoutingRule,
 };
 use crate::rule_cache::RuleCache;
+use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::Path;
 
@@ -113,6 +116,118 @@ fn domain_matches_suffix(host: &str, suffix: &str) -> bool {
         return false;
     }
     host == clean || host.ends_with(&format!(".{}", clean))
+}
+
+fn glob_matches(pattern: &[u8], text: &[u8]) -> bool {
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti = 0usize;
+
+    while ti < text.len() {
+        if pi < pattern.len() && (pattern[pi] == b'?' || pattern[pi] == text[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < pattern.len() && pattern[pi] == b'*' {
+            star_pi = Some(pi);
+            pi += 1;
+            star_ti = ti;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < pattern.len() && pattern[pi] == b'*' {
+        pi += 1;
+    }
+    pi == pattern.len()
+}
+
+fn domain_matches_override_pattern(host: &str, pattern: &str) -> bool {
+    let trimmed = pattern.trim().trim_end_matches('.').to_ascii_lowercase();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if let Some(rest) = trimmed.strip_prefix("*.") {
+        if !rest.is_empty() && !rest.contains('*') && !rest.contains('?') {
+            return domain_matches_suffix(host, rest);
+        }
+    }
+    if let Some(rest) = trimmed.strip_prefix('.') {
+        if !rest.is_empty() && !rest.contains('*') && !rest.contains('?') {
+            return domain_matches_suffix(host, rest);
+        }
+    }
+    if trimmed.contains('*') || trimmed.contains('?') {
+        return glob_matches(trimmed.as_bytes(), host.as_bytes());
+    }
+    host == trimmed
+}
+
+fn app_rule_matches_process_query(rule: &AppProxyRule, proc_lower: &str) -> bool {
+    let norm = proc_lower.replace('\\', "/");
+    let base = norm.rsplit('/').next().unwrap_or(&norm);
+    if rule
+        .process_names
+        .iter()
+        .any(|n| n.trim().eq_ignore_ascii_case(base))
+    {
+        return true;
+    }
+    if norm.contains('/') {
+        if rule.mac_bundle_paths.iter().any(|b| {
+            let clean = b.trim().replace('\\', "/").trim_end_matches('/').to_ascii_lowercase();
+            !clean.is_empty() && (norm == clean || norm.starts_with(&format!("{clean}/")))
+        }) {
+            return true;
+        }
+        if rule.path_prefixes.iter().any(|p| {
+            let clean = p.trim().replace('\\', "/").to_ascii_lowercase();
+            !clean.is_empty() && norm.starts_with(&clean)
+        }) {
+            return true;
+        }
+        if rule.path_contains.iter().any(|sub| {
+            let clean = sub.trim().replace('\\', "/").to_ascii_lowercase();
+            !clean.is_empty() && norm.contains(&clean)
+        }) {
+            return true;
+        }
+    }
+    false
+}
+
+fn resolve_explicit_app_target(
+    rule: &AppProxyRule,
+    node_map: &HashMap<&str, &NodeIR>,
+    chains: &[ProxyChain],
+    groups: &[OutboundGroup],
+) -> Option<String> {
+    let clean = rule.target.trim();
+    if clean.is_empty() || clean == "follow" {
+        return None;
+    }
+    let stripped = clean.strip_prefix("node:").unwrap_or(clean);
+    if matches!(stripped, "direct" | "reject" | "main") || stripped.starts_with("auto:") {
+        return Some(stripped.to_string());
+    }
+    if let Some(cid) = stripped.strip_prefix("chain:") {
+        let valid = chains
+            .iter()
+            .find(|c| c.id == cid)
+            .is_some_and(|c| validate_chain_hops(c, node_map).is_ok());
+        return valid.then(|| stripped.to_string());
+    }
+    if let Some(gid) = stripped.strip_prefix("group:") {
+        let valid = groups
+            .iter()
+            .find(|g| g.id == gid)
+            .is_some_and(|g| !g.members.is_empty());
+        return valid.then(|| stripped.to_string());
+    }
+    node_map.contains_key(stripped).then(|| stripped.to_string())
 }
 
 pub fn latency_sort_key(ms: Option<i32>) -> i32 {
@@ -389,6 +504,36 @@ pub fn evaluate_route_target_with_groups(
     rule_cache: Option<&RuleCache>,
     sing_box_path: Option<&Path>,
 ) -> RouteTestResult {
+    evaluate_route_target_full(
+        raw_input,
+        process_name,
+        settings,
+        rules,
+        &[],
+        nodes,
+        chains,
+        groups,
+        rule_cache,
+        sing_box_path,
+    )
+}
+
+/// Evaluates how Bypax's compiled sing-box v1.14+ ruleset routes a target across
+/// LAN bypass, Direct mode, active App Proxy explicit rules (covering both capture
+/// and System Proxy mixed inbound), Global mode, and standard Routing rules.
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_route_target_full(
+    raw_input: &str,
+    process_name: Option<&str>,
+    settings: &AppSettings,
+    rules: &[SimpleRoutingRule],
+    app_rules: &[AppProxyRule],
+    nodes: &[NodeIR],
+    chains: &[ProxyChain],
+    groups: &[OutboundGroup],
+    rule_cache: Option<&RuleCache>,
+    sing_box_path: Option<&Path>,
+) -> RouteTestResult {
     let normalized = normalize_test_target(raw_input);
     let parsed_ip = normalized.parse::<IpAddr>().ok();
     let is_ip = parsed_ip.is_some();
@@ -459,7 +604,7 @@ pub fn evaluate_route_target_with_groups(
         }
     }
 
-    // 2. Global / Direct clash_mode overrides rule list.
+    // 2. Direct clash_mode short-circuits before App Proxy & standard rules.
     if settings.route_mode == RouteMode::Direct {
         let (kind, label, node_id, region) =
             resolve_exit("direct", nodes, chains, groups, settings.main_node_id.as_deref());
@@ -480,6 +625,109 @@ pub fn evaluate_route_target_with_groups(
             dns_server,
             dns_reason,
         };
+    }
+
+    // 2b. Active App Proxy explicit rules take precedence over Global mode & System Proxy rules.
+    if !settings.router.enabled && settings.app_proxy_enabled && !settings.tun_enabled {
+        if let Some(ref proc_val) = proc_clean {
+            let node_map: HashMap<&str, &NodeIR> =
+                nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+            let mut sorted_apps: Vec<&AppProxyRule> =
+                app_rules.iter().filter(|r| r.enabled).collect();
+            sorted_apps.sort_by_key(|r| r.priority);
+
+            for app_rule in sorted_apps {
+                if !app_rule_matches_process_query(app_rule, proc_val) {
+                    continue;
+                }
+                if !app_rule.dst_cidrs.is_empty() {
+                    let cidr_hit = parsed_ip.is_some_and(|ip| {
+                        app_rule.dst_cidrs.iter().any(|c| ip_matches_cidr(ip, c))
+                    });
+                    if !cidr_hit {
+                        continue;
+                    }
+                }
+
+                let resolved_target =
+                    resolve_explicit_app_target(app_rule, &node_map, chains, groups);
+
+                // Per-rule L7 domain overrides evaluate before the rule's process-level target.
+                if !is_ip {
+                    for dom in &app_rule.domains {
+                        if domain_matches_override_pattern(&normalized, &dom.pattern) {
+                            let (target_str, action_label) = match dom.action {
+                                DomainOverrideAction::Reject => ("reject", "reject"),
+                                DomainOverrideAction::Direct => ("direct", "direct"),
+                                DomainOverrideAction::Proxy => {
+                                    let out = resolved_target
+                                        .as_deref()
+                                        .filter(|t| *t != "direct" && *t != "reject")
+                                        .unwrap_or("main");
+                                    (out, "proxy")
+                                }
+                            };
+                            let (kind, label, node_id, region) = resolve_exit(
+                                target_str,
+                                nodes,
+                                chains,
+                                groups,
+                                settings.main_node_id.as_deref(),
+                            );
+                            return RouteTestResult {
+                                input: raw_input.to_string(),
+                                normalized_host: normalized,
+                                is_ip,
+                                is_private_ip: false,
+                                route_mode: settings.route_mode,
+                                matched_rule_id: Some(app_rule.id.clone()),
+                                matched_rule_title: Some(app_rule.name.clone()),
+                                matched_by: format!(
+                                    "app_proxy_domain:{}:{}",
+                                    dom.pattern.trim(),
+                                    action_label
+                                ),
+                                target: target_str.to_string(),
+                                resolved_exit_kind: kind,
+                                resolved_exit_label: label,
+                                resolved_node_id: node_id,
+                                resolved_node_region: region,
+                                dns_server,
+                                dns_reason,
+                            };
+                        }
+                    }
+                }
+
+                // Explicit non-follow process target short-circuits before Global / Routing rules.
+                if let Some(ref target_str) = resolved_target {
+                    let (kind, label, node_id, region) = resolve_exit(
+                        target_str,
+                        nodes,
+                        chains,
+                        groups,
+                        settings.main_node_id.as_deref(),
+                    );
+                    return RouteTestResult {
+                        input: raw_input.to_string(),
+                        normalized_host: normalized,
+                        is_ip,
+                        is_private_ip: false,
+                        route_mode: settings.route_mode,
+                        matched_rule_id: Some(app_rule.id.clone()),
+                        matched_rule_title: Some(app_rule.name.clone()),
+                        matched_by: format!("app_proxy:{}", app_rule.id),
+                        target: target_str.clone(),
+                        resolved_exit_kind: kind,
+                        resolved_exit_label: label,
+                        resolved_node_id: node_id,
+                        resolved_node_region: region,
+                        dns_server,
+                        dns_reason,
+                    };
+                }
+            }
+        }
     }
 
     if settings.route_mode == RouteMode::Global {
