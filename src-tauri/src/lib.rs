@@ -114,6 +114,7 @@ pub fn run() {
             let hb_handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 let mut interval = tokio::time::interval(Duration::from_secs(5));
+                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                 loop {
                     interval.tick().await;
                     let Some(st) = hb_handle.try_state::<AppState>() else {
@@ -410,6 +411,7 @@ pub fn run() {
             tauri::async_runtime::spawn(async move {
                 tokio::time::sleep(Duration::from_secs(25)).await;
                 let mut interval = tokio::time::interval(Duration::from_secs(15 * 60));
+                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                 loop {
                     interval.tick().await;
                     let Some(state) = sub_handle.try_state::<AppState>() else {
@@ -498,6 +500,7 @@ pub fn run() {
             let bg_handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 let mut interval = tokio::time::interval(Duration::from_secs(2));
+                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                 loop {
                     interval.tick().await;
                     let Some(state) = bg_handle.try_state::<AppState>() else {
@@ -620,6 +623,7 @@ pub fn run() {
             let fw_handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 let mut interval = tokio::time::interval(Duration::from_secs(5));
+                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                 loop {
                     interval.tick().await;
                     let Some(state) = fw_handle.try_state::<AppState>() else {

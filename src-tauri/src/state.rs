@@ -934,6 +934,43 @@ impl AppState {
         Ok(resp)
     }
 
+    /// Reconciles persisted `system_proxy_enabled` when the privileged helper tore down
+    /// capture and restored NetGuard out-of-band (leaving `!netguard.is_armed()` while
+    /// SQLite still reports `system_proxy_enabled = true`).
+    pub fn sync_disarmed_system_proxy_from_netguard(&self, reason: &str) -> bool {
+        let netguard_armed = self
+            .netguard
+            .lock()
+            .map(|g| g.is_armed())
+            .unwrap_or(false);
+        if netguard_armed {
+            return false;
+        }
+        let cleared = self
+            .store
+            .lock()
+            .ok()
+            .and_then(|store| {
+                let mut settings = store.load_settings().ok()?;
+                if !settings.system_proxy_enabled {
+                    return Some(false);
+                }
+                settings.system_proxy_enabled = false;
+                store.save_settings(&settings).ok()?;
+                Some(true)
+            })
+            .unwrap_or(false);
+        if cleared {
+            self.push_log(
+                "WARN",
+                format!(
+                    "netguard: system proxy was disarmed out-of-band ({reason}); synced systemProxyEnabled to off"
+                ),
+            );
+        }
+        cleared
+    }
+
     /// Sends a heartbeat to the active privileged helper and returns `true` if the helper
     /// disconnected or reported an unexpected capture pause so callers can sync UI state.
     pub async fn send_service_heartbeat(&self) -> bool {
@@ -973,6 +1010,7 @@ impl AppState {
                 "WARN",
                 "helper: privileged helper disconnected after 3 heartbeat attempts; reset capture state to off",
             );
+            self.sync_disarmed_system_proxy_from_netguard("privileged helper disconnected");
             return true;
         };
 
@@ -1012,6 +1050,9 @@ impl AppState {
                     changed = true;
                 }
             }
+        }
+        if changed {
+            self.sync_disarmed_system_proxy_from_netguard("privileged helper stopped capture");
         }
         changed
     }
@@ -4797,5 +4838,195 @@ mod tests {
         assert!(xray_info.installed);
         assert_eq!(xray_info.version, None);
         assert_eq!(xray_info.sha256, None);
+    }
+
+    #[tokio::test]
+    async fn sync_disarmed_system_proxy_reconciles_out_of_band_netguard_teardown() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let os = Arc::new(Mutex::new(TestOsProxyState::default()));
+        let core_st = Arc::new(Mutex::new(MockCoreState {
+            running: true,
+            active_port: Some(21808),
+            next_preflight_ok: true,
+            next_apply_err: None,
+            next_apply_err_stops_core: false,
+            events: Arc::clone(&os),
+        }));
+        let state = build_isolated_test_state_with(
+            tmp.path(),
+            Arc::new(TestMockNetAdapter {
+                state: Arc::clone(&os),
+            }),
+            Box::new(MockLocalCoreRuntime {
+                state: Arc::clone(&core_st),
+            }),
+        );
+
+        let node = bypax_core::model::NodeIR::new(
+            "n-1",
+            bypax_core::model::Protocol::Socks,
+            "Test Node",
+            "127.0.0.1",
+            21808,
+            "Test",
+        );
+        {
+            let mut store = state.store.lock().unwrap();
+            store.upsert_nodes(&[node]).unwrap();
+            let mut s = store.load_settings().unwrap();
+            s.mixed_port = 21808;
+            store.save_settings(&s).unwrap();
+        }
+
+        state
+            .toggle_system_proxy_safe(true, "test")
+            .await
+            .expect("enable system proxy");
+        assert!(state.netguard.lock().unwrap().is_armed());
+        assert!(state.store.lock().unwrap().load_settings().unwrap().system_proxy_enabled);
+
+        // While NetGuard is still armed, reconciliation must be a no-op.
+        assert!(!state.sync_disarmed_system_proxy_from_netguard("still armed"));
+        assert!(state.store.lock().unwrap().load_settings().unwrap().system_proxy_enabled);
+
+        // Simulate bypax-service calling `recover_if_dirty()` out-of-band without touching SQLite.
+        let helper_guard = NetGuard::with_adapter(
+            &state.paths.runtime_dir,
+            Arc::new(TestMockNetAdapter {
+                state: Arc::clone(&os),
+            }) as Arc<dyn SystemNetworkAdapter>,
+        );
+        assert!(helper_guard.recover_if_dirty().expect("out-of-band recover"));
+        assert!(!state.netguard.lock().unwrap().is_armed());
+        assert!(state.store.lock().unwrap().load_settings().unwrap().system_proxy_enabled);
+
+        // Reconciling must sync `system_proxy_enabled` to false and be idempotent afterwards.
+        assert!(state.sync_disarmed_system_proxy_from_netguard("helper teardown"));
+        assert!(!state.store.lock().unwrap().load_settings().unwrap().system_proxy_enabled);
+        assert!(!state.sync_disarmed_system_proxy_from_netguard("idempotent check"));
+    }
+
+    #[tokio::test]
+    async fn send_service_heartbeat_syncs_system_proxy_when_helper_stops_capture_and_restores_netguard() {
+        use bypax_ipc::{
+            AppProxyStatusDto, CoreStatusDto, PipeAclMode, ServiceHandler, ServiceIpcServer,
+        };
+        use std::future::Future;
+        use std::pin::Pin;
+        use tokio::sync::oneshot;
+
+        struct StoppedCaptureHandler;
+
+        impl ServiceHandler for StoppedCaptureHandler {
+            fn handle(
+                &self,
+                env: ServiceEnvelope,
+            ) -> Pin<Box<dyn Future<Output = (ServiceResponse, bool)> + Send + '_>> {
+                Box::pin(async move {
+                    let mut resp = ServiceResponse::success(env.id, "heartbeat ok");
+                    resp.service_pid = Some(std::process::id());
+                    resp.core_status = Some(CoreStatusDto {
+                        running: false,
+                        pid: None,
+                        tun_active: false,
+                        capture_mode: "off".to_string(),
+                    });
+                    resp.app_proxy_status = Some(AppProxyStatusDto {
+                        running: false,
+                        mode: "inactive".to_string(),
+                        active_rules: 0,
+                        exempt_pids: Vec::new(),
+                        last_error: None,
+                        error_kind: None,
+                        stats: Default::default(),
+                    });
+                    (resp, false)
+                })
+            }
+        }
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let os = Arc::new(Mutex::new(TestOsProxyState::default()));
+        let core_st = Arc::new(Mutex::new(MockCoreState {
+            running: true,
+            active_port: Some(21808),
+            next_preflight_ok: true,
+            next_apply_err: None,
+            next_apply_err_stops_core: false,
+            events: Arc::clone(&os),
+        }));
+        let mut state = build_isolated_test_state_with(
+            tmp.path(),
+            Arc::new(TestMockNetAdapter {
+                state: Arc::clone(&os),
+            }),
+            Box::new(MockLocalCoreRuntime {
+                state: Arc::clone(&core_st),
+            }),
+        );
+
+        #[cfg(windows)]
+        let ep = format!(r"\\.\pipe\bypax-hb-sync-unit-{}", std::process::id());
+        #[cfg(unix)]
+        let ep = tmp.path().join("hb-sync.sock").to_string_lossy().to_string();
+
+        state.service_endpoint = ep.clone();
+        let server = ServiceIpcServer::new(
+            ep,
+            PipeAclMode::PrivilegedService,
+            Arc::new(StoppedCaptureHandler),
+        );
+        let (tx, rx) = oneshot::channel();
+        let srv_task = tokio::spawn(server.run(rx));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let node = bypax_core::model::NodeIR::new(
+            "n-1",
+            bypax_core::model::Protocol::Socks,
+            "Test Node",
+            "127.0.0.1",
+            21808,
+            "Test",
+        );
+        {
+            let mut store = state.store.lock().unwrap();
+            store.upsert_nodes(&[node]).unwrap();
+            let mut s = store.load_settings().unwrap();
+            s.mixed_port = 21808;
+            store.save_settings(&s).unwrap();
+        }
+        state
+            .toggle_system_proxy_safe(true, "test")
+            .await
+            .expect("enable system proxy");
+        state.app_proxy_active.store(true, Ordering::Relaxed);
+        state.core_via_service.store(true, Ordering::Relaxed);
+
+        // Simulate helper teardown restoring NetGuard out-of-band before the next GUI heartbeat.
+        let helper_guard = NetGuard::with_adapter(
+            &state.paths.runtime_dir,
+            Arc::new(TestMockNetAdapter {
+                state: Arc::clone(&os),
+            }) as Arc<dyn SystemNetworkAdapter>,
+        );
+        assert!(helper_guard.recover_if_dirty().expect("helper restore"));
+
+        assert!(state.send_service_heartbeat().await);
+        assert!(!state.app_proxy_active.load(Ordering::Relaxed));
+        assert!(!state.core_via_service.load(Ordering::Relaxed));
+        assert!(!state.netguard.lock().unwrap().is_armed());
+        assert!(
+            !state
+                .store
+                .lock()
+                .unwrap()
+                .load_settings()
+                .unwrap()
+                .system_proxy_enabled,
+            "Heartbeat sync must clear stale systemProxyEnabled when helper already disarmed NetGuard"
+        );
+
+        let _ = tx.send(());
+        let _ = srv_task.await;
     }
 }
