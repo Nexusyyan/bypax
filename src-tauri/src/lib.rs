@@ -3,7 +3,6 @@ mod ctl_server;
 mod state;
 mod tray;
 
-use bypax_core::control::ControlClient;
 use bypax_core::model::CaptureMode;
 use bypax_core::updater::{
     cleanup_post_update_artifacts, fetch_text_via_channels, CURRENT_APP_VERSION,
@@ -41,11 +40,7 @@ pub fn run() {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_single_instance::init(|app, args, cwd| {
-            if let Some(win) = app.get_webview_window("main") {
-                let _ = win.show();
-                let _ = win.unminimize();
-                let _ = win.set_focus();
-            }
+            tray::show_main_window(app);
             if let Ok(running_exe) = std::env::current_exe() {
                 if let Some(payload) = detect_instance_path_conflict(&running_exe, &args, &cwd) {
                     if let Some(state) = app.try_state::<AppState>() {
@@ -64,7 +59,7 @@ pub fn run() {
         .manage(app_state)
         .manage(CtlServerGuard(Mutex::new(None)))
         .on_window_event(|window, event| {
-            if window.label() == "main" {
+            if window.label() == tray::MAIN_WINDOW_LABEL {
                 if let WindowEvent::CloseRequested { api, .. } = event {
                     let minimize_to_tray = window
                         .app_handle()
@@ -74,7 +69,9 @@ pub fn run() {
                         .unwrap_or(true);
                     if minimize_to_tray {
                         api.prevent_close();
-                        let _ = window.hide();
+                        tray::hide_main_window(window.app_handle());
+                    } else if let Some(st) = window.app_handle().try_state::<AppState>() {
+                        st.mark_shutting_down();
                     }
                 }
             }
@@ -144,6 +141,16 @@ pub fn run() {
             let launched_via_autostart = cli_args
                 .iter()
                 .any(|a| a == bypax_core::autostart::AUTOSTART_ARG);
+            let minimize_to_tray = app
+                .try_state::<AppState>()
+                .and_then(|st| st.store.lock().ok().and_then(|s| s.load_settings().ok()))
+                .map(|s| s.minimize_to_tray)
+                .unwrap_or(true);
+            let skip_main_window_on_boot =
+                launched_via_autostart && minimize_to_tray && !resumed_after_update;
+            if !skip_main_window_on_boot {
+                tray::ensure_main_window_on_startup(app.handle(), true);
+            }
 
             if resumed_after_update
                 && (resume_core_flag
@@ -243,11 +250,6 @@ pub fn run() {
                         Some((settings, has_nodes))
                     });
                     if let Some((settings, has_nodes)) = startup_cfg {
-                        if launched_via_autostart && settings.minimize_to_tray {
-                            if let Some(win) = app.get_webview_window("main") {
-                                let _ = win.hide();
-                            }
-                        }
                         let should_restore = settings.auto_start_core
                             || settings.system_proxy_enabled
                             || settings.app_proxy_enabled
@@ -495,12 +497,14 @@ pub fn run() {
                 }
             });
 
-            // Lightweight background collector: persists closed connections, keeps tray tooltip
-            // and active/warn tray icon state updated even while minimized to tray.
+            // Lightweight background collector: persists closed connections in batches, keeps
+            // tray tooltip/icon updated (with change deduplication), and adapts polling cadence
+            // between visible (2s) and tray-idle (6s) states.
             let bg_handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 let mut interval = tokio::time::interval(Duration::from_secs(2));
                 interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                let mut idle_tick_counter: u64 = 0;
                 loop {
                     interval.tick().await;
                     let Some(state) = bg_handle.try_state::<AppState>() else {
@@ -545,6 +549,16 @@ pub fn run() {
                         continue;
                     }
 
+                    let any_ui_visible = tray::has_visible_window(&bg_handle);
+                    if !any_ui_visible {
+                        idle_tick_counter = idle_tick_counter.wrapping_add(1);
+                        if idle_tick_counter % 3 != 1 {
+                            continue;
+                        }
+                    } else {
+                        idle_tick_counter = 0;
+                    }
+
                     let capture = state.current_capture_mode();
                     let has_warn = state
                         .last_service_error
@@ -558,29 +572,7 @@ pub fn run() {
                         .ok()
                         .and_then(|store| {
                             let settings = store.load_settings().ok()?;
-                            let nodes = store.list_nodes().ok().unwrap_or_default();
-                            let chains = store.list_proxy_chains().ok().unwrap_or_default();
-                            let groups = store.list_groups().ok().unwrap_or_default();
-                            let active = settings
-                                .main_node_id
-                                .as_deref()
-                                .and_then(|id| {
-                                    if let Some(gid) = id.strip_prefix("group:") {
-                                        groups
-                                            .iter()
-                                            .find(|g| g.id == gid)
-                                            .map(|g| g.name.clone())
-                                    } else if let Some(cid) = id.strip_prefix("chain:") {
-                                        chains
-                                            .iter()
-                                            .find(|c| c.id == cid)
-                                            .map(|c| c.name.clone())
-                                    } else {
-                                        nodes.iter().find(|n| n.id == id).map(|n| n.remark.clone())
-                                    }
-                                })
-                                .or_else(|| nodes.first().map(|n| n.remark.clone()))
-                                .unwrap_or_default();
+                            let active = store.get_main_target_label(&settings);
                             Some((settings.control_port, settings.system_proxy_enabled, active))
                         })
                         .unwrap_or((9090, false, String::new()));
@@ -589,10 +581,18 @@ pub fn run() {
                     tray::update_tray_icon_state(&bg_handle, takeover_active, has_warn);
 
                     if running {
-                        if let Ok(client) = ControlClient::new(control_port, &state.control_secret)
-                        {
-                            if let Ok((mut conns, _, _, _)) = client.get_connections().await {
-                                let _ = state.enrich_connections_with_origins(&mut conns).await;
+                        if let Ok(client) = state.control_client(control_port) {
+                            if let Ok((mut conns, up_total, down_total, mem)) =
+                                client.get_connections().await
+                            {
+                                state.enrich_connections_origins_only(&mut conns).await;
+                                state.update_traffic_sample(
+                                    true,
+                                    up_total,
+                                    down_total,
+                                    mem,
+                                    conns.len(),
+                                );
                                 state.record_connections_snapshot(&conns);
                             }
                         }
@@ -614,6 +614,7 @@ pub fn run() {
                         };
                         tray::update_tray_tooltip(&bg_handle, &tip);
                     } else {
+                        state.update_traffic_sample(false, 0, 0, 0, 0);
                         tray::update_tray_tooltip(&bg_handle, "Bypax - Stopped");
                     }
                 }
@@ -729,6 +730,8 @@ pub fn run() {
             commands::run_batch_real_delay,
             commands::probe_single_exit_ip,
             commands::test_exit_ip_provider,
+            commands::get_tray_snapshot,
+            commands::get_live_traffic,
             commands::get_live_monitor,
             commands::get_connection_history,
             commands::get_platform_traffic,
@@ -747,10 +750,28 @@ pub fn run() {
         .expect("Failed to build Bypax desktop application");
 
     app.run(|app_handle, event| match event {
-        RunEvent::ExitRequested { code: Some(_), .. } => {
-            if let Some(state) = app_handle.try_state::<AppState>() {
-                state.mark_shutting_down();
+        RunEvent::ExitRequested { api, code, .. } => {
+            let explicit_exit = code.is_some()
+                || app_handle
+                    .try_state::<AppState>()
+                    .map(|st| st.is_app_exiting())
+                    .unwrap_or(true);
+            if explicit_exit {
+                if let Some(state) = app_handle.try_state::<AppState>() {
+                    state.mark_shutting_down();
+                }
+            } else {
+                // Keep Bypax resident in the system tray / menu bar when all WebView windows
+                // have been reclaimed to zero memory.
+                api.prevent_exit();
             }
+        }
+        #[cfg(target_os = "macos")]
+        RunEvent::Reopen {
+            has_visible_windows,
+            ..
+        } if !has_visible_windows => {
+            tray::show_main_window(app_handle);
         }
         RunEvent::Exit => {
             if let Some(state) = app_handle.try_state::<AppState>() {

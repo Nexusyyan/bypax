@@ -8,7 +8,8 @@ use bypax_core::failover::{FailoverEvent, FallbackWatchdog};
 use bypax_core::logging::{RotatingLogFile, DEFAULT_MAX_LOG_BYTES};
 use bypax_core::model::{
     AppProxyRule, AppSettings, CaptureMode, CompileOutput, ConnectionHistoryRecord, ConnectionItem,
-    CoreInfo, LiveGroupStatus, NodeIR, OutboundGroup, PreflightReport, ProxyChain, XraySidecarInfo,
+    CoreInfo, LiveGroupStatus, NodeIR, OutboundGroup, PreflightReport, ProxyChain, TrafficSample,
+    XraySidecarInfo,
 };
 use bypax_core::netguard::{NetGuard, OsNetworkAdapter, SystemNetworkAdapter};
 use bypax_core::rule_cache::RuleCache;
@@ -101,9 +102,30 @@ impl Default for TrafficCursor {
     }
 }
 
-#[derive(Default)]
+#[derive(Debug, Clone)]
+pub struct CachedTrafficSnapshot {
+    pub core_running: bool,
+    pub traffic: TrafficSample,
+    pub updated_at: Instant,
+}
+
+const HISTORY_FLUSH_BATCH_SIZE: usize = 32;
+const HISTORY_FLUSH_INTERVAL: Duration = Duration::from_secs(15);
+
 pub struct ConnectionTracker {
     active: HashMap<String, ConnectionItem>,
+    pending_history: Vec<ConnectionHistoryRecord>,
+    last_flush: Instant,
+}
+
+impl Default for ConnectionTracker {
+    fn default() -> Self {
+        Self {
+            active: HashMap::new(),
+            pending_history: Vec::new(),
+            last_flush: Instant::now(),
+        }
+    }
 }
 
 impl ConnectionTracker {
@@ -136,12 +158,39 @@ impl ConnectionTracker {
         closed
     }
 
+    /// Buffers closed connections and returns a batch to write to SQLite only when
+    /// the batch threshold or flush interval is reached, avoiding WAL thrash on every poll.
+    pub fn queue_snapshot(&mut self, live: &[ConnectionItem]) -> Option<Vec<ConnectionHistoryRecord>> {
+        let closed = self.sync_snapshot(live);
+        if !closed.is_empty() {
+            self.pending_history.extend(closed);
+        }
+        if self.pending_history.len() >= HISTORY_FLUSH_BATCH_SIZE
+            || (!self.pending_history.is_empty()
+                && self.last_flush.elapsed() >= HISTORY_FLUSH_INTERVAL)
+        {
+            self.last_flush = Instant::now();
+            Some(std::mem::take(&mut self.pending_history))
+        } else {
+            None
+        }
+    }
+
+    pub fn take_pending_history(&mut self) -> Vec<ConnectionHistoryRecord> {
+        self.last_flush = Instant::now();
+        std::mem::take(&mut self.pending_history)
+    }
+
     pub fn drain_all(&mut self) -> Vec<ConnectionHistoryRecord> {
         let now = chrono::Utc::now().to_rfc3339();
-        self.active
-            .drain()
-            .map(|(_, item)| to_history_record(item, &now))
-            .collect()
+        self.last_flush = Instant::now();
+        let mut out = std::mem::take(&mut self.pending_history);
+        out.extend(
+            self.active
+                .drain()
+                .map(|(_, item)| to_history_record(item, &now)),
+        );
+        out
     }
 
     pub fn snapshot_active(&self) -> Vec<ConnectionItem> {
@@ -219,6 +268,7 @@ pub struct AppState {
     pub logs: Arc<Mutex<LogRing>>,
     pub app_log_file: Option<Arc<RotatingLogFile>>,
     pub control_secret: String,
+    pub control_http: reqwest::Client,
     pub ipc_token: Mutex<String>,
     pub service_endpoint: String,
     pub process_tracker: Arc<SnapshotProcessTracker>,
@@ -228,6 +278,7 @@ pub struct AppState {
     pub service_pid: AtomicU32,
     pub recovered_from_crash: bool,
     pub traffic_cursor: Mutex<TrafficCursor>,
+    pub live_traffic_cache: Mutex<Option<CachedTrafficSnapshot>>,
     pub conn_tracker: Mutex<ConnectionTracker>,
     pub app_update_report: Mutex<Option<AppUpdateCheckReport>>,
     pub app_update_state: Mutex<AppUpdateState>,
@@ -321,6 +372,7 @@ impl AppState {
         let xray_supervisor =
             XraySidecarSupervisor::new(paths.runtime_dir.clone(), Arc::clone(&logs));
         let control_secret = generate_session_token();
+        let control_http = ControlClient::build_loopback_http_client()?;
         let (ipc_token, service_endpoint) = if cfg!(target_os = "windows") {
             // Windows uses an ephemeral per-GUI-session named pipe + random token strictly
             // bound to this GUI PID (zero SCM registration, zero cross-account token split).
@@ -349,6 +401,7 @@ impl AppState {
             logs,
             app_log_file,
             control_secret,
+            control_http,
             ipc_token: Mutex::new(ipc_token),
             service_endpoint,
             process_tracker,
@@ -358,6 +411,7 @@ impl AppState {
             service_pid: AtomicU32::new(0),
             recovered_from_crash,
             traffic_cursor: Mutex::new(TrafficCursor::default()),
+            live_traffic_cache: Mutex::new(None),
             conn_tracker: Mutex::new(ConnectionTracker::default()),
             app_update_report: Mutex::new(None),
             app_update_state: Mutex::new(AppUpdateState::default()),
@@ -442,15 +496,86 @@ impl AppState {
             .map(|s| s.mixed_port)
     }
 
+    pub fn control_client(&self, port: u16) -> anyhow::Result<ControlClient> {
+        ControlClient::with_http_client(self.control_http.clone(), port, &self.control_secret)
+    }
+
+    pub fn update_traffic_sample(
+        &self,
+        core_running: bool,
+        up_total: u64,
+        down_total: u64,
+        memory_bytes: u64,
+        active_connections: usize,
+    ) -> TrafficSample {
+        let mut up_bps = 0u64;
+        let mut down_bps = 0u64;
+        if core_running {
+            if let Ok(mut cursor) = self.traffic_cursor.lock() {
+                let elapsed = cursor.last_at.elapsed().as_secs_f64().max(0.2);
+                if up_total >= cursor.last_up && down_total >= cursor.last_down {
+                    up_bps = ((up_total - cursor.last_up) as f64 / elapsed) as u64;
+                    down_bps = ((down_total - cursor.last_down) as f64 / elapsed) as u64;
+                }
+                cursor.last_up = up_total;
+                cursor.last_down = down_total;
+                cursor.last_at = Instant::now();
+            }
+        }
+        let sample = TrafficSample {
+            up_bytes_per_sec: up_bps,
+            down_bytes_per_sec: down_bps,
+            memory_bytes,
+            active_connections,
+        };
+        if let Ok(mut cache) = self.live_traffic_cache.lock() {
+            *cache = Some(CachedTrafficSnapshot {
+                core_running,
+                traffic: sample.clone(),
+                updated_at: Instant::now(),
+            });
+        }
+        sample
+    }
+
+    pub fn fresh_cached_traffic(
+        &self,
+        core_running: bool,
+        max_age: Duration,
+    ) -> Option<TrafficSample> {
+        let guard = self.live_traffic_cache.lock().ok()?;
+        let snap = guard.as_ref()?;
+        if snap.core_running == core_running && snap.updated_at.elapsed() <= max_age {
+            Some(snap.traffic.clone())
+        } else {
+            None
+        }
+    }
+
     pub fn record_connections_snapshot(&self, conns: &[ConnectionItem]) {
-        let closed = if let Ok(mut tracker) = self.conn_tracker.lock() {
-            tracker.sync_snapshot(conns)
+        let batch = if let Ok(mut tracker) = self.conn_tracker.lock() {
+            tracker.queue_snapshot(conns)
+        } else {
+            None
+        };
+        if let Some(closed) = batch {
+            if !closed.is_empty() {
+                if let Ok(mut store) = self.store.lock() {
+                    let _ = store.insert_connection_history(&closed);
+                }
+            }
+        }
+    }
+
+    pub fn flush_pending_history(&self) {
+        let pending = if let Ok(mut tracker) = self.conn_tracker.lock() {
+            tracker.take_pending_history()
         } else {
             Vec::new()
         };
-        if !closed.is_empty() {
+        if !pending.is_empty() {
             if let Ok(mut store) = self.store.lock() {
-                let _ = store.insert_connection_history(&closed);
+                let _ = store.insert_connection_history(&pending);
             }
         }
     }
@@ -570,7 +695,7 @@ impl AppState {
         };
         let running = self.is_core_running();
         let client = if running {
-            ControlClient::new(control_port, &self.control_secret).ok()
+            self.control_client(control_port).ok()
         } else {
             None
         };
@@ -596,7 +721,7 @@ impl AppState {
             }
             Err(_) => return Vec::new(),
         };
-        let Ok(client) = ControlClient::new(control_port, &self.control_secret) else {
+        let Ok(client) = self.control_client(control_port) else {
             return Vec::new();
         };
         let events = self
@@ -2092,7 +2217,7 @@ impl AppState {
     }
 
     async fn sync_clash_control(&self, settings: &AppSettings) {
-        if let Ok(client) = ControlClient::new(settings.control_port, &self.control_secret) {
+        if let Ok(client) = self.control_client(settings.control_port) {
             if client.wait_ready(2000).await {
                 let _ = client.set_mode(settings.route_mode.as_str()).await;
                 if let Some(ref main_id) = settings.main_node_id {
@@ -3101,41 +3226,35 @@ impl AppState {
     /// `app-proxy-in` connections to real ancestor -> process chains (never leaking
     /// `bypax-service.exe`) and appends `local_direct`/`local_reject` rows without
     /// double-counting proxied traffic.
-    pub async fn enrich_connections_with_origins(
-        &self,
-        conns: &mut Vec<ConnectionItem>,
-    ) -> (Option<AppProxyStatusDto>, u64, u64) {
+    /// Enriches WinDivert `app_proxy` connections with process/ancestor origins only when
+    /// actual `app_proxy` sockets exist. Makes zero IPC calls on macOS or when no WinDivert
+    /// sockets are present.
+    pub async fn enrich_connections_origins_only(&self, conns: &mut [ConnectionItem]) {
         let app_ports: Vec<u16> = conns
             .iter()
             .filter(|c| c.source_kind == "app_proxy")
             .filter_map(|c| c.source_port)
             .collect();
-
-        let app_running = self.app_proxy_active.load(Ordering::Relaxed);
-        if !app_running && app_ports.is_empty() {
-            return (None, 0, 0);
+        if app_ports.is_empty() {
+            return;
         }
 
-        let origins: HashMap<u16, FlowOriginDto> = if !app_ports.is_empty() {
-            match self
-                .service_request(
-                    ServiceCommand::LookupAppProxyOrigins {
-                        local_ports: app_ports,
-                    },
-                    Duration::from_millis(350),
-                )
-                .await
-            {
-                Ok(resp) if resp.ok => resp
-                    .origins
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|o| (o.local_port, o))
-                    .collect(),
-                _ => HashMap::new(),
-            }
-        } else {
-            HashMap::new()
+        let origins: HashMap<u16, FlowOriginDto> = match self
+            .service_request(
+                ServiceCommand::LookupAppProxyOrigins {
+                    local_ports: app_ports,
+                },
+                Duration::from_millis(350),
+            )
+            .await
+        {
+            Ok(resp) if resp.ok => resp
+                .origins
+                .unwrap_or_default()
+                .into_iter()
+                .map(|o| (o.local_port, o))
+                .collect(),
+            _ => HashMap::new(),
         };
 
         for conn in conns.iter_mut() {
@@ -3161,6 +3280,23 @@ impl AppState {
                 }
                 conn.origin_expired = true;
             }
+        }
+    }
+
+    pub async fn enrich_connections_with_origins(
+        &self,
+        conns: &mut Vec<ConnectionItem>,
+    ) -> (Option<AppProxyStatusDto>, u64, u64) {
+        let app_running = self.app_proxy_active.load(Ordering::Relaxed);
+        let has_app_ports = conns
+            .iter()
+            .any(|c| c.source_kind == "app_proxy" && c.source_port.is_some());
+        if !app_running && !has_app_ports {
+            return (None, 0, 0);
+        }
+
+        if has_app_ports {
+            self.enrich_connections_origins_only(conns).await;
         }
 
         let status = self.query_app_proxy_status().await;
@@ -3895,6 +4031,7 @@ mod tests {
             logs,
             app_log_file: None,
             control_secret: "test-secret".to_string(),
+            control_http: ControlClient::build_loopback_http_client().expect("loopback client"),
             ipc_token: Mutex::new("test-token".to_string()),
             service_endpoint: "test-endpoint".to_string(),
             process_tracker,
@@ -3904,6 +4041,7 @@ mod tests {
             service_pid: AtomicU32::new(0),
             recovered_from_crash: false,
             traffic_cursor: Mutex::new(TrafficCursor::default()),
+            live_traffic_cache: Mutex::new(None),
             conn_tracker: Mutex::new(ConnectionTracker::default()),
             app_update_report: Mutex::new(None),
             app_update_state: Mutex::new(AppUpdateState::default()),
@@ -5028,5 +5166,61 @@ mod tests {
 
         let _ = tx.send(());
         let _ = srv_task.await;
+    }
+
+    #[test]
+    fn connection_tracker_batches_closed_history_and_flushes_on_demand() {
+        let mut tracker = ConnectionTracker::default();
+        let make_conn = |id: &str| ConnectionItem {
+            id: id.to_string(),
+            process: "curl".to_string(),
+            destination: "example.com:443".to_string(),
+            inbound: ":10808".to_string(),
+            rule: "final".to_string(),
+            chain: vec!["main-exit".to_string()],
+            upload_bytes: 100,
+            download_bytes: 200,
+            start: "2026-01-01T00:00:00Z".to_string(),
+            source_port: None,
+            source_kind: "sys_proxy".to_string(),
+            ancestor_app: None,
+            ancestor_chain: Vec::new(),
+            pid: None,
+            app_rule_name: None,
+            origin_expired: false,
+            local_action: None,
+        };
+
+        assert!(tracker.queue_snapshot(&[make_conn("c1"), make_conn("c2")]).is_none());
+        // Closing 1 connection below batch threshold stays buffered (avoids WAL thrash).
+        assert!(tracker.queue_snapshot(&[make_conn("c2")]).is_none());
+        let flushed = tracker.take_pending_history();
+        assert_eq!(flushed.len(), 1);
+        assert_eq!(flushed[0].id, "c1");
+
+        // Second take is empty.
+        assert!(tracker.take_pending_history().is_empty());
+    }
+
+    #[test]
+    fn live_traffic_cache_tracks_running_state_and_freshness() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let state = build_isolated_test_state(tmp.path());
+        assert!(state
+            .fresh_cached_traffic(true, Duration::from_secs(5))
+            .is_none());
+
+        let sample = state.update_traffic_sample(true, 1024, 2048, 32_000_000, 7);
+        assert_eq!(sample.active_connections, 7);
+        assert_eq!(sample.memory_bytes, 32_000_000);
+
+        let cached = state
+            .fresh_cached_traffic(true, Duration::from_secs(5))
+            .expect("fresh cached traffic");
+        assert_eq!(cached.active_connections, 7);
+        // Mismatched core_running state invalidates cache immediately.
+        assert!(state
+            .fresh_cached_traffic(false, Duration::from_secs(5))
+            .is_none());
     }
 }

@@ -10,7 +10,6 @@ use bypax_appproxy::{
     InstalledAppItem, ProcessTracker, RouteRegressionEvalContext, RuleEngine,
 };
 use bypax_core::compiler::{chain_outbound_tag, group_outbound_tag, SingBox114Compiler};
-use bypax_core::control::ControlClient;
 use bypax_core::core_manager::{CoreDownloadProgressEvent, CoreUpdateCheckReport};
 use bypax_core::exit_ip::{test_exit_ip_provider_direct, ExitIpProbeConfig};
 use bypax_core::model::{
@@ -41,7 +40,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager, State};
 
 #[derive(Debug, Serialize)]
@@ -87,6 +86,43 @@ pub struct LiveMonitorPayload {
     pub local_direct_bytes: u64,
     pub local_reject_count: u64,
     pub group_states: Vec<LiveGroupStatus>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LiveTrafficPayload {
+    pub core_running: bool,
+    pub traffic: TrafficSample,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrayMainTargetDto {
+    pub kind: String,
+    pub label: String,
+    pub region: Option<String>,
+    pub protocol: Option<bypax_core::model::Protocol>,
+    pub hops: Option<usize>,
+    pub delay_ms: Option<i32>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TraySnapshotPayload {
+    pub locale: String,
+    pub theme: String,
+    pub core_installed: bool,
+    pub core_running: bool,
+    pub route_mode: RouteMode,
+    pub system_proxy_enabled: bool,
+    pub mixed_port: u16,
+    pub capture_mode: CaptureMode,
+    pub enabled_app_count: usize,
+    pub main_target: Option<TrayMainTargetDto>,
+    pub service_status: PrivilegedServiceStatus,
+    pub driver_status: DriverProbeDto,
+    pub app_proxy_status: Option<AppProxyStatusDto>,
+    pub traffic: TrafficSample,
 }
 
 #[derive(Debug, Serialize)]
@@ -1069,7 +1105,7 @@ pub async fn select_main_node(
         id.clone()
     };
     if running {
-        if let Ok(client) = ControlClient::new(control_port, &state.control_secret) {
+        if let Ok(client) = state.control_client(control_port) {
             if client.select_proxy("main-exit", &selector_tag).await.is_ok() {
                 hot_switched = true;
                 state.push_log(
@@ -1126,7 +1162,7 @@ pub async fn set_route_mode(
     let running = state.is_core_running();
     if running {
         let mut live_switched = false;
-        if let Ok(client) = ControlClient::new(control_port, &state.control_secret) {
+        if let Ok(client) = state.control_client(control_port) {
             if client.set_mode(mode.as_str()).await.is_ok() {
                 live_switched = true;
                 let _ = client.close_all_connections().await;
@@ -3316,6 +3352,168 @@ pub async fn test_exit_ip_provider(
 }
 
 #[tauri::command]
+pub async fn get_tray_snapshot(state: State<'_, AppState>) -> Result<TraySnapshotPayload, String> {
+    let (settings, enabled_app_count, main_target) = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| "store lock poisoned".to_string())?;
+        let settings = store.load_settings().map_err(|e| e.to_string())?;
+        let enabled_app_count = store
+            .list_app_proxy_rules()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|r| r.enabled)
+            .count();
+
+        let target = if let Some(id) = settings.main_node_id.as_deref() {
+            if let Some(gid) = id.strip_prefix("group:") {
+                store
+                    .list_groups()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .find(|g| g.id == gid)
+                    .map(|g| TrayMainTargetDto {
+                        kind: "group".to_string(),
+                        label: g.name,
+                        region: g.region,
+                        protocol: None,
+                        hops: None,
+                        delay_ms: None,
+                    })
+            } else if let Some(cid) = id.strip_prefix("chain:") {
+                store
+                    .list_proxy_chains()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .find(|c| c.id == cid)
+                    .map(|c| TrayMainTargetDto {
+                        kind: "chain".to_string(),
+                        label: c.name,
+                        region: None,
+                        protocol: None,
+                        hops: Some(c.hops.len()),
+                        delay_ms: c.real_delay_ms,
+                    })
+            } else {
+                let nodes = store.list_nodes().unwrap_or_default();
+                nodes
+                    .iter()
+                    .find(|n| n.id == id)
+                    .or_else(|| nodes.first())
+                    .map(|n| TrayMainTargetDto {
+                        kind: "node".to_string(),
+                        label: n.remark.clone(),
+                        region: Some(n.region.clone()),
+                        protocol: Some(n.protocol),
+                        hops: None,
+                        delay_ms: n.real_delay_ms,
+                    })
+            }
+        } else {
+            store
+                .list_nodes()
+                .unwrap_or_default()
+                .into_iter()
+                .next()
+                .map(|n| TrayMainTargetDto {
+                    kind: "node".to_string(),
+                    label: n.remark,
+                    region: Some(n.region),
+                    protocol: Some(n.protocol),
+                    hops: None,
+                    delay_ms: n.real_delay_ms,
+                })
+        };
+        (settings, enabled_app_count, target)
+    };
+
+    let core_running = state.is_core_running();
+    let core_installed = state.core_manager.is_installed();
+    let service_status = state.query_service_status().await;
+    let driver_status = state
+        .probe_windivert_with_service(None, service_status.connected)
+        .await;
+    let app_proxy_status = state.query_app_proxy_status().await;
+    let traffic = state
+        .fresh_cached_traffic(core_running, Duration::from_secs(5))
+        .unwrap_or(TrafficSample {
+            up_bytes_per_sec: 0,
+            down_bytes_per_sec: 0,
+            memory_bytes: 0,
+            active_connections: 0,
+        });
+
+    Ok(TraySnapshotPayload {
+        locale: settings.locale,
+        theme: settings.theme,
+        core_installed,
+        core_running,
+        route_mode: settings.route_mode,
+        system_proxy_enabled: settings.system_proxy_enabled,
+        mixed_port: settings.mixed_port,
+        capture_mode: state.current_capture_mode(),
+        enabled_app_count,
+        main_target,
+        service_status,
+        driver_status,
+        app_proxy_status,
+        traffic,
+    })
+}
+
+#[tauri::command]
+pub async fn get_live_traffic(state: State<'_, AppState>) -> Result<LiveTrafficPayload, String> {
+    let running = state.is_core_running();
+    if !running {
+        let traffic = state.update_traffic_sample(false, 0, 0, 0, 0);
+        return Ok(LiveTrafficPayload {
+            core_running: false,
+            traffic,
+        });
+    }
+
+    if let Some(cached) = state.fresh_cached_traffic(true, Duration::from_millis(1200)) {
+        return Ok(LiveTrafficPayload {
+            core_running: true,
+            traffic: cached,
+        });
+    }
+
+    let control_port = state
+        .store
+        .lock()
+        .ok()
+        .and_then(|s| s.load_settings().ok())
+        .map(|s| s.control_port)
+        .unwrap_or(9090);
+
+    if let Ok(client) = state.control_client(control_port) {
+        if let Ok((up_total, down_total, mem, active_count)) = client.get_traffic_summary().await {
+            let traffic =
+                state.update_traffic_sample(true, up_total, down_total, mem, active_count);
+            return Ok(LiveTrafficPayload {
+                core_running: true,
+                traffic,
+            });
+        }
+    }
+
+    let fallback = state
+        .fresh_cached_traffic(true, Duration::from_secs(10))
+        .unwrap_or(TrafficSample {
+            up_bytes_per_sec: 0,
+            down_bytes_per_sec: 0,
+            memory_bytes: 0,
+            active_connections: 0,
+        });
+    Ok(LiveTrafficPayload {
+        core_running: running,
+        traffic: fallback,
+    })
+}
+
+#[tauri::command]
 pub async fn get_live_monitor(state: State<'_, AppState>) -> Result<LiveMonitorPayload, String> {
     let running = state.is_core_running();
     let control_port = state
@@ -3327,28 +3525,17 @@ pub async fn get_live_monitor(state: State<'_, AppState>) -> Result<LiveMonitorP
         .unwrap_or(9090);
 
     let mut connections = Vec::new();
-    let mut up_bps = 0u64;
-    let mut down_bps = 0u64;
-    let mut memory_bytes = 0u64;
 
     if running {
-        if let Ok(client) = ControlClient::new(control_port, &state.control_secret) {
+        if let Ok(client) = state.control_client(control_port) {
             if let Ok((mut conns, up_total, down_total, mem)) = client.get_connections().await {
                 let (app_proxy_status, local_direct_bytes, local_reject_count) =
                     state.enrich_connections_with_origins(&mut conns).await;
                 state.record_connections_snapshot(&conns);
+                let active_count = conns.len();
+                let traffic =
+                    state.update_traffic_sample(true, up_total, down_total, mem, active_count);
                 connections = conns;
-                memory_bytes = mem;
-                if let Ok(mut cursor) = state.traffic_cursor.lock() {
-                    let elapsed = cursor.last_at.elapsed().as_secs_f64().max(0.2);
-                    if up_total >= cursor.last_up && down_total >= cursor.last_down {
-                        up_bps = ((up_total - cursor.last_up) as f64 / elapsed) as u64;
-                        down_bps = ((down_total - cursor.last_down) as f64 / elapsed) as u64;
-                    }
-                    cursor.last_up = up_total;
-                    cursor.last_down = down_total;
-                    cursor.last_at = Instant::now();
-                }
 
                 let logs = state
                     .logs
@@ -3359,12 +3546,7 @@ pub async fn get_live_monitor(state: State<'_, AppState>) -> Result<LiveMonitorP
 
                 return Ok(LiveMonitorPayload {
                     core_running: running,
-                    traffic: TrafficSample {
-                        up_bytes_per_sec: up_bps,
-                        down_bytes_per_sec: down_bps,
-                        memory_bytes,
-                        active_connections: connections.len(),
-                    },
+                    traffic,
                     connections,
                     logs,
                     app_proxy_status,
@@ -3376,6 +3558,7 @@ pub async fn get_live_monitor(state: State<'_, AppState>) -> Result<LiveMonitorP
         }
     }
 
+    let traffic = state.update_traffic_sample(running, 0, 0, 0, 0);
     let (app_proxy_status, local_direct_bytes, local_reject_count) =
         state.enrich_connections_with_origins(&mut connections).await;
 
@@ -3388,12 +3571,7 @@ pub async fn get_live_monitor(state: State<'_, AppState>) -> Result<LiveMonitorP
 
     Ok(LiveMonitorPayload {
         core_running: running,
-        traffic: TrafficSample {
-            up_bytes_per_sec: up_bps,
-            down_bytes_per_sec: down_bps,
-            memory_bytes,
-            active_connections: connections.len(),
-        },
+        traffic,
         connections,
         logs,
         app_proxy_status,
@@ -3519,7 +3697,8 @@ pub async fn select_group_member(
         return Err("Proxy core is not running".to_string());
     }
     let tag = group_outbound_tag(&group_id);
-    let client = ControlClient::new(control_port, &state.control_secret)
+    let client = state
+        .control_client(control_port)
         .map_err(|e| e.to_string())?;
     client
         .select_proxy(&tag, &member)
@@ -3568,7 +3747,7 @@ pub async fn probe_group_now(
         )
     };
     if let Some(group) = group_opt {
-        if let Ok(client) = ControlClient::new(control_port, &state.control_secret) {
+        if let Ok(client) = state.control_client(control_port) {
             if let Some(ev) = state
                 .fallback_watchdog
                 .probe_group_now(&client, &group, &test_url, strip_handshake)
@@ -3601,6 +3780,7 @@ pub fn get_connection_history(
     page_size: usize,
     sort_by: Option<String>,
 ) -> Result<ConnectionHistoryPage, String> {
+    state.flush_pending_history();
     let store = state
         .store
         .lock()
@@ -3637,6 +3817,7 @@ pub fn get_platform_traffic(
         _ => None,
     };
 
+    state.flush_pending_history();
     let stored = {
         let store = state
             .store
@@ -3722,8 +3903,9 @@ pub async fn close_connection(state: State<'_, AppState>, id: String) -> Result<
         .and_then(|s| s.load_settings().ok())
         .map(|s| s.control_port)
         .unwrap_or(9090);
-    let client =
-        ControlClient::new(control_port, &state.control_secret).map_err(|e| e.to_string())?;
+    let client = state
+        .control_client(control_port)
+        .map_err(|e| e.to_string())?;
     client.close_connection(&id).await.map_err(|e| e.to_string())
 }
 
@@ -3736,8 +3918,9 @@ pub async fn close_all_connections(state: State<'_, AppState>) -> Result<(), Str
         .and_then(|s| s.load_settings().ok())
         .map(|s| s.control_port)
         .unwrap_or(9090);
-    let client =
-        ControlClient::new(control_port, &state.control_secret).map_err(|e| e.to_string())?;
+    let client = state
+        .control_client(control_port)
+        .map_err(|e| e.to_string())?;
     client
         .close_all_connections()
         .await
@@ -3813,8 +3996,9 @@ pub async fn restore_netguard_now(
 }
 
 #[tauri::command]
-pub fn hide_to_tray(window: tauri::WebviewWindow) -> Result<(), String> {
-    window.hide().map_err(|e| e.to_string())
+pub fn hide_to_tray(app: AppHandle) -> Result<(), String> {
+    tray::hide_main_window(&app);
+    Ok(())
 }
 
 #[tauri::command]

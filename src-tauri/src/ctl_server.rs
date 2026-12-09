@@ -2,7 +2,6 @@ use crate::state::AppState;
 use crate::tray;
 use bypax_appproxy::{AppRuleTestQuery, ProcessTracker, RuleEngine};
 use bypax_core::compiler::chain_outbound_tag;
-use bypax_core::control::ControlClient;
 use bypax_core::exit_ip::ExitIpProbeConfig;
 use bypax_core::model::{AppProxyRule, CaptureMode, NodeIR, RouteMode};
 use bypax_core::route_eval::evaluate_route_target_full;
@@ -190,7 +189,7 @@ async fn dispatch_ctl_request(
 
             let mut hot_switched = false;
             if state.is_core_running() {
-                if let Ok(client) = ControlClient::new(control_port, &state.control_secret) {
+                if let Ok(client) = state.control_client(control_port) {
                     if client.set_mode(parsed.as_str()).await.is_ok() {
                         hot_switched = true;
                         let _ = client.close_all_connections().await;
@@ -362,7 +361,7 @@ async fn dispatch_ctl_request(
 
             let mut hot_switched = false;
             if running {
-                if let Ok(client) = ControlClient::new(control_port, &state.control_secret) {
+                if let Ok(client) = state.control_client(control_port) {
                     if client.select_proxy("main-exit", &selector_tag).await.is_ok() {
                         hot_switched = true;
                     }
@@ -615,7 +614,7 @@ async fn dispatch_ctl_request(
 
             let mut conns = Vec::new();
             if running {
-                if let Ok(client) = ControlClient::new(control_port, &state.control_secret) {
+                if let Ok(client) = state.control_client(control_port) {
                     if let Ok((live, _, _, _)) = client.get_connections().await {
                         conns = live;
                     }
@@ -1078,7 +1077,8 @@ async fn dispatch_ctl_request(
                 (s.control_port, g)
             };
             let tag = bypax_core::compiler::group_outbound_tag(&group_id);
-            let client = ControlClient::new(control_port, &state.control_secret)
+            let client = state
+                .control_client(control_port)
                 .map_err(|e| e.to_string())?;
             client
                 .select_proxy(&tag, &member)
