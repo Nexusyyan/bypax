@@ -233,6 +233,7 @@ impl AppProxyEngine {
         let mut upstream_watch = tokio::time::interval(Duration::from_secs(1));
         upstream_watch.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut gc_interval = tokio::time::interval(Duration::from_secs(15));
+        gc_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
         loop {
             tokio::select! {

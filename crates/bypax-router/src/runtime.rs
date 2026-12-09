@@ -544,6 +544,7 @@ impl RouterRuntime {
         let rt = Arc::clone(self);
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(3));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             let mut consecutive_dead: u8 = 0;
             loop {
                 interval.tick().await;
@@ -618,6 +619,7 @@ impl RouterRuntime {
             };
             tokio::time::sleep(Duration::from_secs(initial_delay)).await;
             let mut interval = tokio::time::interval(Duration::from_secs(24 * 60 * 60));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 interval.tick().await;
                 let needs_bootstrap = !rt.geo_dir.join("china_ip4.txt").exists()

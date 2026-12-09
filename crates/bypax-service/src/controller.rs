@@ -55,6 +55,9 @@ pub struct ServiceController {
 }
 
 impl ServiceController {
+    pub(crate) const WATCHDOG_INTERVAL: Duration = Duration::from_secs(2);
+    pub(crate) const MAX_MISSED_HEARTBEAT_TICKS: u8 = 5;
+
     pub fn new(paths: &DataPaths, expected_token: String) -> Arc<Self> {
         Self::new_with_runtime_dir(paths.runtime_dir.clone(), expected_token)
     }
@@ -132,22 +135,21 @@ impl ServiceController {
     /// Executes one watchdog tick; returns `true` if a dead GUI lease, sustained heartbeat
     /// timeout, or unexpected local proxy core exit triggered automatic fail-safe teardown.
     pub async fn check_heartbeat_timeout(&self, timeout: Duration) -> bool {
-        const MAX_MISSED_HEARTBEAT_TICKS: u8 = 3;
         const MAX_DEAD_CORE_TICKS: u8 = 3;
 
-        let (should_stop_all, reason, pause_app_proxy_only) = {
+        let (should_stop_all, reason, missed_ticks, pause_app_proxy_only) = {
             let Ok(mut st) = self.inner.lock() else {
                 return false;
             };
             let active = st.supervisor.is_running() || st.app_proxy.is_some();
             if !active {
                 st.missed_heartbeat_ticks = 0;
-                (false, "", false)
+                (false, "", 0u8, false)
             } else if st
                 .gui_pid
                 .is_some_and(|pid| !platform_svc::is_parent_alive(pid))
             {
-                (true, "bound GUI process exited", false)
+                (true, "bound GUI process exited", st.missed_heartbeat_ticks, false)
             } else {
                 let mut stop_all = false;
                 let mut stop_reason = "";
@@ -160,11 +162,12 @@ impl ServiceController {
                     if st.missed_heartbeat_ticks == 1 {
                         warn!(
                             timeout_secs = timeout.as_secs(),
+                            grace_ticks = Self::MAX_MISSED_HEARTBEAT_TICKS,
                             gui_pid = ?st.gui_pid,
                             "GUI heartbeat delayed (e.g. OS sleep/wake); waiting for recovery before teardown"
                         );
                     }
-                    if st.missed_heartbeat_ticks >= MAX_MISSED_HEARTBEAT_TICKS {
+                    if st.missed_heartbeat_ticks >= Self::MAX_MISSED_HEARTBEAT_TICKS {
                         stop_all = true;
                         stop_reason = "GUI heartbeat timed out";
                     }
@@ -173,10 +176,15 @@ impl ServiceController {
                 }
 
                 if stop_all {
-                    (true, stop_reason, false)
+                    (true, stop_reason, st.missed_heartbeat_ticks, false)
                 } else if let Some(ref mut running) = st.app_proxy {
                     if running.task.is_finished() {
-                        (false, "App Proxy engine task terminated unexpectedly", true)
+                        (
+                            false,
+                            "App Proxy engine task terminated unexpectedly",
+                            st.missed_heartbeat_ticks,
+                            true,
+                        )
                     } else if let Some(sb_pid) = running.sing_box_pid.filter(|&p| p > 4) {
                         if !platform_svc::is_parent_alive(sb_pid) {
                             // Before assuming the proxy core died, check whether a reloaded
@@ -198,7 +206,7 @@ impl ServiceController {
                                 running
                                     .handle
                                     .reset_proxied_sessions("local proxy core restarted with new pid");
-                                (false, "", false)
+                                (false, "", st.missed_heartbeat_ticks, false)
                             } else {
                                 running.dead_core_ticks = running.dead_core_ticks.saturating_add(1);
                                 if running.dead_core_ticks == 1 {
@@ -212,20 +220,25 @@ impl ServiceController {
                                         .reset_proxied_sessions("local proxy core process exited");
                                 }
                                 if running.dead_core_ticks >= MAX_DEAD_CORE_TICKS {
-                                    (false, "local proxy core exited unexpectedly", true)
+                                    (
+                                        false,
+                                        "local proxy core exited unexpectedly",
+                                        st.missed_heartbeat_ticks,
+                                        true,
+                                    )
                                 } else {
-                                    (false, "", false)
+                                    (false, "", st.missed_heartbeat_ticks, false)
                                 }
                             }
                         } else {
                             running.dead_core_ticks = 0;
-                            (false, "", false)
+                            (false, "", st.missed_heartbeat_ticks, false)
                         }
                     } else {
-                        (false, "", false)
+                        (false, "", st.missed_heartbeat_ticks, false)
                     }
                 } else {
-                    (false, "", false)
+                    (false, "", st.missed_heartbeat_ticks, false)
                 }
             }
         };
@@ -234,6 +247,7 @@ impl ServiceController {
             warn!(
                 reason,
                 timeout_secs = timeout.as_secs(),
+                missed_ticks,
                 "GUI lease lost; stopping App Proxy & Core and restoring NetGuard"
             );
             self.stop_all_and_restore().await;
@@ -264,10 +278,23 @@ impl ServiceController {
     }
 
     pub fn spawn_watchdog(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
+        self.spawn_watchdog_with(
+            Self::WATCHDOG_INTERVAL,
+            Duration::from_secs(HEARTBEAT_TIMEOUT_SECS),
+        )
+    }
+
+    pub(crate) fn spawn_watchdog_with(
+        self: &Arc<Self>,
+        tick_interval: Duration,
+        timeout: Duration,
+    ) -> tokio::task::JoinHandle<()> {
         let ctrl = Arc::clone(self);
         tokio::spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_secs(2));
-            let timeout = Duration::from_secs(HEARTBEAT_TIMEOUT_SECS);
+            let mut interval = tokio::time::interval(tick_interval);
+            // Never burst missed ticks after OS Modern Standby, sleep, or hibernate resume;
+            // each grace tick must wait a full interval so the GUI heartbeat task can wake.
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 interval.tick().await;
                 let _ = ctrl.check_heartbeat_timeout(timeout).await;
@@ -723,6 +750,7 @@ impl ServiceHandler for ServiceController {
                         st.tun_active = false;
                         if st.app_proxy.is_none() {
                             st.last_heartbeat = None;
+                            st.missed_heartbeat_ticks = 0;
                         }
                     }
                     let mut resp = ServiceResponse::success(env.id, "Core stopped");
@@ -1035,16 +1063,17 @@ mod tests {
         }
 
         // 2. Simulate OS sleep/wake where `last_heartbeat.elapsed()` jumps past 15s:
-        //    ticks 1 and 2 must NOT tear down capture while GUI process is still alive.
+        //    ticks 1..4 must NOT tear down capture while GUI process is still alive.
         {
             let mut st = ctrl.inner.lock().unwrap();
             st.last_heartbeat = Some(Instant::now() - Duration::from_secs(60));
         }
-        assert!(!ctrl.check_heartbeat_timeout(Duration::from_secs(15)).await);
-        assert!(!ctrl.check_heartbeat_timeout(Duration::from_secs(15)).await);
-        assert!(ctrl.inner.lock().unwrap().app_proxy.is_some());
+        for _ in 1..ServiceController::MAX_MISSED_HEARTBEAT_TICKS {
+            assert!(!ctrl.check_heartbeat_timeout(Duration::from_secs(15)).await);
+            assert!(ctrl.inner.lock().unwrap().app_proxy.is_some());
+        }
 
-        // 3. Sustained hang (3rd consecutive missed tick) DOES tear down safely.
+        // 3. Sustained hang (final consecutive missed tick) DOES tear down safely.
         assert!(ctrl.check_heartbeat_timeout(Duration::from_secs(15)).await);
         assert!(ctrl.inner.lock().unwrap().app_proxy.is_none());
     }
@@ -1141,5 +1170,151 @@ mod tests {
         }
 
         ctrl.stop_all_and_restore().await;
+    }
+
+    #[tokio::test]
+    async fn spawn_watchdog_does_not_burst_missed_ticks_after_sleep_wake() {
+        use bypax_appproxy::capture::{CaptureEngine, CapturedPacket, FiveTuple, PacketMeta};
+        use bypax_appproxy::engine::AppProxyEngine;
+        use tokio::sync::mpsc;
+
+        struct HoldCapture {
+            tx_slot: Mutex<Option<mpsc::Sender<CapturedPacket>>>,
+        }
+
+        impl CaptureEngine for HoldCapture {
+            fn start(&self, tx: mpsc::Sender<CapturedPacket>) -> anyhow::Result<()> {
+                if let Ok(mut g) = self.tx_slot.lock() {
+                    *g = Some(tx);
+                }
+                Ok(())
+            }
+            fn inject(&self, _packet: &[u8], _meta: &PacketMeta) -> anyhow::Result<()> {
+                Ok(())
+            }
+            fn lookup_pid(&self, _tuple: &FiveTuple) -> Option<u32> {
+                None
+            }
+            fn find_local_tcp_listener_pid(&self, _port: u16) -> Option<u32> {
+                None
+            }
+            fn shutdown(&self) -> anyhow::Result<()> {
+                if let Ok(mut g) = self.tx_slot.lock() {
+                    *g = None;
+                }
+                Ok(())
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = DataPaths::from_root(tmp.path().to_path_buf(), true).unwrap();
+        let ctrl = ServiceController::new(&paths, generate_session_token());
+        let live_pid = std::process::id();
+        ctrl.set_gui_pid(live_pid);
+
+        let cfg = AppProxyStartConfig {
+            app_proxy_port: 10818,
+            control_secret: "secret".into(),
+            bypass_lan: true,
+            block_quic_when_needed: true,
+            windivert_dir: None,
+            gui_pid: Some(live_pid),
+            sing_box_pid: Some(live_pid),
+            exempt_pids: vec![live_pid],
+            exempt_exe_paths: vec![],
+            rules: vec![],
+            target_bindings: vec![],
+        };
+        let engine = AppProxyEngine::new(
+            &cfg,
+            Arc::new(HoldCapture {
+                tx_slot: Mutex::new(None),
+            }),
+            Arc::clone(&ctrl.tracker) as Arc<dyn ProcessTracker>,
+        )
+        .unwrap();
+        let handle = engine.handle();
+        let (sd_tx, sd_rx) = oneshot::channel();
+        let engine_task = tokio::spawn(async move {
+            let _ = engine.run(sd_rx).await;
+        });
+
+        {
+            let mut st = ctrl.inner.lock().unwrap();
+            st.app_proxy = Some(RunningAppProxy {
+                handle,
+                shutdown_tx: Some(sd_tx),
+                task: engine_task,
+                last_config: cfg,
+                sing_box_pid: Some(live_pid),
+                dead_core_ticks: 0,
+            });
+            st.last_heartbeat = Some(Instant::now());
+        }
+
+        // Use a 150ms interval on the single-threaded runtime so blocking the thread for 900ms
+        // reproduces an OS Modern Standby / sleep pause that leaves 6 ticks overdue upon wake
+        // while staying immune to Windows CI timer jitter (~15.6ms).
+        let tick = Duration::from_millis(150);
+        let watchdog = ctrl.spawn_watchdog_with(tick, Duration::from_secs(15));
+        tokio::task::yield_now().await;
+        assert_eq!(ctrl.inner.lock().unwrap().missed_heartbeat_ticks, 0);
+
+        // Simulate OS suspend/resume: freeze the runtime across 6 missed intervals and jump
+        // `last_heartbeat` past the 15s timeout.
+        {
+            let mut st = ctrl.inner.lock().unwrap();
+            st.last_heartbeat = Some(Instant::now() - Duration::from_secs(60));
+        }
+        std::thread::sleep(Duration::from_millis(900));
+
+        // Immediately upon wake (allow the single overdue tick to fire without waiting another
+        // full 150ms period), only one grace tick may run; App Proxy MUST stay active.
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        {
+            let st = ctrl.inner.lock().unwrap();
+            assert!(
+                st.app_proxy.is_some(),
+                "App Proxy was torn down immediately on OS wake (missed tick burst)"
+            );
+            assert_eq!(
+                st.missed_heartbeat_ticks, 1,
+                "Only one overdue watchdog tick may execute on wake"
+            );
+        }
+
+        // Simulate GUI heartbeat resuming before remaining grace ticks elapse.
+        {
+            let mut st = ctrl.inner.lock().unwrap();
+            st.last_heartbeat = Some(Instant::now());
+            st.missed_heartbeat_ticks = 0;
+        }
+        tokio::time::sleep(Duration::from_millis(320)).await;
+        {
+            let st = ctrl.inner.lock().unwrap();
+            assert!(st.app_proxy.is_some());
+            assert_eq!(st.missed_heartbeat_ticks, 0);
+        }
+
+        // Now simulate a genuine sustained GUI hang (no heartbeats across all 5 spaced ticks):
+        // poll with generous upper bound so busy CI runners never flake.
+        {
+            let mut st = ctrl.inner.lock().unwrap();
+            st.last_heartbeat = Some(Instant::now() - Duration::from_secs(60));
+        }
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if ctrl.inner.lock().unwrap().app_proxy.is_none() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            ctrl.inner.lock().unwrap().app_proxy.is_none(),
+            "Sustained heartbeat timeout must tear down App Proxy after grace ticks"
+        );
+
+        watchdog.abort();
+        let _ = watchdog.await;
     }
 }
