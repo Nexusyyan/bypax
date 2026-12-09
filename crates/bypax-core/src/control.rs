@@ -1,37 +1,65 @@
 use crate::model::ConnectionItem;
 use anyhow::{anyhow, Result};
-use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION};
+use reqwest::header::{HeaderValue, AUTHORIZATION};
+use reqwest::Method;
 use serde_json::{json, Value};
 use std::time::Duration;
+
+const MAX_COMPACT_RULE_CHARS: usize = 220;
 
 #[derive(Debug, Clone)]
 pub struct ControlClient {
     base_url: String,
+    auth_header: Option<HeaderValue>,
     http: reqwest::Client,
 }
 
 impl ControlClient {
-    pub fn new(port: u16, secret: &str) -> Result<Self> {
-        let mut headers = HeaderMap::new();
-        if !secret.is_empty() {
-            let value = HeaderValue::from_str(&format!("Bearer {}", secret))?;
-            headers.insert(AUTHORIZATION, value);
-        }
+    /// Builds a reusable loopback HTTP/1.1 client for the local sing-box Clash API.
+    /// Callers should build this once per runtime/AppState and share it via
+    /// `ControlClient::with_http_client` to avoid rebuilding TLS/pool state on every tick.
+    pub fn build_loopback_http_client() -> Result<reqwest::Client> {
         let http = reqwest::Client::builder()
             .no_proxy()
-            .default_headers(headers)
+            .http1_only()
+            .pool_max_idle_per_host(2)
+            .pool_idle_timeout(Duration::from_secs(30))
             .timeout(Duration::from_secs(5))
             .build()?;
+        Ok(http)
+    }
+
+    /// Creates a lightweight ControlClient sharing an existing `reqwest::Client` pool.
+    pub fn with_http_client(http: reqwest::Client, port: u16, secret: &str) -> Result<Self> {
+        let auth_header = if !secret.is_empty() {
+            Some(HeaderValue::from_str(&format!("Bearer {}", secret))?)
+        } else {
+            None
+        };
         Ok(Self {
             base_url: format!("http://127.0.0.1:{}", port),
+            auth_header,
             http,
         })
     }
 
+    pub fn new(port: u16, secret: &str) -> Result<Self> {
+        let http = Self::build_loopback_http_client()?;
+        Self::with_http_client(http, port, secret)
+    }
+
+    fn request(&self, method: Method, url: String) -> reqwest::RequestBuilder {
+        let builder = self.http.request(method, url);
+        if let Some(ref auth) = self.auth_header {
+            builder.header(AUTHORIZATION, auth.clone())
+        } else {
+            builder
+        }
+    }
+
     pub async fn get_version(&self) -> Result<String> {
         let resp = self
-            .http
-            .get(format!("{}/version", self.base_url))
+            .request(Method::GET, format!("{}/version", self.base_url))
             .send()
             .await?;
         let val: Value = resp.json().await?;
@@ -42,8 +70,7 @@ impl ControlClient {
     pub async fn select_proxy(&self, group_tag: &str, outbound_tag: &str) -> Result<()> {
         let url = format!("{}/proxies/{}", self.base_url, group_tag);
         let resp = self
-            .http
-            .put(url)
+            .request(Method::PUT, url)
             .json(&json!({ "name": outbound_tag }))
             .send()
             .await?;
@@ -57,13 +84,18 @@ impl ControlClient {
 
     pub async fn get_proxy_now(&self, group_tag: &str) -> Result<String> {
         let url = format!("{}/proxies/{}", self.base_url, group_tag);
-        let val: Value = self.http.get(url).send().await?.json().await?;
+        let val: Value = self
+            .request(Method::GET, url)
+            .send()
+            .await?
+            .json()
+            .await?;
         Ok(val["now"].as_str().unwrap_or_default().to_string())
     }
 
     pub async fn get_proxies(&self) -> Result<Value> {
         let url = format!("{}/proxies", self.base_url);
-        let resp = self.http.get(url).send().await?;
+        let resp = self.request(Method::GET, url).send().await?;
         if !resp.status().is_success() {
             return Err(anyhow!("GET /proxies failed: {}", resp.status()));
         }
@@ -75,8 +107,7 @@ impl ControlClient {
     pub async fn set_mode(&self, mode: &str) -> Result<()> {
         let url = format!("{}/configs", self.base_url);
         let resp = self
-            .http
-            .patch(url)
+            .request(Method::PATCH, url)
             .json(&json!({ "mode": mode }))
             .send()
             .await?;
@@ -90,7 +121,12 @@ impl ControlClient {
 
     pub async fn get_mode(&self) -> Result<String> {
         let url = format!("{}/configs", self.base_url);
-        let val: Value = self.http.get(url).send().await?.json().await?;
+        let val: Value = self
+            .request(Method::GET, url)
+            .send()
+            .await?
+            .json()
+            .await?;
         Ok(val["mode"].as_str().unwrap_or("rule").to_string())
     }
 
@@ -126,8 +162,10 @@ impl ControlClient {
         timeout_ms: u32,
     ) -> Result<u32> {
         let resp = self
-            .http
-            .get(format!("{}/proxies/{}/delay", self.base_url, proxy_tag))
+            .request(
+                Method::GET,
+                format!("{}/proxies/{}/delay", self.base_url, proxy_tag),
+            )
             .query(&[
                 ("url", test_url),
                 ("timeout", &timeout_ms.to_string()),
@@ -151,10 +189,42 @@ impl ControlClient {
             .ok_or_else(|| anyhow!("Missing delay field in response"))
     }
 
+    /// Lightweight traffic-only query returning `(upload_total, download_total, memory_bytes, active_count)`
+    /// without allocating full `ConnectionItem` records.
+    pub async fn get_traffic_summary(&self) -> Result<(u64, u64, u64, usize)> {
+        let resp = self
+            .request(Method::GET, format!("{}/connections", self.base_url))
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            return Err(anyhow!("GET /connections failed: {}", resp.status()));
+        }
+        let val: Value = resp.json().await?;
+        let upload_total = val["uploadTotal"].as_u64().unwrap_or(0);
+        let download_total = val["downloadTotal"].as_u64().unwrap_or(0);
+        let memory_bytes = val["memory"].as_u64().unwrap_or(0);
+        let active_count = val["connections"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter(|c| {
+                        let meta = &c["metadata"];
+                        let raw_inbound = meta["inboundName"]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .or_else(|| meta["type"].as_str())
+                            .unwrap_or("");
+                        !raw_inbound.to_ascii_lowercase().contains("group-probe-in")
+                    })
+                    .count()
+            })
+            .unwrap_or(0);
+        Ok((upload_total, download_total, memory_bytes, active_count))
+    }
+
     pub async fn get_connections(&self) -> Result<(Vec<ConnectionItem>, u64, u64, u64)> {
         let resp = self
-            .http
-            .get(format!("{}/connections", self.base_url))
+            .request(Method::GET, format!("{}/connections", self.base_url))
             .send()
             .await?;
         if !resp.status().is_success() {
@@ -166,6 +236,7 @@ impl ControlClient {
         let memory_bytes = val["memory"].as_u64().unwrap_or(0);
         let mut items = Vec::new();
         if let Some(arr) = val["connections"].as_array() {
+            items.reserve(arr.len());
             for c in arr {
                 let meta = &c["metadata"];
                 let host = meta["host"]
@@ -215,12 +286,13 @@ impl ControlClient {
                             .collect()
                     })
                     .unwrap_or_default();
+                let rule = compact_rule_label(c["rule"].as_str().unwrap_or("final"));
                 items.push(ConnectionItem {
                     id: c["id"].as_str().unwrap_or_default().to_string(),
                     process: proc_name,
                     destination: dest,
                     inbound,
-                    rule: c["rule"].as_str().unwrap_or("final").to_string(),
+                    rule,
                     chain: chains,
                     upload_bytes: c["upload"].as_u64().unwrap_or(0),
                     download_bytes: c["download"].as_u64().unwrap_or(0),
@@ -241,8 +313,7 @@ impl ControlClient {
 
     pub async fn close_connection(&self, id: &str) -> Result<()> {
         let resp = self
-            .http
-            .delete(format!("{}/connections/{}", self.base_url, id))
+            .request(Method::DELETE, format!("{}/connections/{}", self.base_url, id))
             .send()
             .await?;
         if !resp.status().is_success() {
@@ -253,8 +324,7 @@ impl ControlClient {
 
     pub async fn close_all_connections(&self) -> Result<()> {
         let resp = self
-            .http
-            .delete(format!("{}/connections", self.base_url))
+            .request(Method::DELETE, format!("{}/connections", self.base_url))
             .send()
             .await?;
         if !resp.status().is_success() {
@@ -262,6 +332,25 @@ impl ControlClient {
         }
         Ok(())
     }
+}
+
+/// Compacts verbose generated sing-box rule descriptions (notably the macOS App Proxy
+/// `invert: true` direct-fallback gate that embeds every app regex/process list) so live
+/// connection payloads and SQLite history stay lean without losing display meaning.
+pub fn compact_rule_label(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "final".to_string();
+    }
+    if trimmed.contains("inbound=tun-in && !(") && trimmed.contains("route(direct)") {
+        return "inbound=tun-in (unmatched direct)".to_string();
+    }
+    if trimmed.chars().count() <= MAX_COMPACT_RULE_CHARS {
+        return trimmed.to_string();
+    }
+    let mut out: String = trimmed.chars().take(MAX_COMPACT_RULE_CHARS).collect();
+    out.push_str("...");
+    out
 }
 
 pub fn normalize_inbound_label(raw: &str) -> String {
@@ -290,5 +379,43 @@ pub fn classify_inbound_source(raw: &str) -> String {
         "tun".to_string()
     } else {
         "sys_proxy".to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compact_rule_label_collapses_macos_app_proxy_invert_gate() {
+        let verbose = "inbound=tun-in && !(process_path_regex=[^/Applications/Antigravity\\.app/.*] || process_name=[Antigravity agy] || process_path_regex=[^/Applications/Telegram\\.app/.*]) => route(direct)";
+        assert_eq!(
+            compact_rule_label(verbose),
+            "inbound=tun-in (unmatched direct)"
+        );
+    }
+
+    #[test]
+    fn compact_rule_label_preserves_standard_rules_and_bounds_huge_strings() {
+        assert_eq!(compact_rule_label(""), "final");
+        assert_eq!(
+            compact_rule_label("rule_set=[geosite-cn] => route(direct)"),
+            "rule_set=[geosite-cn] => route(direct)"
+        );
+        let huge = "a".repeat(500);
+        let compacted = compact_rule_label(&huge);
+        assert_eq!(compacted.len(), MAX_COMPACT_RULE_CHARS + 3);
+        assert!(compacted.ends_with("..."));
+    }
+
+    #[test]
+    fn with_http_client_shares_loopback_pool() {
+        let http = ControlClient::build_loopback_http_client().expect("loopback http client");
+        let c1 = ControlClient::with_http_client(http.clone(), 9090, "secret-1").expect("c1");
+        let c2 = ControlClient::with_http_client(http, 9091, "").expect("c2");
+        assert_eq!(c1.base_url, "http://127.0.0.1:9090");
+        assert!(c1.auth_header.is_some());
+        assert_eq!(c2.base_url, "http://127.0.0.1:9091");
+        assert!(c2.auth_header.is_none());
     }
 }

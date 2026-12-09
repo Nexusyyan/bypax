@@ -1441,6 +1441,65 @@ impl Store {
         }
     }
 
+    /// Resolves the display label of the active main target (`group:*`, `chain:*`, or node ID)
+    /// using targeted primary-key lookups instead of deserializing the full nodes/chains/groups tables.
+    pub fn get_main_target_label(&self, settings: &AppSettings) -> String {
+        if let Some(id) = settings.main_node_id.as_deref() {
+            if let Some(gid) = id.strip_prefix("group:") {
+                if let Ok(Some(raw)) = self
+                    .conn
+                    .query_row(
+                        "SELECT payload FROM outbound_groups WHERE id = ?1",
+                        params![gid],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()
+                {
+                    if let Ok(group) = serde_json::from_str::<OutboundGroup>(&raw) {
+                        return group.name;
+                    }
+                }
+            } else if let Some(cid) = id.strip_prefix("chain:") {
+                if let Ok(Some(raw)) = self
+                    .conn
+                    .query_row(
+                        "SELECT payload FROM proxy_chains WHERE id = ?1",
+                        params![cid],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()
+                {
+                    if let Ok(chain) = serde_json::from_str::<ProxyChain>(&raw) {
+                        return chain.name;
+                    }
+                }
+            } else if let Ok(Some(raw)) = self
+                .conn
+                .query_row("SELECT payload FROM nodes WHERE id = ?1", params![id], |r| {
+                    r.get::<_, String>(0)
+                })
+                .optional()
+            {
+                if let Ok(node) = serde_json::from_str::<NodeIR>(&raw) {
+                    return node.remark;
+                }
+            }
+        }
+
+        self.conn
+            .query_row(
+                "SELECT payload FROM nodes ORDER BY sort_order ASC, rowid ASC LIMIT 1",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .and_then(|raw| serde_json::from_str::<NodeIR>(&raw).ok())
+            .map(|n| n.remark)
+            .unwrap_or_default()
+    }
+
     pub fn list_nodes(&self) -> Result<Vec<NodeIR>> {
         let mut stmt = self.conn.prepare(
             "SELECT subscription_id, payload FROM nodes ORDER BY sort_order ASC, rowid ASC",
@@ -3030,6 +3089,7 @@ impl Store {
         let tx = self.conn.transaction()?;
         for rec in records {
             let chain_json = serde_json::to_string(&rec.chain)?;
+            let compact_rule = crate::control::compact_rule_label(&rec.rule);
             tx.execute(
                 "INSERT INTO connection_history (
                     id, process, destination, host, platform, inbound, rule, chain_json,
@@ -3046,7 +3106,7 @@ impl Store {
                     rec.host,
                     rec.platform,
                     rec.inbound,
-                    rec.rule,
+                    compact_rule,
                     chain_json,
                     rec.upload_bytes as i64,
                     rec.download_bytes as i64,
@@ -3602,5 +3662,89 @@ mod connection_history_sort_tests {
         assert_eq!(ftotal, 2);
         let ids_f: Vec<&str> = filtered_desc.iter().map(|r| r.id.as_str()).collect();
         assert_eq!(ids_f, vec!["h3", "h1"]);
+    }
+
+    #[test]
+    fn get_main_target_label_resolves_node_chain_group_and_compacts_history_rules() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut store = Store::open(&tmp.path().join("bypax.db")).expect("open store");
+        let n1 = NodeIR::new(
+            "n-1",
+            crate::model::Protocol::Socks,
+            "Tokyo Primary",
+            "127.0.0.1",
+            1080,
+            "Default",
+        );
+        let n2 = NodeIR::new(
+            "n-2",
+            crate::model::Protocol::Socks,
+            "Singapore Backup",
+            "127.0.0.1",
+            1081,
+            "Default",
+        );
+        store.upsert_nodes(&[n1, n2]).expect("upsert nodes");
+
+        let mut settings = AppSettings::default();
+        assert_eq!(store.get_main_target_label(&settings), "Tokyo Primary");
+
+        settings.main_node_id = Some("n-2".to_string());
+        assert_eq!(store.get_main_target_label(&settings), "Singapore Backup");
+
+        let chain = ProxyChain {
+            id: "c-1".to_string(),
+            name: "Relay Chain".to_string(),
+            hops: vec!["n-1".to_string(), "n-2".to_string()],
+            enabled: true,
+            real_delay_ms: None,
+            exit_ip: None,
+            description: None,
+            created_at: "2026-01-01T00:00:00Z".to_string(),
+        };
+        store.upsert_proxy_chain(&chain).expect("upsert chain");
+        settings.main_node_id = Some("chain:c-1".to_string());
+        assert_eq!(store.get_main_target_label(&settings), "Relay Chain");
+
+        let group = OutboundGroup {
+            id: "g-1".to_string(),
+            name: "Auto HK".to_string(),
+            kind: crate::model::OutboundGroupKind::AutoSelector,
+            members: vec!["n-1".to_string()],
+            default_member: None,
+            machine_id: None,
+            lane: None,
+            region: Some("HK".to_string()),
+            urltest_url: None,
+            interval: Some("3m".to_string()),
+            tolerance: Some(50),
+            auto_failback: true,
+            managed_by: None,
+        };
+        store.upsert_group(&group).expect("upsert group");
+        settings.main_node_id = Some("group:g-1".to_string());
+        assert_eq!(store.get_main_target_label(&settings), "Auto HK");
+
+        let verbose_rule = "inbound=tun-in && !(process_path_regex=[^/Applications/Test\\.app/.*]) => route(direct)";
+        store
+            .insert_connection_history(&[ConnectionHistoryRecord {
+                id: "c-verbose".to_string(),
+                process: "curl".to_string(),
+                destination: "example.com:443".to_string(),
+                host: "example.com".to_string(),
+                platform: "example.com".to_string(),
+                inbound: "TUN".to_string(),
+                rule: verbose_rule.to_string(),
+                chain: vec!["direct".to_string()],
+                upload_bytes: 10,
+                download_bytes: 20,
+                started_at: "2026-01-01T00:00:00Z".to_string(),
+                closed_at: "2026-01-01T00:00:05Z".to_string(),
+            }])
+            .expect("insert history");
+        let (rows, _) = store
+            .query_connection_history("", 1, 10)
+            .expect("query history");
+        assert_eq!(rows[0].rule, "inbound=tun-in (unmatched direct)");
     }
 }

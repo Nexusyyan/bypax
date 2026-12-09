@@ -117,6 +117,7 @@ pub struct RouterRuntime {
     pub api_token: String,
     pub sub_token: String,
     pub control_secret: String,
+    control_http: reqwest::Client,
     pub store: Mutex<Store>,
     pub supervisor: Mutex<CoreSupervisor>,
     pub core_manager: CoreManager,
@@ -183,6 +184,7 @@ impl RouterRuntime {
         let api_token = load_or_create_secret_file(&data_dir.join("api.token"), 24)?;
         let sub_token = load_or_create_secret_file(&data_dir.join("sub.token"), 20)?;
         let control_secret = generate_random_hex(16);
+        let control_http = ControlClient::build_loopback_http_client()?;
 
         let log_file =
             RotatingLogFile::open(logs_dir.join("bypax-router.log"), DEFAULT_MAX_LOG_BYTES).ok();
@@ -204,6 +206,7 @@ impl RouterRuntime {
             api_token,
             sub_token,
             control_secret,
+            control_http,
             store: Mutex::new(store),
             supervisor: Mutex::new(supervisor),
             core_manager,
@@ -389,7 +392,7 @@ impl RouterRuntime {
             .map_err(|_| anyhow!("store lock poisoned"))?
             .load_settings()?
             .control_port;
-        ControlClient::new(port, &self.control_secret)
+        ControlClient::with_http_client(self.control_http.clone(), port, &self.control_secret)
     }
 
     /// Transactional core start/reload + atomic `table inet bypax` activation.
@@ -871,6 +874,49 @@ impl RouterRuntime {
             "lastUpdateResult": null,
             "appRules": [],
             "appPresets": []
+        }))
+    }
+
+    pub async fn get_live_traffic(&self) -> Result<Value> {
+        let running = self.is_core_running();
+        if !running {
+            return Ok(json!({
+                "coreRunning": false,
+                "traffic": TrafficSample {
+                    up_bytes_per_sec: 0,
+                    down_bytes_per_sec: 0,
+                    memory_bytes: 0,
+                    active_connections: 0,
+                },
+            }));
+        }
+
+        let client = self.control_client()?;
+        let (up_total, down_total, mem, active_count) = client
+            .get_traffic_summary()
+            .await
+            .unwrap_or((0, 0, 0, 0));
+
+        let (up_rate, down_rate) = if let Ok(mut cur) = self.traffic_cursor.lock() {
+            let dt = cur.last_at.elapsed().as_secs_f64().max(0.2);
+            let du = up_total.saturating_sub(cur.last_up);
+            let dd = down_total.saturating_sub(cur.last_down);
+            cur.last_up = up_total;
+            cur.last_down = down_total;
+            cur.last_at = Instant::now();
+            ((du as f64 / dt) as u64, (dd as f64 / dt) as u64)
+        } else {
+            (0, 0)
+        };
+
+        Ok(json!({
+            "coreRunning": true,
+            "traffic": TrafficSample {
+                up_bytes_per_sec: up_rate,
+                down_bytes_per_sec: down_rate,
+                memory_bytes: mem,
+                active_connections: active_count,
+            },
         }))
     }
 
@@ -1875,6 +1921,7 @@ impl RouterRuntime {
                 Ok(serde_json::to_value(results)?)
             }
             "get_live_monitor" => self.get_live_monitor().await,
+            "get_live_traffic" => self.get_live_traffic().await,
             "get_connection_history" => Ok(json!({
                 "items": [],
                 "total": 0,
