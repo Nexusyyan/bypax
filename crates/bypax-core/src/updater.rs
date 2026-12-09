@@ -4495,11 +4495,11 @@ mod tests {
         let create_status = std::process::Command::new("/usr/bin/hdiutil")
             .args(["create", "-volname", "Bypax Test", "-srcfolder"])
             .arg(&src_stage)
-            .args(["-ov", "-format", "UDZO"])
+            .args(["-ov", "-format", "ULMO"])
             .arg(&dmg_path)
             .status()
             .unwrap();
-        assert!(create_status.success(), "hdiutil create failed");
+        assert!(create_status.success(), "hdiutil create (ULMO) failed");
 
         let payload_dir = dir.path().join("payload");
         let extracted = extract_macos_dmg_app(&dmg_path, &payload_dir).unwrap();

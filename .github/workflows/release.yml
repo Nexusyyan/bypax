@@ -425,6 +425,19 @@ jobs:
           cp "$SKILL_SRC" "$APP_DST/Contents/Resources/skills/bypax-agent/SKILL.md"
           cp LICENSE THIRD_PARTY_NOTICES.md "$APP_DST/Contents/Resources/"
 
+          # Verify ThinLTO Mach-O export-trie stripping left only `_main` exported
+          for bin_path in \
+            "$APP_DST/Contents/MacOS/bypax" \
+            "$APP_DST/Contents/MacOS/bypax-cli" \
+            "$APP_DST/Contents/MacOS/bypax-service"; do
+            EXPORTS="$(dyld_info -exports "$bin_path" | awk '/0x[0-9A-Fa-f]+/ {print $2}')"
+            if [ "$EXPORTS" != "_main" ]; then
+              echo "Unexpected Mach-O exports in $bin_path:" >&2
+              printf '%s\n' "$EXPORTS" | head -n 20 >&2
+              exit 1
+            fi
+          done
+
           # Ad-hoc codesign nested executables first, then deep-sign and strictly verify Bypax.app
           codesign --force --sign - "$APP_DST/Contents/MacOS/bypax-cli"
           codesign --force --sign - "$APP_DST/Contents/MacOS/bypax-service"
@@ -443,7 +456,7 @@ jobs:
             -volname "Bypax ${RELEASE_TAG}" \
             -srcfolder release-stage/dmg \
             -ov \
-            -format UDZO \
+            -format ULMO \
             "release-artifacts/${DMG_NAME}"
 
           TAR_NAME="bypax-${RELEASE_TAG}-${ARCH}-macos.app.tar.gz"
