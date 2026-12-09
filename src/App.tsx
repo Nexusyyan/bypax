@@ -1,19 +1,36 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, isWebAuthError } from "./api/client";
 import { BootstrapScreen } from "./components/BootstrapScreen";
 import { ExitIpModal, type ExitIpModalRequest } from "./components/ExitIpModal";
 import { Sidebar } from "./components/Sidebar";
 import { TitleBar } from "./components/TitleBar";
 import { WebAuthModal } from "./components/WebAuthModal";
-import { AppsView } from "./features/apps/AppsView";
-import { ChainsView } from "./features/chains/ChainsView";
-import { CoreView } from "./features/core/CoreView";
-import { DnsView } from "./features/dns/DnsView";
-import { GatewayView } from "./features/gateway/GatewayView";
-import { MonitorView } from "./features/monitor/MonitorView";
 import { NodesView } from "./features/nodes/NodesView";
-import { RoutingView } from "./features/routing/RoutingView";
-import { SettingsView } from "./features/settings/SettingsView";
+
+const AppsView = lazy(() =>
+  import("./features/apps/AppsView").then((m) => ({ default: m.AppsView })),
+);
+const ChainsView = lazy(() =>
+  import("./features/chains/ChainsView").then((m) => ({ default: m.ChainsView })),
+);
+const CoreView = lazy(() =>
+  import("./features/core/CoreView").then((m) => ({ default: m.CoreView })),
+);
+const DnsView = lazy(() =>
+  import("./features/dns/DnsView").then((m) => ({ default: m.DnsView })),
+);
+const GatewayView = lazy(() =>
+  import("./features/gateway/GatewayView").then((m) => ({ default: m.GatewayView })),
+);
+const MonitorView = lazy(() =>
+  import("./features/monitor/MonitorView").then((m) => ({ default: m.MonitorView })),
+);
+const RoutingView = lazy(() =>
+  import("./features/routing/RoutingView").then((m) => ({ default: m.RoutingView })),
+);
+const SettingsView = lazy(() =>
+  import("./features/settings/SettingsView").then((m) => ({ default: m.SettingsView })),
+);
 import {
   detectInitialLocale,
   getDict,
@@ -70,9 +87,9 @@ import type {
   SubscriptionUndoResult,
   ThemeMode,
   ToastMessage,
-  TrafficSample,
   XraySidecarInfo,
 } from "./types";
+import { publishLiveTraffic } from "./utils/liveTrafficStore";
 import { buildTakeoverSummary, resolveActiveRecoveryFault } from "./utils/nodes";
 
 const AUTO_CHECK_INTERVAL_MS = 12 * 60 * 60 * 1000;
@@ -195,13 +212,6 @@ const EMPTY_COMPILED: CompileOutput = {
   synthesizedGroups: [],
   controlSecret: "",
   missingAppRuleTargets: [],
-};
-
-const EMPTY_TRAFFIC: TrafficSample = {
-  upBytesPerSec: 0,
-  downBytesPerSec: 0,
-  memoryBytes: 0,
-  activeConnections: 0,
 };
 
 function readInitialTheme(): ThemeMode {
@@ -327,11 +337,14 @@ export default function App() {
 
   const [connections, setConnections] = useState<ConnectionItem[]>([]);
   const [logs, setLogs] = useState<LogEntry[]>([]);
-  const [traffic, setTraffic] = useState<TrafficSample>(EMPTY_TRAFFIC);
   const [localDirectBytes, setLocalDirectBytes] = useState<number>(0);
   const [localRejectCount, setLocalRejectCount] = useState<number>(0);
-  const [downHistory, setDownHistory] = useState<number[]>(() => Array(40).fill(0));
-  const [upHistory, setUpHistory] = useState<number[]>(() => Array(40).fill(0));
+  const [windowVisible, setWindowVisible] = useState<boolean>(() =>
+    typeof document === "undefined" ? true : !document.hidden,
+  );
+  const windowVisibleRef = useRef<boolean>(windowVisible);
+  windowVisibleRef.current = windowVisible;
+  const syncPendingWhileHiddenRef = useRef<boolean>(false);
 
   const [testingLatency, setTestingLatency] = useState(false);
   const [testingChainId, setTestingChainId] = useState<string | null>(null);
@@ -533,14 +546,41 @@ export default function App() {
     if ((!api.isDesktop() && !api.isWeb()) || webAuthRequired) return;
     let active = true;
     let unlistenSync: (() => void) | undefined;
+    let unlistenVis: (() => void) | undefined;
     let unlistenConflict: (() => void) | undefined;
     let unlistenAppUpdate: (() => void) | undefined;
     let unlistenCoreProg: (() => void) | undefined;
     let unlistenXrayProg: (() => void) | undefined;
 
-    void api.onStateSync(() => void reloadBootstrap()).then((fn) => {
+    const onDocVisibility = () => {
+      const next = !document.hidden;
+      setWindowVisible(next);
+      if (next && syncPendingWhileHiddenRef.current) {
+        syncPendingWhileHiddenRef.current = false;
+        void reloadBootstrap();
+      }
+    };
+    document.addEventListener("visibilitychange", onDocVisibility);
+
+    void api.onStateSync(() => {
+      if (windowVisibleRef.current) {
+        void reloadBootstrap();
+      } else {
+        syncPendingWhileHiddenRef.current = true;
+      }
+    }).then((fn) => {
       if (!active) fn();
       else unlistenSync = fn;
+    });
+    void api.onWindowVisibility((vis) => {
+      setWindowVisible(vis);
+      if (vis && syncPendingWhileHiddenRef.current) {
+        syncPendingWhileHiddenRef.current = false;
+        void reloadBootstrap();
+      }
+    }).then((fn) => {
+      if (!active) fn();
+      else unlistenVis = fn;
     });
     void api
       .onInstanceConflict((ev) => {
@@ -577,7 +617,9 @@ export default function App() {
 
     return () => {
       active = false;
+      document.removeEventListener("visibilitychange", onDocVisibility);
       if (unlistenSync) unlistenSync();
+      if (unlistenVis) unlistenVis();
       if (unlistenConflict) unlistenConflict();
       if (unlistenAppUpdate) unlistenAppUpdate();
       if (unlistenCoreProg) unlistenCoreProg();
@@ -620,32 +662,53 @@ export default function App() {
     };
   }, [webAuthRequired]);
 
-  // Periodic live monitor polling (starts only after initial bootstrap completes)
+  // Release active connection list memory whenever navigating away from Monitor.
   useEffect(() => {
-    if (!bootstrapped || webAuthRequired) return;
+    if (activeTab !== "monitor") {
+      setConnections((prev) => (prev.length === 0 ? prev : []));
+    }
+  }, [activeTab]);
+
+  // Strict visibility-gated live polling:
+  // - Zero polling when hidden to tray / background tab.
+  // - Lightweight `getLiveTraffic` on non-Monitor tabs (publishes to external store with 0 App re-renders).
+  // - Full `getLiveMonitor` ONLY while visible on the Monitor tab.
+  useEffect(() => {
+    if (!bootstrapped || webAuthRequired || !windowVisible) return;
+    let alive = true;
     let tick = 0;
     const poll = async () => {
+      if (!alive || !windowVisibleRef.current) return;
       tick += 1;
       try {
-        const snap = await api.getLiveMonitor();
-        setCoreInfo((prev) =>
-          prev.running === snap.coreRunning ? prev : { ...prev, running: snap.coreRunning },
-        );
-        setConnections(snap.connections);
-        setLogs(snap.logs);
-        setTraffic(snap.traffic);
-        if (snap.appProxyStatus !== undefined && snap.appProxyStatus !== null) {
-          setAppProxyStatus(snap.appProxyStatus);
+        if (activeTab === "monitor") {
+          const snap = await api.getLiveMonitor();
+          if (!alive) return;
+          setCoreInfo((prev) =>
+            prev.running === snap.coreRunning ? prev : { ...prev, running: snap.coreRunning },
+          );
+          setConnections(snap.connections);
+          setLogs(snap.logs);
+          if (snap.appProxyStatus !== undefined && snap.appProxyStatus !== null) {
+            setAppProxyStatus(snap.appProxyStatus);
+          }
+          setLocalDirectBytes(snap.localDirectBytes ?? 0);
+          setLocalRejectCount(snap.localRejectCount ?? 0);
+          if (snap.groupStates) {
+            setGroupStates(snap.groupStates);
+          }
+          publishLiveTraffic(snap.traffic);
+        } else {
+          const snap = await api.getLiveTraffic();
+          if (!alive) return;
+          setCoreInfo((prev) =>
+            prev.running === snap.coreRunning ? prev : { ...prev, running: snap.coreRunning },
+          );
+          publishLiveTraffic(snap.traffic);
         }
-        setLocalDirectBytes(snap.localDirectBytes ?? 0);
-        setLocalRejectCount(snap.localRejectCount ?? 0);
-        if (snap.groupStates) {
-          setGroupStates(snap.groupStates);
-        }
-        setDownHistory((prev) => [...prev.slice(1), snap.traffic.downBytesPerSec]);
-        setUpHistory((prev) => [...prev.slice(1), snap.traffic.upBytesPerSec]);
         if (runtimeKind === "router" && tick % 2 === 1) {
           const gw = await api.getGatewayStatus();
+          if (!alive) return;
           setGatewayStatus(gw);
           if (gw.groupStates) {
             setGroupStates(gw.groupStates);
@@ -659,8 +722,11 @@ export default function App() {
     };
     void poll();
     const timer = window.setInterval(() => void poll(), 2000);
-    return () => window.clearInterval(timer);
-  }, [bootstrapped, runtimeKind, webAuthRequired]);
+    return () => {
+      alive = false;
+      window.clearInterval(timer);
+    };
+  }, [activeTab, bootstrapped, runtimeKind, webAuthRequired, windowVisible]);
 
   const mainGroup = useMemo(() => {
     const id = settings.mainNodeId;
@@ -2196,7 +2262,6 @@ export default function App() {
         takeoverSummary={routerSummary}
         authPromptTarget={authPromptTarget}
         authBusyLabel={authBusyLabel}
-        traffic={traffic}
         appUpdateReport={appUpdateReport}
         appUpdateState={appUpdateState}
         onSelectMode={(m) => void handleSelectMode(m)}
@@ -2243,7 +2308,6 @@ export default function App() {
           enabledAppCount={enabledAppCount}
           hasRecoveryFault={hasRecoveryFault}
           activeRuleCount={rules.filter((r) => r.enabled).length}
-          connectionCount={connections.length}
           dnsFakeIp={settings.dnsFakeIp}
           hasAppUpdate={
             Boolean(appUpdateReport?.updateAvailable) ||
@@ -2264,6 +2328,7 @@ export default function App() {
 
         {/* Mandatory 1px hairline border separating L-chrome (#0B1120/#F6F7F9) from inset canvas (#0D1117/#FFFFFF) */}
         <main className="flex min-w-0 flex-1 flex-col overflow-hidden rounded-tl-[14px] border-t border-l border-[var(--border-hairline)] bg-[var(--bg-canvas)]">
+          <Suspense fallback={<div className="flex-1 bg-[var(--bg-canvas)]" />}>
           {activeTab === "gateway" && (
             <GatewayView
               dict={dict}
@@ -2484,11 +2549,9 @@ export default function App() {
               extraPorts={extraPorts}
               connections={connections}
               logs={logs}
-              traffic={traffic}
               localDirectBytes={localDirectBytes}
               localRejectCount={localRejectCount}
-              downHistory={downHistory}
-              upHistory={upHistory}
+              windowVisible={windowVisible}
               onStartCore={() => void handleToggleProxyPower()}
               onFetchHistory={handleFetchHistory}
               onFetchPlatforms={handleFetchPlatforms}
@@ -2579,6 +2642,7 @@ export default function App() {
               onOpenExternalUrl={handleOpenExternalUrl}
             />
           )}
+          </Suspense>
         </main>
       </div>
 

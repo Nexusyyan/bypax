@@ -1019,6 +1019,37 @@ export interface LiveMonitorPayload {
   groupStates?: LiveGroupStatus[];
 }
 
+export interface LiveTrafficPayload {
+  coreRunning: boolean;
+  traffic: TrafficSample;
+}
+
+export interface TrayMainTargetDto {
+  kind: "node" | "chain" | "group" | string;
+  label: string;
+  region?: string | null;
+  protocol?: Protocol | null;
+  hops?: number | null;
+  delayMs?: number | null;
+}
+
+export interface TraySnapshotPayload {
+  locale: string;
+  theme: string;
+  coreInstalled: boolean;
+  coreRunning: boolean;
+  routeMode: RouteMode;
+  systemProxyEnabled: boolean;
+  mixedPort: number;
+  captureMode: CaptureMode;
+  enabledAppCount: number;
+  mainTarget?: TrayMainTargetDto | null;
+  serviceStatus: PrivilegedServiceStatus;
+  driverStatus: DriverProbeDto;
+  appProxyStatus?: AppProxyStatusDto | null;
+  traffic: TrafficSample;
+}
+
 export interface ImportSummary {
   nodes: NodeIR[];
   skipped: number;

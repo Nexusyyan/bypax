@@ -23,8 +23,8 @@ import type {
   PlatformTrafficPayload,
   ProxyChain,
   SimpleRoutingRule,
-  TrafficSample,
 } from "../../types";
+import { useLiveTrafficSnapshot } from "../../utils/liveTrafficStore";
 import {
   formatBytes,
   formatConnectionExit,
@@ -51,11 +51,9 @@ interface MonitorViewProps {
   extraPorts: InboundPort[];
   connections: ConnectionItem[];
   logs: LogEntry[];
-  traffic: TrafficSample;
   localDirectBytes: number;
   localRejectCount: number;
-  downHistory: number[];
-  upHistory: number[];
+  windowVisible?: boolean;
   onStartCore: () => void;
   onFetchHistory: (
     query: string,
@@ -108,11 +106,9 @@ export function MonitorView({
   extraPorts,
   connections,
   logs,
-  traffic,
   localDirectBytes,
   localRejectCount,
-  downHistory,
-  upHistory,
+  windowVisible = true,
   onStartCore,
   onFetchHistory,
   onFetchPlatforms,
@@ -125,6 +121,7 @@ export function MonitorView({
   requestedSubTabNonce,
 }: MonitorViewProps) {
   const [subTab, setSubTab] = useState<SubTab>(requestedSubTab ?? "conns");
+  const { traffic, downHistory, upHistory } = useLiveTrafficSnapshot();
 
   useEffect(() => {
     if (requestedSubTab) {
@@ -193,7 +190,7 @@ export function MonitorView({
   }, [subTab, sourceFilter, activeSort, historySort, query, logFilter, platformRange, pageSize]);
 
   useEffect(() => {
-    if (subTab !== "history") return;
+    if (subTab !== "history" || !windowVisible) return;
     let alive = true;
     const load = async () => {
       const data = await onFetchHistory(query, page, pageSize, historySort);
@@ -205,10 +202,10 @@ export function MonitorView({
       alive = false;
       window.clearInterval(timer);
     };
-  }, [subTab, query, page, pageSize, historySort, onFetchHistory]);
+  }, [subTab, windowVisible, query, page, pageSize, historySort, onFetchHistory]);
 
   useEffect(() => {
-    if (subTab !== "platforms") return;
+    if (subTab !== "platforms" || !windowVisible) return;
     let alive = true;
     const load = async () => {
       const data = await onFetchPlatforms(platformRange);
@@ -220,20 +217,26 @@ export function MonitorView({
       alive = false;
       window.clearInterval(timer);
     };
-  }, [subTab, platformRange, onFetchPlatforms]);
+  }, [subTab, windowVisible, platformRange, onFetchPlatforms]);
 
-  // Throughput sparkline canvas (100% CSS-token-driven, zero hardcoded hexes)
+  // Throughput sparkline canvas (100% CSS-token-driven, zero hardcoded hexes;
+  // avoids resetting canvas.width/height when unchanged to prevent IOSurface churn).
   useEffect(() => {
+    if (!windowVisible) return;
     const canvas = canvasRef.current;
     if (!canvas || canvas.offsetWidth === 0) return;
     const dpr = window.devicePixelRatio || 1;
     const w = canvas.offsetWidth;
     const h = 58;
-    canvas.width = w * dpr;
-    canvas.height = h * dpr;
+    const targetW = Math.round(w * dpr);
+    const targetH = Math.round(h * dpr);
+    if (canvas.width !== targetW || canvas.height !== targetH) {
+      canvas.width = targetW;
+      canvas.height = targetH;
+    }
     const ctx = canvas.getContext("2d");
     if (!ctx) return;
-    ctx.scale(dpr, dpr);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, w, h);
 
     const cs = getComputedStyle(document.documentElement);
@@ -267,7 +270,7 @@ export function MonitorView({
 
     drawSeries(downHistory, downColor, 0.12);
     drawSeries(upHistory, upColor, 0);
-  }, [downHistory, upHistory]);
+  }, [downHistory, upHistory, windowVisible]);
 
   const sourceLabel = (kind: "sys_proxy" | "app_proxy" | "tun" | "dedicated_port") => {
     if (kind === "app_proxy") return dict.monitor.sourceAppProxy;

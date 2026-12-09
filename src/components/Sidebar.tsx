@@ -21,6 +21,7 @@ import type {
   ProxyChain,
   RuntimeKind,
 } from "../types";
+import { useActiveConnectionCount } from "../utils/liveTrafficStore";
 import { delayColorVar, formatLatency, PROTO_BADGES } from "../utils/nodes";
 import { NodeLabel } from "./RegionFlag";
 import { SignalBars } from "./SignalBars";
@@ -37,7 +38,6 @@ interface SidebarProps {
   enabledAppCount: number;
   hasRecoveryFault: boolean;
   activeRuleCount: number;
-  connectionCount: number;
   dnsFakeIp: boolean;
   hasAppUpdate: boolean;
   mainNode: NodeIR | null;
@@ -62,11 +62,21 @@ function computeSidebarMode(): SidebarMode {
   return "rail";
 }
 
+function LiveConnectionCountBadge() {
+  const count = useActiveConnectionCount();
+  return (
+    <span className="font-mono text-[11px] num-tabular text-[var(--text-secondary)]">
+      {count}
+    </span>
+  );
+}
+
 interface NavItemDef {
   id: NavTab;
   label: string;
   icon: typeof Server;
   badge?: string;
+  liveConnectionBadge?: boolean;
   dotColor?: string;
 }
 
@@ -82,7 +92,6 @@ export function Sidebar({
   enabledAppCount,
   hasRecoveryFault,
   activeRuleCount,
-  connectionCount,
   dnsFakeIp,
   hasAppUpdate,
   mainNode,
@@ -161,7 +170,7 @@ export function Sidebar({
         id: "monitor",
         label: dict.nav.monitor,
         icon: Activity,
-        badge: String(connectionCount),
+        liveConnectionBadge: true,
       },
     ],
     [
@@ -257,22 +266,29 @@ export function Sidebar({
                     {!isRail && <span className="truncate">{item.label}</span>}
                   </span>
 
-                  {!isRail && (item.badge !== undefined || item.dotColor !== undefined) && (
-                    <span className="flex shrink-0 items-center gap-1.5">
-                      {item.dotColor && (
-                        <span
-                          aria-hidden="true"
-                          className="h-1.5 w-1.5 rounded-full"
-                          style={{ backgroundColor: item.dotColor }}
-                        />
-                      )}
-                      {item.badge !== undefined && (
-                        <span className="font-mono text-[11px] num-tabular text-[var(--text-secondary)]">
-                          {item.badge}
-                        </span>
-                      )}
-                    </span>
-                  )}
+                  {!isRail &&
+                    (item.badge !== undefined ||
+                      item.liveConnectionBadge ||
+                      item.dotColor !== undefined) && (
+                      <span className="flex shrink-0 items-center gap-1.5">
+                        {item.dotColor && (
+                          <span
+                            aria-hidden="true"
+                            className="h-1.5 w-1.5 rounded-full"
+                            style={{ backgroundColor: item.dotColor }}
+                          />
+                        )}
+                        {item.liveConnectionBadge ? (
+                          <LiveConnectionCountBadge />
+                        ) : (
+                          item.badge !== undefined && (
+                            <span className="font-mono text-[11px] num-tabular text-[var(--text-secondary)]">
+                              {item.badge}
+                            </span>
+                          )
+                        )}
+                      </span>
+                    )}
 
                   {isRail && item.dotColor && (
                     <span

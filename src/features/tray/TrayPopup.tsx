@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   AppWindow,
@@ -8,6 +8,7 @@ import {
   ChevronRight,
   Copy,
   ExternalLink,
+  Layers,
   Power,
   ShieldCheck,
   Waypoints,
@@ -24,19 +25,15 @@ import {
   THEME_STORAGE_KEY,
 } from "../../i18n";
 import type {
-  AppProxyRule,
   AppProxyStatusDto,
-  AppSettings,
   CaptureMode,
-  CoreInfo,
   DriverProbeDto,
   Locale,
-  NodeIR,
   PrivilegedServiceStatus,
-  ProxyChain,
   RouteMode,
   ThemeMode,
   TrafficSample,
+  TrayMainTargetDto,
 } from "../../types";
 import {
   buildTakeoverSummary,
@@ -60,11 +57,13 @@ function applyTrayTheme(theme: ThemeMode) {
 
 export function TrayPopup() {
   const [locale, setLocale] = useState<Locale>(detectInitialLocale);
-  const [coreInfo, setCoreInfo] = useState<CoreInfo | null>(null);
-  const [settings, setSettings] = useState<AppSettings | null>(null);
-  const [nodes, setNodes] = useState<NodeIR[]>([]);
-  const [chains, setChains] = useState<ProxyChain[]>([]);
-  const [appRules, setAppRules] = useState<AppProxyRule[]>([]);
+  const [coreInstalled, setCoreInstalled] = useState(false);
+  const [coreRunning, setCoreRunning] = useState(false);
+  const [routeMode, setRouteMode] = useState<RouteMode>("rule");
+  const [sysProxy, setSysProxy] = useState(false);
+  const [mixedPort, setMixedPort] = useState(10808);
+  const [enabledAppCount, setEnabledAppCount] = useState(0);
+  const [mainTarget, setMainTarget] = useState<TrayMainTargetDto | null>(null);
   const [captureMode, setCaptureMode] = useState<CaptureMode>("off");
   const [serviceStatus, setServiceStatus] = useState<PrivilegedServiceStatus | null>(null);
   const [driverStatus, setDriverStatus] = useState<DriverProbeDto | null>(null);
@@ -81,33 +80,36 @@ export function TrayPopup() {
   const [busy, setBusy] = useState(false);
   const [copied, setCopied] = useState(false);
   const [loaded, setLoaded] = useState(false);
+  const [windowVisible, setWindowVisible] = useState<boolean>(() =>
+    typeof document === "undefined" ? true : !document.hidden,
+  );
+  const visibleRef = useRef<boolean>(windowVisible);
+  visibleRef.current = windowVisible;
+  const staleWhileHiddenRef = useRef<boolean>(false);
 
   const dict = useMemo(() => getDict(locale), [locale]);
 
   const refreshAll = useCallback(async () => {
     try {
-      const data = await api.getBootstrapState();
-      setCoreInfo(data.coreInfo);
-      setSettings(data.settings);
-      setNodes(data.nodes);
-      setChains(data.chains ?? []);
-      setAppRules(data.appRules ?? []);
-      setCaptureMode(
-        data.captureMode ??
-          (data.settings.tunEnabled
-            ? "tun"
-            : data.settings.appProxyEnabled
-              ? "apps"
-              : "off"),
-      );
+      const data = await api.getTraySnapshot();
+      setCoreInstalled(data.coreInstalled);
+      setCoreRunning(data.coreRunning);
+      setRouteMode(data.routeMode);
+      setSysProxy(data.systemProxyEnabled);
+      setMixedPort(data.mixedPort);
+      setEnabledAppCount(data.enabledAppCount);
+      setMainTarget(data.mainTarget ?? null);
+      setCaptureMode(data.captureMode);
       setServiceStatus(data.serviceStatus ?? null);
       setDriverStatus(data.driverStatus ?? null);
       setAppProxyStatus(data.appProxyStatus ?? null);
+      setTraffic(data.traffic);
       if (api.isDesktop()) {
-        const nextLoc: Locale = data.settings.locale === "en" ? "en" : "zh-CN";
+        const nextLoc: Locale = data.locale === "en" ? "en" : "zh-CN";
         setLocale(nextLoc);
-        applyTrayTheme((data.settings.theme as ThemeMode) || "system");
+        applyTrayTheme((data.theme as ThemeMode) || "system");
       }
+      staleWhileHiddenRef.current = false;
       setLoaded(true);
     } catch {
       // ignore transient startup read
@@ -146,57 +148,88 @@ export function TrayPopup() {
     };
     window.addEventListener("storage", onStorage);
 
-    let unlisten: (() => void) | undefined;
-    void api.onStateSync(() => void refreshAll()).then((fn) => {
-      unlisten = fn;
-    });
-
-    const loadTraffic = async () => {
-      try {
-        const snap = await api.getLiveMonitor();
-        setTraffic(snap.traffic);
-        setCoreInfo((prev) => (prev ? { ...prev, running: snap.coreRunning } : prev));
-      } catch {
-        // ignore
+    const onDocVisibility = () => {
+      const next = !document.hidden;
+      setWindowVisible(next);
+      if (next && staleWhileHiddenRef.current) {
+        void refreshAll();
       }
     };
-    void loadTraffic();
-    const timer = window.setInterval(() => void loadTraffic(), 1500);
+    document.addEventListener("visibilitychange", onDocVisibility);
+
+    let active = true;
+    let unlistenSync: (() => void) | undefined;
+    let unlistenOpened: (() => void) | undefined;
+    let unlistenVis: (() => void) | undefined;
+
+    void api.onStateSync(() => {
+      if (visibleRef.current) {
+        void refreshAll();
+      } else {
+        staleWhileHiddenRef.current = true;
+      }
+    }).then((fn) => {
+      if (!active) fn();
+      else unlistenSync = fn;
+    });
+
+    void api.onTrayOpened(() => {
+      setWindowVisible(true);
+      void refreshAll();
+    }).then((fn) => {
+      if (!active) fn();
+      else unlistenOpened = fn;
+    });
+
+    void api.onWindowVisibility((vis) => {
+      setWindowVisible(vis);
+      if (vis && staleWhileHiddenRef.current) {
+        void refreshAll();
+      }
+    }).then((fn) => {
+      if (!active) fn();
+      else unlistenVis = fn;
+    });
 
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") void api.hideTrayPopup();
     };
     window.addEventListener("keydown", onKey);
     return () => {
-      if (unlisten) unlisten();
-      window.clearInterval(timer);
+      active = false;
+      if (unlistenSync) unlistenSync();
+      if (unlistenOpened) unlistenOpened();
+      if (unlistenVis) unlistenVis();
+      document.removeEventListener("visibilitychange", onDocVisibility);
       window.removeEventListener("keydown", onKey);
       window.removeEventListener("storage", onStorage);
     };
   }, [refreshAll]);
 
-  const mainChain = useMemo(() => {
-    const id = settings?.mainNodeId;
-    if (!id || !id.startsWith("chain:")) return null;
-    return chains.find((c) => c.id === id.slice("chain:".length)) ?? null;
-  }, [chains, settings]);
+  // Strict zero-idle-polling gate: poll lightweight traffic ONLY while the tray popover is visible.
+  useEffect(() => {
+    if (!windowVisible || !loaded) return;
+    let alive = true;
+    const loadTraffic = async () => {
+      if (!alive || !visibleRef.current) return;
+      try {
+        const snap = await api.getLiveTraffic();
+        if (!alive) return;
+        setTraffic(snap.traffic);
+        setCoreRunning(snap.coreRunning);
+      } catch {
+        // ignore
+      }
+    };
+    const timer = window.setInterval(() => void loadTraffic(), 2000);
+    return () => {
+      alive = false;
+      window.clearInterval(timer);
+    };
+  }, [windowVisible, loaded]);
 
-  const mainNode = useMemo(() => {
-    if (mainChain) return null;
-    if (!settings) return nodes[0] ?? null;
-    return nodes.find((n) => n.id === settings.mainNodeId) ?? nodes[0] ?? null;
-  }, [mainChain, nodes, settings]);
-
-  const running = coreInfo?.running ?? false;
-  const routeMode: RouteMode = settings?.routeMode ?? "rule";
-  const sysProxy = settings?.systemProxyEnabled ?? false;
-  const mixedPort = settings?.mixedPort ?? 10808;
-  const enabledAppCount = appRules.filter((r) => r.enabled).length;
-  const delay = mainChain
-    ? mainChain.realDelayMs ?? null
-    : mainNode
-      ? mainNode.realDelayMs ?? null
-      : null;
+  const running = coreRunning;
+  const delay = mainTarget?.delayMs ?? null;
 
   const activeFaultKind = useMemo(
     () =>
@@ -237,29 +270,20 @@ export function TrayPopup() {
   );
 
   const handleToggleProxyPower = async () => {
-    if (busy || !coreInfo?.installed) return;
+    if (busy || !coreInstalled) return;
     setBusy(true);
     setCaptureErr(null);
     try {
       if (running) {
         const info = await api.disconnectProxy();
-        setCoreInfo(info);
+        setCoreRunning(info.running);
         setCaptureMode("off");
-        setSettings((prev) =>
-          prev
-            ? {
-                ...prev,
-                systemProxyEnabled: false,
-                appProxyEnabled: false,
-                tunEnabled: false,
-              }
-            : prev,
-        );
+        setSysProxy(false);
         await refreshAll();
       } else {
         const res = await api.connectProxy();
-        setCoreInfo(res.coreInfo);
-        setSettings(res.settings);
+        setCoreRunning(res.coreInfo.running);
+        setSysProxy(res.settings.systemProxyEnabled);
         setCaptureMode(res.captureMode);
         if (res.needsAuthFor) {
           await api.showMainWindow();
@@ -276,7 +300,7 @@ export function TrayPopup() {
   };
 
   const handleMode = async (m: RouteMode) => {
-    setSettings((prev) => (prev ? { ...prev, routeMode: m } : prev));
+    setRouteMode(m);
     try {
       await api.setRouteMode(m);
     } catch {
@@ -289,8 +313,8 @@ export function TrayPopup() {
     setCaptureErr(null);
     try {
       const info = await api.toggleSystemProxy(next);
-      setCoreInfo(info);
-      setSettings((prev) => (prev ? { ...prev, systemProxyEnabled: next } : prev));
+      setCoreRunning(info.running);
+      setSysProxy(next);
     } catch (err) {
       const msg = String(err);
       if (msg.includes("NO_NODES_CONFIGURED")) {
@@ -314,19 +338,11 @@ export function TrayPopup() {
     try {
       const res = await api.setCaptureMode(next);
       setCaptureMode(res.captureMode);
-      setCoreInfo(res.coreInfo);
+      setCoreRunning(res.coreInfo.running);
       setServiceStatus(res.serviceStatus);
-      setSettings((prev) =>
-        prev
-          ? {
-              ...prev,
-              appProxyEnabled: res.captureMode === "apps",
-              tunEnabled: res.captureMode === "tun",
-              systemProxyEnabled:
-                res.captureMode === "tun" ? false : prev.systemProxyEnabled,
-            }
-          : prev,
-      );
+      if (res.captureMode === "tun") {
+        setSysProxy(false);
+      }
     } catch (err) {
       setCaptureErr(String(err));
     } finally {
@@ -409,7 +425,7 @@ export function TrayPopup() {
 
           <button
             type="button"
-            disabled={busy || !coreInfo?.installed}
+            disabled={busy || !coreInstalled}
             onClick={() => void handleToggleProxyPower()}
             className={`${
               running ? "ui-btn-secondary" : "ui-btn-primary"
@@ -432,23 +448,31 @@ export function TrayPopup() {
           <div className="flex items-center justify-between gap-2">
             <div
               className="min-w-0 flex-1 text-[12.5px] font-medium text-[var(--text-primary)]"
-              title={mainChain ? mainChain.name : mainNode ? mainNode.remark : dict.tray.noNode}
+              title={mainTarget ? mainTarget.label : dict.tray.noNode}
             >
-              {mainChain ? (
+              {mainTarget?.kind === "chain" ? (
                 <span className="flex min-w-0 items-center gap-1.5">
                   <Waypoints
                     className="h-3.5 w-3.5 shrink-0 text-[var(--accent-focus)]"
                     strokeWidth={1.6}
                   />
-                  <span className="truncate">{mainChain.name}</span>
+                  <span className="truncate">{mainTarget.label}</span>
                 </span>
-              ) : mainNode ? (
-                <NodeLabel remark={mainNode.remark} region={mainNode.region} size="sm" />
+              ) : mainTarget?.kind === "group" ? (
+                <span className="flex min-w-0 items-center gap-1.5">
+                  <Layers
+                    className="h-3.5 w-3.5 shrink-0 text-[var(--accent-focus)]"
+                    strokeWidth={1.6}
+                  />
+                  <span className="truncate">{mainTarget.label}</span>
+                </span>
+              ) : mainTarget ? (
+                <NodeLabel remark={mainTarget.label} region={mainTarget.region} size="sm" />
               ) : (
                 <span className="text-[var(--text-secondary)]">{dict.tray.noNode}</span>
               )}
             </div>
-            {(mainChain || mainNode) && (
+            {mainTarget && (
               <span className="inline-flex shrink-0 items-center gap-1.5">
                 <SignalBars ms={delay} />
                 <span
@@ -474,13 +498,15 @@ export function TrayPopup() {
               <ArrowUp className="h-3 w-3 text-[var(--text-secondary)]" strokeWidth={1.6} />
               {formatSpeed(traffic.upBytesPerSec)}
             </span>
-            {(mainChain || mainNode) && (
+            {mainTarget && (
               <span className="rounded-[5px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 py-0.5 text-[11.5px] text-[var(--text-secondary)]">
-                {mainChain
-                  ? `${mainChain.hops.length}H`
-                  : mainNode
-                    ? PROTO_BADGES[mainNode.protocol]
-                    : ""}
+                {mainTarget.kind === "chain"
+                  ? `${mainTarget.hops ?? 0}H`
+                  : mainTarget.kind === "group"
+                    ? "GRP"
+                    : mainTarget.protocol
+                      ? PROTO_BADGES[mainTarget.protocol]
+                      : ""}
               </span>
             )}
           </div>

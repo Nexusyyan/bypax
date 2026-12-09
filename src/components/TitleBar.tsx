@@ -37,8 +37,10 @@ import type {
   RouteMode,
   RuntimeKind,
   ThemeMode,
-  TrafficSample,
 } from "../types";
+import {
+  useLiveTraffic,
+} from "../utils/liveTrafficStore";
 import { formatSpeed } from "../utils/nodes";
 import { AuthPopover } from "./AuthPopover";
 import { BrandLogo } from "./BrandLogo";
@@ -65,7 +67,6 @@ interface TitleBarProps {
   takeoverOpenNonce?: number;
   authPromptTarget: CaptureMode | null;
   authBusyLabel: string | null;
-  traffic: TrafficSample;
   appUpdateReport: AppUpdateCheckReport | null;
   appUpdateState: AppUpdateState;
   onSelectMode: (mode: RouteMode) => void;
@@ -98,6 +99,41 @@ function computeTier(): WidthTier {
   return "compact";
 }
 
+function ThroughputReadout({
+  downloadLabel,
+  uploadLabel,
+}: {
+  downloadLabel: string;
+  uploadLabel: string;
+}) {
+  const traffic = useLiveTraffic();
+  return (
+    <div className="mr-2 hidden items-center gap-2 whitespace-nowrap font-mono text-[11.5px] num-tabular text-[var(--text-secondary)] sm:flex">
+      <span
+        className="inline-flex w-[84px] shrink-0 items-center justify-end gap-0.5"
+        title={downloadLabel}
+      >
+        <ArrowDown
+          className="h-3 w-3 shrink-0"
+          style={{ color: "var(--success-text)" }}
+          strokeWidth={1.6}
+        />
+        <span className="truncate">{formatSpeed(traffic.downBytesPerSec)}</span>
+      </span>
+      <span
+        className="inline-flex w-[84px] shrink-0 items-center justify-end gap-0.5"
+        title={uploadLabel}
+      >
+        <ArrowUp
+          className="h-3 w-3 shrink-0 text-[var(--text-secondary)]"
+          strokeWidth={1.6}
+        />
+        <span className="truncate">{formatSpeed(traffic.upBytesPerSec)}</span>
+      </span>
+    </div>
+  );
+}
+
 export function TitleBar({
   dict,
   platform,
@@ -119,7 +155,6 @@ export function TitleBar({
   takeoverOpenNonce = 0,
   authPromptTarget,
   authBusyLabel,
-  traffic,
   appUpdateReport,
   appUpdateState,
   onSelectMode,
@@ -675,29 +710,10 @@ export function TitleBar({
 
       {/* Right: Throughput (Fixed-Width Tabular Slots) + Locale/Theme (or merged Appearance) + Web Logout + Native Window Controls */}
       <div className="flex shrink-0 items-center gap-0.5 min-[1160px]:justify-self-end">
-        <div className="mr-2 hidden items-center gap-2 whitespace-nowrap font-mono text-[11.5px] num-tabular text-[var(--text-secondary)] sm:flex">
-          <span
-            className="inline-flex w-[84px] shrink-0 items-center justify-end gap-0.5"
-            title={dict.monitor.downloadShort}
-          >
-            <ArrowDown
-              className="h-3 w-3 shrink-0"
-              style={{ color: "var(--success-text)" }}
-              strokeWidth={1.6}
-            />
-            <span className="truncate">{formatSpeed(traffic.downBytesPerSec)}</span>
-          </span>
-          <span
-            className="inline-flex w-[84px] shrink-0 items-center justify-end gap-0.5"
-            title={dict.monitor.uploadShort}
-          >
-            <ArrowUp
-              className="h-3 w-3 shrink-0 text-[var(--text-secondary)]"
-              strokeWidth={1.6}
-            />
-            <span className="truncate">{formatSpeed(traffic.upBytesPerSec)}</span>
-          </span>
-        </div>
+        <ThroughputReadout
+          downloadLabel={dict.monitor.downloadShort}
+          uploadLabel={dict.monitor.uploadShort}
+        />
 
         {tier === "wide" ? (
           <>

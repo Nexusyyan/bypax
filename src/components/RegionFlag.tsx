@@ -1,8 +1,91 @@
-import type { ComponentType, SVGProps } from "react";
-import * as Flags from "country-flag-icons/react/3x2";
+import { useEffect, useState } from "react";
+import AE from "country-flag-icons/string/3x2/AE";
+import AR from "country-flag-icons/string/3x2/AR";
+import AU from "country-flag-icons/string/3x2/AU";
+import BR from "country-flag-icons/string/3x2/BR";
+import CA from "country-flag-icons/string/3x2/CA";
+import CH from "country-flag-icons/string/3x2/CH";
+import CN from "country-flag-icons/string/3x2/CN";
+import DE from "country-flag-icons/string/3x2/DE";
+import ES from "country-flag-icons/string/3x2/ES";
+import FR from "country-flag-icons/string/3x2/FR";
+import GB from "country-flag-icons/string/3x2/GB";
+import HK from "country-flag-icons/string/3x2/HK";
+import ID from "country-flag-icons/string/3x2/ID";
+import IN from "country-flag-icons/string/3x2/IN";
+import IT from "country-flag-icons/string/3x2/IT";
+import JP from "country-flag-icons/string/3x2/JP";
+import KR from "country-flag-icons/string/3x2/KR";
+import MY from "country-flag-icons/string/3x2/MY";
+import NL from "country-flag-icons/string/3x2/NL";
+import PH from "country-flag-icons/string/3x2/PH";
+import PL from "country-flag-icons/string/3x2/PL";
+import RU from "country-flag-icons/string/3x2/RU";
+import SE from "country-flag-icons/string/3x2/SE";
+import SG from "country-flag-icons/string/3x2/SG";
+import TH from "country-flag-icons/string/3x2/TH";
+import TR from "country-flag-icons/string/3x2/TR";
+import TW from "country-flag-icons/string/3x2/TW";
+import US from "country-flag-icons/string/3x2/US";
+import VN from "country-flag-icons/string/3x2/VN";
 
-type FlagComponent = ComponentType<SVGProps<SVGSVGElement>>;
-const FLAG_MAP = Flags as unknown as Record<string, FlagComponent | undefined>;
+// Eagerly bundle only ~29 standalone SVG strings (~25 KB total) so initial JS stays lean
+// and each flag renders as a single <img> node instead of dozens of inline SVG paths.
+const COMMON_SVG_STRINGS: Record<string, string> = {
+  AE,
+  AR,
+  AU,
+  BR,
+  CA,
+  CH,
+  CN,
+  DE,
+  ES,
+  FR,
+  GB,
+  HK,
+  ID,
+  IN,
+  IT,
+  JP,
+  KR,
+  MY,
+  NL,
+  PH,
+  PL,
+  RU,
+  SE,
+  SG,
+  TH,
+  TR,
+  TW,
+  US,
+  VN,
+};
+
+const DATA_URL_CACHE = new Map<string, string>();
+
+function svgToDataUrl(code: string, svg: string): string {
+  const cached = DATA_URL_CACHE.get(code);
+  if (cached) return cached;
+  const encoded = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
+  DATA_URL_CACHE.set(code, encoded);
+  return encoded;
+}
+
+let extendedSvgMap: Record<string, string | undefined> | null = null;
+let extendedSvgPromise: Promise<Record<string, string | undefined>> | null = null;
+
+function loadExtendedFlags(): Promise<Record<string, string | undefined>> {
+  if (extendedSvgMap) return Promise.resolve(extendedSvgMap);
+  if (!extendedSvgPromise) {
+    extendedSvgPromise = import("country-flag-icons/string/3x2").then((mod) => {
+      extendedSvgMap = mod as unknown as Record<string, string | undefined>;
+      return extendedSvgMap;
+    });
+  }
+  return extendedSvgPromise;
+}
 
 const REGIONAL_INDICATOR_RE = /[\u{1F1E6}-\u{1F1FF}]{2}/gu;
 
@@ -57,6 +140,32 @@ interface RegionFlagProps {
 
 export function RegionFlag({ code, size = "md", className = "" }: RegionFlagProps) {
   const iso = normalizeIsoCode(code);
+  const commonSvg = iso ? COMMON_SVG_STRINGS[iso] : undefined;
+  const cachedExtended = iso && !commonSvg ? extendedSvgMap?.[iso] : undefined;
+  const [lazySvg, setLazySvg] = useState<string | undefined>(() => cachedExtended);
+
+  useEffect(() => {
+    if (!iso || commonSvg) {
+      setLazySvg(undefined);
+      return;
+    }
+    if (extendedSvgMap) {
+      setLazySvg(extendedSvgMap[iso]);
+      return;
+    }
+    let alive = true;
+    void loadExtendedFlags()
+      .then((map) => {
+        if (alive) {
+          setLazySvg(map[iso]);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, [iso, commonSvg]);
+
   if (!iso) return null;
 
   const sizeClass =
@@ -66,14 +175,19 @@ export function RegionFlag({ code, size = "md", className = "" }: RegionFlagProp
         ? "h-[11px] w-[16px]"
         : "h-[12px] w-[18px]";
 
-  const FlagSvg = FLAG_MAP[iso];
-  if (FlagSvg) {
+  const rawSvg = commonSvg ?? lazySvg;
+  if (rawSvg) {
     return (
       <span
         aria-hidden="true"
         className={`inline-flex shrink-0 items-center justify-center overflow-hidden rounded-[2px] border border-[var(--border-hairline)] bg-[var(--bg-subtle)] ${sizeClass} ${className}`}
       >
-        <FlagSvg className="h-full w-full object-cover" />
+        <img
+          src={svgToDataUrl(iso, rawSvg)}
+          alt=""
+          draggable={false}
+          className="h-full w-full object-cover"
+        />
       </span>
     );
   }

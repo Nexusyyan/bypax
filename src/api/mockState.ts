@@ -40,6 +40,7 @@ import type {
   LatencyResult,
   LiveGroupStatus,
   LiveMonitorPayload,
+  LiveTrafficPayload,
   LogEntry,
   MissingAppTargetWarning,
   NodeIR,
@@ -58,6 +59,8 @@ import type {
   RouteTestResult,
   RulePresetSpec,
   RuleSetStatus,
+  TrayMainTargetDto,
+  TraySnapshotPayload,
   RuntimeKind,
   SelectNodeResult,
   ServiceActionKind,
@@ -3649,6 +3652,74 @@ export const mockBackend = {
     store.serviceStatus.error = null;
     store.serviceStatus.errorKind = null;
     return { ...store.driverStatus };
+  },
+
+  getLiveTraffic(): LiveTrafficPayload {
+    ensureInit();
+    return {
+      coreRunning: store.coreInfo.running,
+      traffic: {
+        upBytesPerSec: store.coreInfo.running ? 86_400 : 0,
+        downBytesPerSec: store.coreInfo.running ? 1_280_000 : 0,
+        memoryBytes: store.coreInfo.running ? 38_400_000 : 0,
+        activeConnections: store.connections.length,
+      },
+    };
+  },
+
+  getTraySnapshot(): TraySnapshotPayload {
+    ensureInit();
+    const s = store.settings;
+    let mainTarget: TrayMainTargetDto | null = null;
+    const id = s.mainNodeId;
+    if (id && id.startsWith("group:")) {
+      const g = store.groups.find((x) => x.id === id.slice("group:".length));
+      if (g) {
+        mainTarget = { kind: "group", label: g.name, region: g.region ?? null };
+      }
+    } else if (id && id.startsWith("chain:")) {
+      const c = store.chains.find((x) => x.id === id.slice("chain:".length));
+      if (c) {
+        mainTarget = {
+          kind: "chain",
+          label: c.name,
+          hops: c.hops.length,
+          delayMs: c.realDelayMs ?? null,
+        };
+      }
+    } else {
+      const n = store.nodes.find((x) => x.id === id) ?? store.nodes[0];
+      if (n) {
+        mainTarget = {
+          kind: "node",
+          label: n.remark,
+          region: n.region,
+          protocol: n.protocol,
+          delayMs: n.realDelayMs ?? null,
+        };
+      }
+    }
+    const captureMode: CaptureMode = s.tunEnabled
+      ? "tun"
+      : s.appProxyEnabled
+        ? "apps"
+        : "off";
+    return {
+      locale: s.locale,
+      theme: s.theme,
+      coreInstalled: store.coreInfo.installed,
+      coreRunning: store.coreInfo.running,
+      routeMode: s.routeMode,
+      systemProxyEnabled: s.systemProxyEnabled,
+      mixedPort: s.mixedPort,
+      captureMode,
+      enabledAppCount: store.appRules.filter((r) => r.enabled).length,
+      mainTarget,
+      serviceStatus: { ...store.serviceStatus },
+      driverStatus: { ...store.driverStatus },
+      appProxyStatus: { ...store.appProxyStatus },
+      traffic: this.getLiveTraffic().traffic,
+    };
   },
 
   getLiveMonitor(): LiveMonitorPayload {

@@ -1,9 +1,12 @@
-import React from "react";
+import React, { Suspense, lazy } from "react";
 import ReactDOM from "react-dom/client";
 import App from "./App";
 import { ErrorBoundary } from "./components/ErrorBoundary";
-import { TrayPopup } from "./features/tray/TrayPopup";
 import "./index.css";
+
+const LazyTrayPopup = lazy(() =>
+  import("./features/tray/TrayPopup").then((m) => ({ default: m.TrayPopup })),
+);
 
 function isEditableElement(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false;
@@ -52,6 +55,14 @@ const isTrayView =
 
 ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
   <React.StrictMode>
-    <ErrorBoundary>{isTrayView ? <TrayPopup /> : <App />}</ErrorBoundary>
-  </React.StrictMode>
+    <ErrorBoundary>
+      {isTrayView ? (
+        <Suspense fallback={null}>
+          <LazyTrayPopup />
+        </Suspense>
+      ) : (
+        <App />
+      )}
+    </ErrorBoundary>
+  </React.StrictMode>,
 );
