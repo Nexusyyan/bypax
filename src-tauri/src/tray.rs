@@ -1,3 +1,4 @@
+use bypax_core::model::IdleMemoryReclaimMode;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -21,11 +22,39 @@ const MAIN_MIN_H: f64 = 620.0;
 const POPUP_LOGICAL_W: f64 = 304.0;
 const POPUP_LOGICAL_H: f64 = 456.0;
 
-// Keep hidden WebViews warm briefly for 0ms reopen on accidental dismiss, then destroy
-// them completely so WebKit / WebView2 child processes exit and release physical RAM.
-const MAIN_RECLAIM_IDLE_SECS: u64 = 30;
-const TRAY_RECLAIM_IDLE_SECS: u64 = 60;
+// Defer reclamation when an interactive UI job (batch latency test, core/xray download,
+// exit-IP probe, or app update download) is actively running in the background.
+const RECLAIM_JOB_DEFER_SECS: u64 = 60;
+const ENV_IDLE_RECLAIM_SECS: &str = "BYPAX_IDLE_RECLAIM_SECS";
 const TRAY_FOCUS_BOUNCE_GUARD_MS: u64 = 220;
+
+const RECLAIM_KIND_NONE: u8 = 0;
+const RECLAIM_KIND_HIDDEN: u8 = 1;
+const RECLAIM_KIND_UNFOCUSED: u8 = 2;
+
+const RECLAIM_MODE_UNSET: u8 = u8::MAX;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MainReclaimKind {
+    Hidden,
+    Unfocused,
+}
+
+impl MainReclaimKind {
+    fn as_code(self) -> u8 {
+        match self {
+            Self::Hidden => RECLAIM_KIND_HIDDEN,
+            Self::Unfocused => RECLAIM_KIND_UNFOCUSED,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Hidden => "hidden",
+            Self::Unfocused => "unfocused",
+        }
+    }
+}
 
 // Canonical surface backgrounds from DESIGN.md (prevents white flash on WebView2 / WKWebView dark theme).
 const MAIN_BG_LIGHT: Color = Color(0xF6, 0xF7, 0xF9, 0xFF);
@@ -50,10 +79,98 @@ const TRAY_COLOR_WARN: &[u8] = include_bytes!("../icons/tray-color-warn.png");
 static MAIN_WINDOW_BUSY: AtomicBool = AtomicBool::new(false);
 static TRAY_POPUP_BUSY: AtomicBool = AtomicBool::new(false);
 static MAIN_RECLAIM_GEN: AtomicU64 = AtomicU64::new(0);
+static MAIN_RECLAIM_ARMED: AtomicBool = AtomicBool::new(false);
+static MAIN_RECLAIM_KIND: AtomicU8 = AtomicU8::new(RECLAIM_KIND_NONE);
+static MAIN_SYNC_DIRTY: AtomicBool = AtomicBool::new(false);
+static CURRENT_RECLAIM_MODE: AtomicU8 = AtomicU8::new(RECLAIM_MODE_UNSET);
 static TRAY_RECLAIM_GEN: AtomicU64 = AtomicU64::new(0);
 static LAST_TRAY_SHOWN_MS: AtomicU64 = AtomicU64::new(0);
 static LAST_TRAY_ICON_CODE: AtomicU8 = AtomicU8::new(u8::MAX);
 static LAST_TRAY_TOOLTIP: OnceLock<Mutex<String>> = OnceLock::new();
+
+fn encode_reclaim_mode(mode: IdleMemoryReclaimMode) -> u8 {
+    match mode {
+        IdleMemoryReclaimMode::Aggressive => 0,
+        IdleMemoryReclaimMode::Balanced => 1,
+        IdleMemoryReclaimMode::CloseOnly => 2,
+        IdleMemoryReclaimMode::Off => 3,
+    }
+}
+
+fn decode_reclaim_mode(code: u8) -> Option<IdleMemoryReclaimMode> {
+    match code {
+        0 => Some(IdleMemoryReclaimMode::Aggressive),
+        1 => Some(IdleMemoryReclaimMode::Balanced),
+        2 => Some(IdleMemoryReclaimMode::CloseOnly),
+        3 => Some(IdleMemoryReclaimMode::Off),
+        _ => None,
+    }
+}
+
+fn parse_env_reclaim_secs(raw: Option<&str>) -> Option<u64> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.eq_ignore_ascii_case("off") || trimmed.eq_ignore_ascii_case("disabled") {
+        return Some(0);
+    }
+    trimmed.parse::<u64>().ok()
+}
+
+fn env_reclaim_override_secs() -> Option<u64> {
+    let raw = std::env::var(ENV_IDLE_RECLAIM_SECS).ok();
+    parse_env_reclaim_secs(raw.as_deref())
+}
+
+fn resolve_main_reclaim_delay(
+    mode: IdleMemoryReclaimMode,
+    kind: MainReclaimKind,
+    env_override_secs: Option<u64>,
+) -> Option<Duration> {
+    if let Some(secs) = env_override_secs {
+        return if secs == 0 {
+            None
+        } else {
+            Some(Duration::from_secs(secs))
+        };
+    }
+    match kind {
+        MainReclaimKind::Hidden => mode.hidden_main_delay(),
+        MainReclaimKind::Unfocused => mode.unfocused_main_delay(),
+    }
+}
+
+fn resolve_tray_reclaim_delay(
+    mode: IdleMemoryReclaimMode,
+    env_override_secs: Option<u64>,
+) -> Option<Duration> {
+    if let Some(secs) = env_override_secs {
+        return if secs == 0 {
+            None
+        } else {
+            Some(Duration::from_secs(secs))
+        };
+    }
+    mode.hidden_tray_delay()
+}
+
+fn current_idle_reclaim_mode(app: &AppHandle) -> IdleMemoryReclaimMode {
+    if let Some(cached) = decode_reclaim_mode(CURRENT_RECLAIM_MODE.load(Ordering::Relaxed)) {
+        return cached;
+    }
+    let loaded = app
+        .try_state::<crate::state::AppState>()
+        .and_then(|st| st.store.lock().ok().and_then(|s| s.load_settings().ok()))
+        .map(|s| s.idle_memory_reclaim)
+        .unwrap_or_default();
+    CURRENT_RECLAIM_MODE.store(encode_reclaim_mode(loaded), Ordering::Relaxed);
+    loaded
+}
+
+fn is_window_effectively_visible(win: &WebviewWindow) -> bool {
+    win.is_visible().unwrap_or(false) && !win.is_minimized().unwrap_or(false)
+}
 
 fn now_epoch_ms() -> u64 {
     SystemTime::now()
@@ -206,18 +323,37 @@ fn load_tray_icon(active: bool, warn: bool) -> Option<(Image<'static>, bool)> {
 pub fn has_visible_window(app: &AppHandle) -> bool {
     let main_vis = app
         .get_webview_window(MAIN_WINDOW_LABEL)
-        .and_then(|w| w.is_visible().ok())
+        .map(|w| is_window_effectively_visible(&w))
         .unwrap_or(false);
     if main_vis {
         return true;
     }
     app.get_webview_window(TRAY_POPUP_LABEL)
-        .and_then(|w| w.is_visible().ok())
+        .map(|w| is_window_effectively_visible(&w))
         .unwrap_or(false)
+}
+
+/// Emits `bypax-state-sync` only to windows that are currently visible and unminimized.
+/// Hidden or minimized main windows stay silent until resumed, avoiding WebKit/WebView2 wakeups.
+pub fn emit_state_sync(app: &AppHandle) {
+    if let Some(main_win) = app.get_webview_window(MAIN_WINDOW_LABEL) {
+        if is_window_effectively_visible(&main_win) {
+            MAIN_SYNC_DIRTY.store(false, Ordering::Release);
+            let _ = app.emit_to(MAIN_WINDOW_LABEL, "bypax-state-sync", ());
+        } else {
+            MAIN_SYNC_DIRTY.store(true, Ordering::Release);
+        }
+    }
+    if let Some(tray_win) = app.get_webview_window(TRAY_POPUP_LABEL) {
+        if is_window_effectively_visible(&tray_win) {
+            let _ = app.emit_to(TRAY_POPUP_LABEL, "bypax-state-sync", ());
+        }
+    }
 }
 
 pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
     let (saved_theme, _) = current_saved_theme_and_locale(app);
+    let _ = current_idle_reclaim_mode(app);
     sync_window_background_colors(app, &saved_theme);
 
     // Do NOT pre-create hidden tray-popup at startup; build it lazily on first right-click
@@ -353,24 +489,39 @@ fn build_main_window(app: &AppHandle, visible: bool) -> tauri::Result<WebviewWin
         resolve_url_locale_param(&saved_locale)
     );
 
-    let win = WebviewWindowBuilder::new(app, MAIN_WINDOW_LABEL, WebviewUrl::App(url.into()))
+    let mut builder = WebviewWindowBuilder::new(app, MAIN_WINDOW_LABEL, WebviewUrl::App(url.into()))
         .title("Bypax")
         .inner_size(MAIN_LOGICAL_W, MAIN_LOGICAL_H)
         .min_inner_size(MAIN_MIN_W, MAIN_MIN_H)
         .center()
-        .decorations(false)
         .transparent(false)
         .shadow(true)
         .background_color(main_bg)
-        .visible(visible)
-        .build()?;
+        .visible(visible);
+
+    #[cfg(target_os = "macos")]
+    {
+        builder = builder
+            .decorations(true)
+            .title_bar_style(tauri::TitleBarStyle::Overlay)
+            .hidden_title(true)
+            .traffic_light_position(tauri::LogicalPosition::new(16.0, 22.0))
+            .accept_first_mouse(true);
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        builder = builder.decorations(false);
+    }
+
+    let win = builder.build()?;
 
     Ok(win)
 }
 
 /// Synchronously ensures the main window during app `setup()` (before entering steady-state event loop).
 pub fn ensure_main_window_on_startup(app: &AppHandle, visible: bool) {
-    MAIN_RECLAIM_GEN.fetch_add(1, Ordering::SeqCst);
+    cancel_main_reclaim();
+    MAIN_SYNC_DIRTY.store(false, Ordering::Release);
     if let Ok(win) = build_main_window(app, visible) {
         if visible {
             let _ = win.show();
@@ -427,29 +578,191 @@ fn build_tray_popup(app: &AppHandle) -> tauri::Result<WebviewWindow> {
     Ok(popup)
 }
 
-fn schedule_window_reclaim(
-    app: AppHandle,
-    label: &'static str,
-    gen_counter: &'static AtomicU64,
-    expected_gen: u64,
-    idle_secs: u64,
-) {
+fn cancel_main_reclaim() {
+    MAIN_RECLAIM_GEN.fetch_add(1, Ordering::SeqCst);
+    MAIN_RECLAIM_ARMED.store(false, Ordering::SeqCst);
+    MAIN_RECLAIM_KIND.store(RECLAIM_KIND_NONE, Ordering::SeqCst);
+}
+
+fn main_window_still_reclaimable(win: &WebviewWindow, kind: MainReclaimKind) -> bool {
+    match kind {
+        MainReclaimKind::Hidden => !is_window_effectively_visible(win),
+        MainReclaimKind::Unfocused => !win.is_focused().unwrap_or(false),
+    }
+}
+
+fn schedule_main_reclaim_with_delay(app: AppHandle, kind: MainReclaimKind, delay: Duration) {
+    let expected_gen = MAIN_RECLAIM_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+    MAIN_RECLAIM_ARMED.store(true, Ordering::SeqCst);
+    MAIN_RECLAIM_KIND.store(kind.as_code(), Ordering::SeqCst);
+
     tauri::async_runtime::spawn(async move {
-        tokio::time::sleep(Duration::from_secs(idle_secs)).await;
-        if gen_counter.load(Ordering::SeqCst) != expected_gen {
+        tokio::time::sleep(delay).await;
+        if MAIN_RECLAIM_GEN.load(Ordering::SeqCst) != expected_gen {
+            return;
+        }
+        let Some(win) = app.get_webview_window(MAIN_WINDOW_LABEL) else {
+            MAIN_RECLAIM_ARMED.store(false, Ordering::SeqCst);
+            MAIN_RECLAIM_KIND.store(RECLAIM_KIND_NONE, Ordering::SeqCst);
+            return;
+        };
+        if !main_window_still_reclaimable(&win, kind) {
+            MAIN_RECLAIM_ARMED.store(false, Ordering::SeqCst);
+            MAIN_RECLAIM_KIND.store(RECLAIM_KIND_NONE, Ordering::SeqCst);
             return;
         }
         if let Some(state) = app.try_state::<crate::state::AppState>() {
             if state.is_shutting_down() {
+                MAIN_RECLAIM_ARMED.store(false, Ordering::SeqCst);
+                MAIN_RECLAIM_KIND.store(RECLAIM_KIND_NONE, Ordering::SeqCst);
+                return;
+            }
+            if state.has_active_background_ui_job() {
+                schedule_main_reclaim_with_delay(
+                    app.clone(),
+                    kind,
+                    Duration::from_secs(RECLAIM_JOB_DEFER_SECS),
+                );
+                return;
+            }
+            state.push_log(
+                "INFO",
+                format!(
+                    "memory: reclaimed idle main webview (reason={})",
+                    kind.as_str()
+                ),
+            );
+        }
+        MAIN_RECLAIM_ARMED.store(false, Ordering::SeqCst);
+        MAIN_RECLAIM_KIND.store(RECLAIM_KIND_NONE, Ordering::SeqCst);
+        MAIN_SYNC_DIRTY.store(false, Ordering::Release);
+        let _ = app.emit_to(MAIN_WINDOW_LABEL, "bypax-window-visibility", false);
+        let _ = win.hide();
+        let _ = win.destroy();
+    });
+}
+
+fn schedule_main_reclaim(app: &AppHandle, kind: MainReclaimKind) {
+    let mode = current_idle_reclaim_mode(app);
+    let delay = resolve_main_reclaim_delay(mode, kind, env_reclaim_override_secs());
+    if let Some(delay) = delay {
+        schedule_main_reclaim_with_delay(app.clone(), kind, delay);
+    } else {
+        cancel_main_reclaim();
+    }
+}
+
+fn schedule_tray_reclaim(app: &AppHandle) {
+    let mode = current_idle_reclaim_mode(app);
+    let Some(delay) = resolve_tray_reclaim_delay(mode, env_reclaim_override_secs()) else {
+        TRAY_RECLAIM_GEN.fetch_add(1, Ordering::SeqCst);
+        return;
+    };
+    let expected_gen = TRAY_RECLAIM_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+    let handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(delay).await;
+        if TRAY_RECLAIM_GEN.load(Ordering::SeqCst) != expected_gen {
+            return;
+        }
+        if let Some(state) = handle.try_state::<crate::state::AppState>() {
+            if state.is_shutting_down() {
                 return;
             }
         }
-        if let Some(win) = app.get_webview_window(label) {
-            if !win.is_visible().unwrap_or(false) {
+        if let Some(win) = handle.get_webview_window(TRAY_POPUP_LABEL) {
+            if !is_window_effectively_visible(&win) {
                 let _ = win.destroy();
             }
         }
     });
+}
+
+pub fn on_main_window_focus_changed(app: &AppHandle, focused: bool) {
+    if focused {
+        cancel_main_reclaim();
+        let _ = app.emit_to(MAIN_WINDOW_LABEL, "bypax-window-visibility", true);
+        if MAIN_SYNC_DIRTY.swap(false, Ordering::AcqRel) {
+            let _ = app.emit_to(MAIN_WINDOW_LABEL, "bypax-state-sync", ());
+        }
+        return;
+    }
+
+    let Some(win) = app.get_webview_window(MAIN_WINDOW_LABEL) else {
+        return;
+    };
+    if !is_window_effectively_visible(&win) {
+        let already_hidden_reclaim = MAIN_RECLAIM_ARMED.load(Ordering::Acquire)
+            && MAIN_RECLAIM_KIND.load(Ordering::Acquire) == RECLAIM_KIND_HIDDEN;
+        if !already_hidden_reclaim {
+            let _ = app.emit_to(MAIN_WINDOW_LABEL, "bypax-window-visibility", false);
+            schedule_main_reclaim(app, MainReclaimKind::Hidden);
+        }
+    } else if !MAIN_RECLAIM_ARMED.load(Ordering::Acquire) {
+        schedule_main_reclaim(app, MainReclaimKind::Unfocused);
+    }
+}
+
+pub fn on_main_window_resized(app: &AppHandle) {
+    let Some(win) = app.get_webview_window(MAIN_WINDOW_LABEL) else {
+        return;
+    };
+    if win.is_minimized().unwrap_or(false) {
+        let already_hidden_reclaim = MAIN_RECLAIM_ARMED.load(Ordering::Acquire)
+            && MAIN_RECLAIM_KIND.load(Ordering::Acquire) == RECLAIM_KIND_HIDDEN;
+        if !already_hidden_reclaim {
+            let _ = app.emit_to(MAIN_WINDOW_LABEL, "bypax-window-visibility", false);
+            schedule_main_reclaim(app, MainReclaimKind::Hidden);
+        }
+    }
+}
+
+/// Periodic safety net catching OS-level hide transitions (such as macOS Cmd+H) or windows
+/// created unfocused where a Focus(true -> false) transition never occurred.
+pub fn check_idle_hidden_windows(app: &AppHandle) {
+    let Some(win) = app.get_webview_window(MAIN_WINDOW_LABEL) else {
+        if MAIN_RECLAIM_ARMED.load(Ordering::Acquire) {
+            cancel_main_reclaim();
+        }
+        return;
+    };
+
+    if win.is_focused().unwrap_or(false) {
+        if MAIN_RECLAIM_ARMED.load(Ordering::Acquire) {
+            cancel_main_reclaim();
+        }
+        return;
+    }
+
+    if !is_window_effectively_visible(&win) {
+        let already_hidden_reclaim = MAIN_RECLAIM_ARMED.load(Ordering::Acquire)
+            && MAIN_RECLAIM_KIND.load(Ordering::Acquire) == RECLAIM_KIND_HIDDEN;
+        if !already_hidden_reclaim {
+            let _ = app.emit_to(MAIN_WINDOW_LABEL, "bypax-window-visibility", false);
+            schedule_main_reclaim(app, MainReclaimKind::Hidden);
+        }
+    } else if !MAIN_RECLAIM_ARMED.load(Ordering::Acquire) {
+        schedule_main_reclaim(app, MainReclaimKind::Unfocused);
+    }
+}
+
+pub fn reschedule_idle_reclaim(app: &AppHandle, mode: IdleMemoryReclaimMode) {
+    CURRENT_RECLAIM_MODE.store(encode_reclaim_mode(mode), Ordering::Relaxed);
+    cancel_main_reclaim();
+    TRAY_RECLAIM_GEN.fetch_add(1, Ordering::SeqCst);
+
+    if let Some(win) = app.get_webview_window(MAIN_WINDOW_LABEL) {
+        if !is_window_effectively_visible(&win) {
+            schedule_main_reclaim(app, MainReclaimKind::Hidden);
+        } else if !win.is_focused().unwrap_or(false) {
+            schedule_main_reclaim(app, MainReclaimKind::Unfocused);
+        }
+    }
+    if let Some(tray_win) = app.get_webview_window(TRAY_POPUP_LABEL) {
+        if !is_window_effectively_visible(&tray_win) {
+            schedule_tray_reclaim(app);
+        }
+    }
 }
 
 fn toggle_tray_popup(app: &AppHandle, click_pos: PhysicalPosition<f64>) {
@@ -496,14 +809,7 @@ pub fn hide_tray_popup(app: &AppHandle) {
     if let Some(w) = app.get_webview_window(TRAY_POPUP_LABEL) {
         let _ = app.emit_to(TRAY_POPUP_LABEL, "bypax-window-visibility", false);
         let _ = w.hide();
-        let gen = TRAY_RECLAIM_GEN.fetch_add(1, Ordering::SeqCst) + 1;
-        schedule_window_reclaim(
-            app.clone(),
-            TRAY_POPUP_LABEL,
-            &TRAY_RECLAIM_GEN,
-            gen,
-            TRAY_RECLAIM_IDLE_SECS,
-        );
+        schedule_tray_reclaim(app);
     }
 }
 
@@ -511,25 +817,21 @@ pub fn hide_main_window(app: &AppHandle) {
     if let Some(win) = app.get_webview_window(MAIN_WINDOW_LABEL) {
         let _ = app.emit_to(MAIN_WINDOW_LABEL, "bypax-window-visibility", false);
         let _ = win.hide();
-        let gen = MAIN_RECLAIM_GEN.fetch_add(1, Ordering::SeqCst) + 1;
-        schedule_window_reclaim(
-            app.clone(),
-            MAIN_WINDOW_LABEL,
-            &MAIN_RECLAIM_GEN,
-            gen,
-            MAIN_RECLAIM_IDLE_SECS,
-        );
+        schedule_main_reclaim(app, MainReclaimKind::Hidden);
     }
 }
 
 pub fn show_main_window(app: &AppHandle) {
     hide_tray_popup(app);
-    MAIN_RECLAIM_GEN.fetch_add(1, Ordering::SeqCst);
+    cancel_main_reclaim();
     if let Some(win) = app.get_webview_window(MAIN_WINDOW_LABEL) {
         let _ = app.emit_to(MAIN_WINDOW_LABEL, "bypax-window-visibility", true);
         let _ = win.show();
         let _ = win.unminimize();
         let _ = win.set_focus();
+        if MAIN_SYNC_DIRTY.swap(false, Ordering::AcqRel) {
+            let _ = app.emit_to(MAIN_WINDOW_LABEL, "bypax-state-sync", ());
+        }
         return;
     }
 
@@ -539,9 +841,10 @@ pub fn show_main_window(app: &AppHandle) {
     {
         return;
     }
+    MAIN_SYNC_DIRTY.store(false, Ordering::Release);
     let handle = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        MAIN_RECLAIM_GEN.fetch_add(1, Ordering::SeqCst);
+        cancel_main_reclaim();
         if let Ok(win) = build_main_window(&handle, true) {
             let _ = handle.emit_to(MAIN_WINDOW_LABEL, "bypax-window-visibility", true);
             let _ = win.show();
@@ -657,5 +960,99 @@ mod tests {
         );
         assert_eq!(left_pos.x, 10);
         assert_eq!(left_pos.y, 50);
+    }
+
+    #[test]
+    fn idle_reclaim_policy_resolves_delays_and_env_overrides() {
+        assert_eq!(
+            resolve_main_reclaim_delay(
+                IdleMemoryReclaimMode::Aggressive,
+                MainReclaimKind::Hidden,
+                None
+            ),
+            Some(Duration::from_secs(15))
+        );
+        assert_eq!(
+            resolve_main_reclaim_delay(
+                IdleMemoryReclaimMode::Aggressive,
+                MainReclaimKind::Unfocused,
+                None
+            ),
+            Some(Duration::from_secs(60))
+        );
+        assert_eq!(
+            resolve_main_reclaim_delay(
+                IdleMemoryReclaimMode::Balanced,
+                MainReclaimKind::Hidden,
+                None
+            ),
+            Some(Duration::from_secs(30))
+        );
+        assert_eq!(
+            resolve_main_reclaim_delay(
+                IdleMemoryReclaimMode::Balanced,
+                MainReclaimKind::Unfocused,
+                None
+            ),
+            Some(Duration::from_secs(300))
+        );
+        assert_eq!(
+            resolve_main_reclaim_delay(
+                IdleMemoryReclaimMode::CloseOnly,
+                MainReclaimKind::Hidden,
+                None
+            ),
+            Some(Duration::from_secs(30))
+        );
+        assert_eq!(
+            resolve_main_reclaim_delay(
+                IdleMemoryReclaimMode::CloseOnly,
+                MainReclaimKind::Unfocused,
+                None
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_main_reclaim_delay(IdleMemoryReclaimMode::Off, MainReclaimKind::Hidden, None),
+            None
+        );
+        assert_eq!(
+            resolve_tray_reclaim_delay(IdleMemoryReclaimMode::Aggressive, None),
+            Some(Duration::from_secs(30))
+        );
+        assert_eq!(
+            resolve_tray_reclaim_delay(IdleMemoryReclaimMode::Balanced, None),
+            Some(Duration::from_secs(60))
+        );
+        assert_eq!(
+            resolve_tray_reclaim_delay(IdleMemoryReclaimMode::Off, None),
+            None
+        );
+
+        // Env override takes precedence (0 / "off" disables; positive seconds override).
+        assert_eq!(parse_env_reclaim_secs(Some("12")), Some(12));
+        assert_eq!(parse_env_reclaim_secs(Some("off")), Some(0));
+        assert_eq!(parse_env_reclaim_secs(Some("DISABLED")), Some(0));
+        assert_eq!(parse_env_reclaim_secs(Some("")), None);
+        assert_eq!(
+            resolve_main_reclaim_delay(
+                IdleMemoryReclaimMode::Off,
+                MainReclaimKind::Unfocused,
+                Some(12)
+            ),
+            Some(Duration::from_secs(12))
+        );
+        assert_eq!(
+            resolve_main_reclaim_delay(
+                IdleMemoryReclaimMode::Aggressive,
+                MainReclaimKind::Hidden,
+                Some(0)
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_tray_reclaim_delay(IdleMemoryReclaimMode::Balanced, Some(0)),
+            None
+        );
     }
 }

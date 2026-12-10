@@ -24,7 +24,7 @@ struct GuiCtlHandler {
 }
 
 fn emit_state_sync(app: &AppHandle) {
-    let _ = app.emit("bypax-state-sync", ());
+    tray::emit_state_sync(app);
 }
 
 fn refresh_tray_status(app: &AppHandle, state: &AppState) {

@@ -220,7 +220,7 @@ fn default_sub_user_agent(custom: Option<&str>) -> String {
 }
 
 fn notify_sync(app: &AppHandle) {
-    let _ = app.emit("bypax-state-sync", ());
+    tray::emit_state_sync(app);
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2119,13 +2119,14 @@ pub async fn update_settings(
     state: State<'_, AppState>,
     settings: AppSettings,
 ) -> Result<CompileOutput, String> {
-    let prev_theme = state
+    let prev_ui = state
         .store
         .lock()
         .ok()
         .and_then(|s| s.load_settings().ok())
-        .map(|s| s.theme);
+        .map(|s| (s.theme, s.idle_memory_reclaim));
     let next_theme = settings.theme.clone();
+    let next_reclaim = settings.idle_memory_reclaim;
 
     let compiled = match state.apply_settings_update(settings).await {
         Ok(compiled) => compiled,
@@ -2141,8 +2142,11 @@ pub async fn update_settings(
         }
     };
 
-    if prev_theme.as_deref() != Some(next_theme.as_str()) {
+    if prev_ui.as_ref().map(|(t, _)| t.as_str()) != Some(next_theme.as_str()) {
         tray::sync_window_background_colors(&app, &next_theme);
+    }
+    if prev_ui.as_ref().map(|(_, r)| *r) != Some(next_reclaim) {
+        tray::reschedule_idle_reclaim(&app, next_reclaim);
     }
 
     notify_sync(&app);
@@ -2358,6 +2362,7 @@ pub async fn download_official_core(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<CoreInfo, String> {
+    let _ui_job = state.enter_ui_job();
     state.push_log(
         "INFO",
         "core-manager: downloading official sing-box release...",
@@ -2514,6 +2519,7 @@ pub async fn download_official_xray(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<XraySidecarInfo, String> {
+    let _ui_job = state.enter_ui_job();
     state.push_log(
         "INFO",
         "xray-manager: downloading official XTLS/Xray-core release...",
@@ -3096,6 +3102,7 @@ pub async fn probe_exit_ip(
     target: Option<String>,
     provider: Option<String>,
 ) -> Result<ExitIpReport, String> {
+    let _ui_job = state.enter_ui_job();
     let core_running = state.build_core_info().running;
     let bin = state.core_manager.resolve_binary_path();
     let (settings, nodes, chains, groups, extra_ports) = {
@@ -3159,6 +3166,7 @@ pub async fn run_batch_real_delay(
     state: State<'_, AppState>,
     node_ids: Vec<String>,
 ) -> Result<Vec<LatencyResult>, String> {
+    let _ui_job = state.enter_ui_job();
     let xray_path = state.xray_manager.resolve_binary_path();
     let (targets, all_nodes, settings) = {
         let store = state

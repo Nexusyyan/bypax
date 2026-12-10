@@ -1141,6 +1141,46 @@ fn default_exit_ip_provider() -> String {
     "ipwho_is".to_string()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IdleMemoryReclaimMode {
+    /// Reclaim hidden windows in 15s, unfocused background main window in 1m, tray popup in 30s.
+    Aggressive,
+    /// Reclaim hidden/minimized main window in 30s, unfocused background main window in 5m, tray popup in 60s.
+    #[default]
+    Balanced,
+    /// Only reclaim after explicit close/minimize/hide (never auto-hide an open unfocused window).
+    CloseOnly,
+    /// Disable automatic WebView destruction (keep WebViews warm permanently).
+    Off,
+}
+
+impl IdleMemoryReclaimMode {
+    pub fn hidden_main_delay(self) -> Option<std::time::Duration> {
+        match self {
+            Self::Aggressive => Some(std::time::Duration::from_secs(15)),
+            Self::Balanced | Self::CloseOnly => Some(std::time::Duration::from_secs(30)),
+            Self::Off => None,
+        }
+    }
+
+    pub fn unfocused_main_delay(self) -> Option<std::time::Duration> {
+        match self {
+            Self::Aggressive => Some(std::time::Duration::from_secs(60)),
+            Self::Balanced => Some(std::time::Duration::from_secs(5 * 60)),
+            Self::CloseOnly | Self::Off => None,
+        }
+    }
+
+    pub fn hidden_tray_delay(self) -> Option<std::time::Duration> {
+        match self {
+            Self::Aggressive => Some(std::time::Duration::from_secs(30)),
+            Self::Balanced | Self::CloseOnly => Some(std::time::Duration::from_secs(60)),
+            Self::Off => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
@@ -1159,6 +1199,8 @@ pub struct AppSettings {
     pub launch_at_login: bool,
     #[serde(default = "default_true")]
     pub minimize_to_tray: bool,
+    #[serde(default)]
+    pub idle_memory_reclaim: IdleMemoryReclaimMode,
     #[serde(default = "default_true")]
     pub auto_check_updates: bool,
     #[serde(default = "default_dns_local")]
@@ -1269,6 +1311,7 @@ impl AppSettings {
             s.auto_start_core = false;
             s.launch_at_login = false;
             s.minimize_to_tray = false;
+            s.idle_memory_reclaim = IdleMemoryReclaimMode::Balanced;
             s.auto_check_updates = false;
             s.latency_strip_handshake = false;
             s.app_proxy_bypass_lan = false;
@@ -1319,6 +1362,7 @@ impl Default for AppSettings {
             auto_start_core: true,
             launch_at_login: false,
             minimize_to_tray: true,
+            idle_memory_reclaim: IdleMemoryReclaimMode::Balanced,
             auto_check_updates: true,
             dns_local_server: default_dns_local(),
             dns_remote_server: default_dns_remote(),
@@ -1873,6 +1917,7 @@ mod tests {
         ui_only.theme = "dark".to_string();
         ui_only.locale = "en".to_string();
         ui_only.minimize_to_tray = !base.minimize_to_tray;
+        ui_only.idle_memory_reclaim = IdleMemoryReclaimMode::Aggressive;
         ui_only.launch_at_login = !base.launch_at_login;
         ui_only.auto_check_updates = !base.auto_check_updates;
         ui_only.latency_strip_handshake = !base.latency_strip_handshake;

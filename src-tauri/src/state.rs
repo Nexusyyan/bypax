@@ -18,7 +18,8 @@ use bypax_core::supervisor::{
     CoreSupervisor, LogRing, XraySidecarSupervisor, MAX_LOG_RING_ENTRIES,
 };
 use bypax_core::updater::{
-    take_last_update_result, AppUpdateCheckReport, AppUpdateState, UpdateApplyResult,
+    take_last_update_result, AppUpdateCheckReport, AppUpdateStage, AppUpdateState,
+    UpdateApplyResult,
 };
 use bypax_core::xray_compiler::preflight_check_xray;
 use bypax_core::xray_manager::XrayManager;
@@ -287,7 +288,18 @@ pub struct AppState {
     pub last_service_error: Mutex<Option<(String, Option<String>)>>,
     pub fallback_watchdog: Arc<FallbackWatchdog>,
     pub group_probe_port: AtomicU16,
+    pub active_ui_jobs: AtomicU32,
     pub shutting_down: AtomicBool,
+}
+
+pub struct UiJobGuard<'a> {
+    counter: &'a AtomicU32,
+}
+
+impl Drop for UiJobGuard<'_> {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 impl AppState {
@@ -420,8 +432,33 @@ impl AppState {
             last_service_error: Mutex::new(None),
             fallback_watchdog: Arc::new(FallbackWatchdog::new()),
             group_probe_port: AtomicU16::new(0),
+            active_ui_jobs: AtomicU32::new(0),
             shutting_down: AtomicBool::new(false),
         })
+    }
+
+    pub fn enter_ui_job(&self) -> UiJobGuard<'_> {
+        self.active_ui_jobs.fetch_add(1, Ordering::AcqRel);
+        UiJobGuard {
+            counter: &self.active_ui_jobs,
+        }
+    }
+
+    pub fn has_active_background_ui_job(&self) -> bool {
+        if self.active_ui_jobs.load(Ordering::Acquire) > 0 {
+            return true;
+        }
+        self.app_update_state
+            .lock()
+            .map(|st| {
+                matches!(
+                    st.stage,
+                    AppUpdateStage::Downloading
+                        | AppUpdateStage::Verifying
+                        | AppUpdateStage::Extracting
+                )
+            })
+            .unwrap_or(false)
     }
 
     pub fn mark_shutting_down(&self) {
@@ -4050,6 +4087,7 @@ mod tests {
             last_service_error: Mutex::new(None),
             fallback_watchdog: Arc::new(FallbackWatchdog::new()),
             group_probe_port: AtomicU16::new(0),
+            active_ui_jobs: AtomicU32::new(0),
             shutting_down: AtomicBool::new(false),
         }
     }
@@ -5222,5 +5260,30 @@ mod tests {
         assert!(state
             .fresh_cached_traffic(false, Duration::from_secs(5))
             .is_none());
+    }
+
+    #[test]
+    fn background_ui_job_guard_tracks_jobs_and_active_update_stages() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let state = build_isolated_test_state(tmp.path());
+        assert!(!state.has_active_background_ui_job());
+
+        {
+            let _g1 = state.enter_ui_job();
+            assert!(state.has_active_background_ui_job());
+            {
+                let _g2 = state.enter_ui_job();
+                assert_eq!(state.active_ui_jobs.load(Ordering::Acquire), 2);
+            }
+            assert_eq!(state.active_ui_jobs.load(Ordering::Acquire), 1);
+            assert!(state.has_active_background_ui_job());
+        }
+        assert_eq!(state.active_ui_jobs.load(Ordering::Acquire), 0);
+        assert!(!state.has_active_background_ui_job());
+
+        state.app_update_state.lock().unwrap().stage = AppUpdateStage::Downloading;
+        assert!(state.has_active_background_ui_job());
+        state.app_update_state.lock().unwrap().stage = AppUpdateStage::ReadyToRestart;
+        assert!(!state.has_active_background_ui_job());
     }
 }

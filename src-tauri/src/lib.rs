@@ -60,19 +60,28 @@ pub fn run() {
         .manage(CtlServerGuard(Mutex::new(None)))
         .on_window_event(|window, event| {
             if window.label() == tray::MAIN_WINDOW_LABEL {
-                if let WindowEvent::CloseRequested { api, .. } = event {
-                    let minimize_to_tray = window
-                        .app_handle()
-                        .try_state::<AppState>()
-                        .and_then(|st| st.store.lock().ok().and_then(|s| s.load_settings().ok()))
-                        .map(|s| s.minimize_to_tray)
-                        .unwrap_or(true);
-                    if minimize_to_tray {
-                        api.prevent_close();
-                        tray::hide_main_window(window.app_handle());
-                    } else if let Some(st) = window.app_handle().try_state::<AppState>() {
-                        st.mark_shutting_down();
+                match event {
+                    WindowEvent::CloseRequested { api, .. } => {
+                        let minimize_to_tray = window
+                            .app_handle()
+                            .try_state::<AppState>()
+                            .and_then(|st| st.store.lock().ok().and_then(|s| s.load_settings().ok()))
+                            .map(|s| s.minimize_to_tray)
+                            .unwrap_or(true);
+                        if minimize_to_tray {
+                            api.prevent_close();
+                            tray::hide_main_window(window.app_handle());
+                        } else if let Some(st) = window.app_handle().try_state::<AppState>() {
+                            st.mark_shutting_down();
+                        }
                     }
+                    WindowEvent::Focused(focused) => {
+                        tray::on_main_window_focus_changed(window.app_handle(), *focused);
+                    }
+                    WindowEvent::Resized(_) => {
+                        tray::on_main_window_resized(window.app_handle());
+                    }
+                    _ => {}
                 }
             }
         })
@@ -124,7 +133,7 @@ pub fn run() {
                         continue;
                     }
                     if st.send_service_heartbeat().await && !st.is_shutting_down() {
-                        let _ = hb_handle.emit("bypax-state-sync", ());
+                        tray::emit_state_sync(&hb_handle);
                     }
                 }
             });
@@ -236,7 +245,7 @@ pub fn run() {
                         let active = st.netguard.lock().map(|g| g.is_armed()).unwrap_or(false)
                             || st.current_capture_mode() != CaptureMode::Off;
                         tray::update_tray_icon_state(&resume_handle, active, false);
-                        let _ = resume_handle.emit("bypax-state-sync", ());
+                        tray::emit_state_sync(&resume_handle);
                     }
                 });
             } else {
@@ -345,7 +354,7 @@ pub fn run() {
                                     st.netguard.lock().map(|g| g.is_armed()).unwrap_or(false)
                                         || st.current_capture_mode() != CaptureMode::Off;
                                 tray::update_tray_icon_state(&start_handle, active, false);
-                                let _ = start_handle.emit("bypax-state-sync", ());
+                                tray::emit_state_sync(&start_handle);
                             });
                         }
                     }
@@ -403,7 +412,7 @@ pub fn run() {
                     );
                     let _ = state.reload_core_if_running_async().await;
                     if !state.is_shutting_down() {
-                        let _ = srs_handle.emit("bypax-state-sync", ());
+                        tray::emit_state_sync(&srs_handle);
                     }
                 }
             });
@@ -491,7 +500,7 @@ pub fn run() {
                     if refreshed_any && !state.is_shutting_down() {
                         let _ = state.reload_core_if_running_async().await;
                         if !state.is_shutting_down() {
-                            let _ = sub_handle.emit("bypax-state-sync", ());
+                            tray::emit_state_sync(&sub_handle);
                         }
                     }
                 }
@@ -542,12 +551,14 @@ pub fn run() {
                             "WARN",
                             "app-proxy: paused capture because local proxy core stopped unexpectedly",
                         );
-                        let _ = bg_handle.emit("bypax-state-sync", ());
+                        tray::emit_state_sync(&bg_handle);
                     }
 
                     if state.is_shutting_down() {
                         continue;
                     }
+
+                    tray::check_idle_hidden_windows(&bg_handle);
 
                     let any_ui_visible = tray::has_visible_window(&bg_handle);
                     if !any_ui_visible {
@@ -638,7 +649,7 @@ pub fn run() {
                     }
                     let events = state.tick_fallback_groups().await;
                     if !events.is_empty() && !state.is_shutting_down() {
-                        let _ = fw_handle.emit("bypax-state-sync", ());
+                        tray::emit_state_sync(&fw_handle);
                     }
                 }
             });
