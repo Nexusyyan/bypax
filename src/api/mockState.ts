@@ -771,6 +771,7 @@ const store: MockStore = {
     autoStartCore: true,
     launchAtLogin: false,
     minimizeToTray: true,
+    idleMemoryReclaim: "balanced",
     autoCheckUpdates: true,
     dnsLocalServer: "223.5.5.5",
     dnsRemoteServer: "https://1.1.1.1/dns-query",

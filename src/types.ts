@@ -678,6 +678,8 @@ export interface SubscriptionExportUrlDto {
   format: string;
 }
 
+export type IdleMemoryReclaimMode = "aggressive" | "balanced" | "close_only" | "off";
+
 export interface AppSettings {
   locale: string;
   theme: string;
@@ -691,6 +693,7 @@ export interface AppSettings {
   autoStartCore: boolean;
   launchAtLogin: boolean;
   minimizeToTray: boolean;
+  idleMemoryReclaim?: IdleMemoryReclaimMode;
   autoCheckUpdates: boolean;
   dnsLocalServer: string;
   dnsRemoteServer: string;

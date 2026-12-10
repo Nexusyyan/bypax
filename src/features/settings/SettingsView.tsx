@@ -32,6 +32,7 @@ import type {
   CliIntegrationInfo,
   CoreInfo,
   ExitIpInfo,
+  IdleMemoryReclaimMode,
   Locale,
   PlatformKind,
   RouterSettings,
@@ -364,6 +365,55 @@ export function SettingsView({
                 </button>
               </div>
             ))}
+
+          {!isRouter && (() => {
+            const reclaimMode: IdleMemoryReclaimMode = settings.idleMemoryReclaim ?? "balanced";
+            const reclaimDescMap: Record<IdleMemoryReclaimMode, string> = {
+              aggressive: dict.settings.idleReclaimAggressiveDesc,
+              balanced: dict.settings.idleReclaimBalancedDesc,
+              close_only: dict.settings.idleReclaimCloseOnlyDesc,
+              off: dict.settings.idleReclaimOffDesc,
+            };
+            return (
+              <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3">
+                <div className="min-w-0">
+                  <div className="text-[12.5px] font-medium text-[var(--text-primary)]">
+                    {dict.settings.idleReclaimLabel}
+                  </div>
+                  <div className="mt-0.5 text-[11.5px] text-[var(--text-secondary)]">
+                    {reclaimDescMap[reclaimMode]}
+                  </div>
+                </div>
+                <SegmentedControl
+                  value={reclaimMode}
+                  options={[
+                    {
+                      value: "aggressive" as IdleMemoryReclaimMode,
+                      label: dict.settings.idleReclaimAggressive,
+                      title: dict.settings.idleReclaimAggressiveDesc,
+                    },
+                    {
+                      value: "balanced" as IdleMemoryReclaimMode,
+                      label: dict.settings.idleReclaimBalanced,
+                      title: dict.settings.idleReclaimBalancedDesc,
+                    },
+                    {
+                      value: "close_only" as IdleMemoryReclaimMode,
+                      label: dict.settings.idleReclaimCloseOnly,
+                      title: dict.settings.idleReclaimCloseOnlyDesc,
+                    },
+                    {
+                      value: "off" as IdleMemoryReclaimMode,
+                      label: dict.settings.idleReclaimOff,
+                      title: dict.settings.idleReclaimOffDesc,
+                    },
+                  ]}
+                  onChange={(mode) => commit({ idleMemoryReclaim: mode })}
+                  ariaLabel={dict.settings.idleReclaimLabel}
+                />
+              </div>
+            );
+          })()}
         </div>
 
         {/* Router Gateway & Auth (Router mode only) */}
