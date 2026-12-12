@@ -5065,3 +5065,161 @@ async fn test_live_singbox_mixed_port_app_proxy_find_process_overrides_global_mo
     app_task.abort();
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+fn test_srs_binary_validation_and_mirror_labels() {
+    use bypax_core::rule_cache::{mirror_label_for_url, validate_srs_binary};
+
+    assert_eq!(validate_srs_binary(b"SRS\x01payload").unwrap(), 1);
+    assert_eq!(validate_srs_binary(b"SRS\x03payload").unwrap(), 3);
+    assert!(validate_srs_binary(b"").is_err());
+    assert!(validate_srs_binary(b"SRS").is_err());
+    assert!(validate_srs_binary(b"<html>403 Forbidden</html>").is_err());
+    assert!(validate_srs_binary(b"SRS\x00bad").is_err());
+
+    assert_eq!(
+        mirror_label_for_url("https://cdn.jsdelivr.net/gh/SagerNet/sing-geosite@rule-set/geosite-cn.srs"),
+        "jsDelivr (SagerNet)"
+    );
+    assert_eq!(
+        mirror_label_for_url("https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@sing/geo/geoip/telegram.srs"),
+        "jsDelivr (MetaCubeX)"
+    );
+    assert_eq!(
+        mirror_label_for_url("https://ghfast.top/https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-cn.srs"),
+        "ghfast.top"
+    );
+}
+
+#[tokio::test]
+async fn test_rule_set_sync_progress_fallback_and_cancel() {
+    use bypax_core::rule_cache::RuleSetSyncProgressEvent;
+    use std::sync::atomic::AtomicBool;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind local mock mirror");
+    let addr = listener.local_addr().expect("local addr");
+
+    let server_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let resp: Vec<u8> = if path.contains("/bad/") {
+                    let body = b"<html><body>Mirror Rate Limited</body></html>";
+                    let mut out = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    )
+                    .into_bytes();
+                    out.extend_from_slice(body);
+                    out
+                } else if path.contains("/good/") {
+                    let body = b"SRS\x03\x78\x9c\x01\x02\x03\x04\x05\x06";
+                    let mut out = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    )
+                    .into_bytes();
+                    out.extend_from_slice(body);
+                    out
+                } else {
+                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_vec()
+                };
+                let _ = sock.write_all(&resp).await;
+                let _ = sock.shutdown().await;
+            });
+        }
+    });
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    // Pre-seed cached file for fallback verification.
+    std::fs::write(tmp.path().join("geoip-fallback.srs"), b"SRS\x02existing").expect("seed");
+    let cache = RuleCache::new(tmp.path().to_path_buf());
+
+    let base = format!("http://{}", addr);
+    let mut events: Vec<RuleSetSyncProgressEvent> = Vec::new();
+    let cancel = AtomicBool::new(false);
+    let tags = vec![
+        "geosite-ok".to_string(),
+        "geoip-fallback".to_string(),
+        "geosite-missing".to_string(),
+    ];
+
+    let (mut tracker, statuses) = cache
+        .sync_tags_with_url_builder(
+            "rs-test-1".to_string(),
+            &tags,
+            None,
+            false,
+            Some(&cancel),
+            |tag| match tag {
+                "geosite-ok" => vec![
+                    format!("{}/bad/{}.srs", base, tag),
+                    format!("{}/good/{}.srs", base, tag),
+                ],
+                _ => vec![format!("{}/404/{}.srs", base, tag)],
+            },
+            &mut |ev| events.push(ev),
+        )
+        .await;
+
+    tracker.begin_reload(&mut |ev| events.push(ev));
+    tracker.finish_reload(&mut |ev| events.push(ev), false, 0, None);
+
+    assert!(!tracker.is_cancelled());
+    assert_eq!(tracker.succeeded(), 1);
+    assert_eq!(tracker.fallback_count(), 1);
+    assert_eq!(tracker.failed_count(), 1);
+    assert_eq!(statuses.len(), 3);
+    assert!(statuses[0].cached_locally && !statuses[0].fallback_mode);
+    assert!(statuses[1].cached_locally && statuses[1].fallback_mode);
+    assert!(!statuses[2].cached_locally && statuses[2].fallback_mode);
+
+    let phases: Vec<&str> = events.iter().map(|e| e.phase.as_str()).collect();
+    assert!(phases.contains(&"collect"));
+    assert!(phases.contains(&"channel"));
+    assert!(phases.contains(&"download"));
+    assert!(phases.contains(&"verify"));
+    assert!(phases.contains(&"reload"));
+    assert_eq!(phases.last().copied(), Some("done"));
+
+    let last = events.last().expect("final event");
+    let ok_item = last.items.iter().find(|i| i.tag == "geosite-ok").expect("ok item");
+    assert_eq!(ok_item.state, "updated");
+    assert_eq!(ok_item.srs_version, Some(3));
+    assert_eq!(ok_item.attempts, 2); // mirror 1 HTML rejected, mirror 2 valid SRS v3
+
+    // Verify cooperative cancellation halts cleanly before downloading.
+    let pre_cancelled = AtomicBool::new(true);
+    let mut cancel_events: Vec<RuleSetSyncProgressEvent> = Vec::new();
+    let (cancel_tracker, _) = cache
+        .sync_tags_with_url_builder(
+            "rs-test-cancel".to_string(),
+            &tags,
+            None,
+            false,
+            Some(&pre_cancelled),
+            |tag| vec![format!("{}/good/{}.srs", base, tag)],
+            &mut |ev| cancel_events.push(ev),
+        )
+        .await;
+    assert!(cancel_tracker.is_cancelled());
+    assert_eq!(
+        cancel_events.last().map(|e| e.phase.as_str()),
+        Some("cancelled")
+    );
+
+    server_task.abort();
+}

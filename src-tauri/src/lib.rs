@@ -701,6 +701,7 @@ pub fn run() {
             commands::list_rule_sets,
             commands::apply_routing_strategy,
             commands::sync_rule_sets,
+            commands::cancel_rule_set_sync,
             commands::test_route_target,
             commands::list_route_regression_cases,
             commands::save_route_regression_case,

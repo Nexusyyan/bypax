@@ -40,7 +40,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager, State};
 
 #[derive(Debug, Serialize)]
@@ -168,6 +168,15 @@ pub struct SelectGroupMemberResult {
 pub struct SyncRuleSetsResult {
     pub statuses: Vec<RuleSetStatus>,
     pub compiled: CompileOutput,
+    pub run_id: String,
+    pub cancelled: bool,
+    pub total: usize,
+    pub succeeded: usize,
+    pub fallback_count: usize,
+    pub failed_count: usize,
+    pub total_bytes: u64,
+    pub elapsed_ms: u64,
+    pub reloaded: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -1839,10 +1848,12 @@ pub async fn apply_routing_strategy(
 
 #[tauri::command]
 pub async fn sync_rule_sets(
+    app: AppHandle,
     state: State<'_, AppState>,
     tags: Vec<String>,
 ) -> Result<SyncRuleSetsResult, String> {
-    let (target_tags, proxy_port) = {
+    let _job_guard = state.enter_ui_job();
+    let (target_tags, proxy_port, core_running) = {
         let store = state
             .store
             .lock()
@@ -1889,37 +1900,121 @@ pub async fn sync_rule_sets(
             } else {
                 None
             },
+            running,
         )
     };
 
-    let mut statuses = Vec::with_capacity(target_tags.len());
-    for tag in &target_tags {
-        let st = state
-            .rule_cache
-            .refresh_rule_set_auto(tag, proxy_port)
-            .await;
-        statuses.push(st);
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    if let Ok(mut guard) = state.rule_set_sync_cancel.lock() {
+        if let Some(prev) = guard.replace(Arc::clone(&cancel_flag)) {
+            prev.store(true, Ordering::Relaxed);
+        }
     }
 
-    let ok_count = statuses
-        .iter()
-        .filter(|s| s.cached_locally && !s.fallback_mode)
-        .count();
+    let run_id = format!("rs-{}", chrono::Utc::now().timestamp_millis());
+    let emit_handle = app.clone();
+    let mut emit_progress = |ev: bypax_core::rule_cache::RuleSetSyncProgressEvent| {
+        let _ = emit_handle.emit("bypax-ruleset-sync-progress", ev);
+    };
+
+    let (mut tracker, _sync_statuses) = state
+        .rule_cache
+        .sync_tags_with_progress(
+            run_id.clone(),
+            &target_tags,
+            proxy_port,
+            core_running,
+            Some(&cancel_flag),
+            &mut emit_progress,
+        )
+        .await;
+
+    if let Ok(mut guard) = state.rule_set_sync_cancel.lock() {
+        if guard
+            .as_ref()
+            .is_some_and(|existing| Arc::ptr_eq(existing, &cancel_flag))
+        {
+            *guard = None;
+        }
+    }
+
+    let mut reloaded = false;
+    if !tracker.is_cancelled() {
+        tracker.begin_reload(&mut emit_progress);
+        let reload_start = Instant::now();
+        let mut reload_note: Option<String> = None;
+        if core_running && !target_tags.is_empty() {
+            match state.reload_core_if_running_async().await {
+                Ok(Some(report)) if report.ok => {
+                    reloaded = true;
+                }
+                Ok(Some(report)) => {
+                    reload_note = Some(format!(
+                        "Rule-sets cached, but preflight check failed (exit {}): {}",
+                        report.exit_code,
+                        report.stderr.lines().next().unwrap_or("unknown error")
+                    ));
+                }
+                Ok(None) => {
+                    reloaded = false;
+                }
+                Err(err) => {
+                    reload_note = Some(format!(
+                        "Rule-sets cached, but core reload failed: {}",
+                        err
+                    ));
+                }
+            }
+        }
+        let reload_ms = reload_start.elapsed().as_millis() as u64;
+        tracker.finish_reload(&mut emit_progress, reloaded, reload_ms, reload_note.as_deref());
+    }
+
     state.push_log(
-        "INFO",
+        if tracker.is_cancelled() {
+            "WARN"
+        } else {
+            "INFO"
+        },
         format!(
-            "rule-sets: synced {}/{} .srs files",
-            ok_count,
-            target_tags.len()
+            "rule-sets: {} ({}/{} ok, {} fallback, {} failed)",
+            if tracker.is_cancelled() {
+                "cancelled"
+            } else {
+                "synced"
+            },
+            tracker.succeeded(),
+            target_tags.len(),
+            tracker.fallback_count(),
+            tracker.failed_count(),
         ),
     );
 
-    let _ = state.reload_core_if_running_async().await;
     let compiled = state.compile_current()?;
+    notify_sync(&app);
     Ok(SyncRuleSetsResult {
         statuses: state.rule_cache.list_cached(),
         compiled,
+        run_id,
+        cancelled: tracker.is_cancelled(),
+        total: target_tags.len(),
+        succeeded: tracker.succeeded(),
+        fallback_count: tracker.fallback_count(),
+        failed_count: tracker.failed_count(),
+        total_bytes: tracker.total_bytes(),
+        elapsed_ms: tracker.elapsed_ms(),
+        reloaded,
     })
+}
+
+#[tauri::command]
+pub fn cancel_rule_set_sync(state: State<'_, AppState>) -> Result<(), String> {
+    if let Ok(guard) = state.rule_set_sync_cancel.lock() {
+        if let Some(flag) = guard.as_ref() {
+            flag.store(true, Ordering::Relaxed);
+        }
+    }
+    Ok(())
 }
 
 #[tauri::command]

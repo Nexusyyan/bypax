@@ -1,7 +1,8 @@
 use anyhow::{anyhow, Result};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -10,6 +11,315 @@ pub struct RuleSetStatus {
     pub cached_locally: bool,
     pub bytes: u64,
     pub fallback_mode: bool,
+}
+
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RuleSetSyncStepDurations {
+    pub collect: Option<u64>,
+    pub channel: Option<u64>,
+    pub download: Option<u64>,
+    pub verify: Option<u64>,
+    pub reload: Option<u64>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RuleSetSyncItemSnapshot {
+    pub tag: String,
+    pub state: String,
+    pub bytes: u64,
+    pub previous_bytes: u64,
+    pub srs_version: Option<u8>,
+    pub mirror: Option<String>,
+    pub via: Option<String>,
+    pub elapsed_ms: Option<u64>,
+    pub attempts: u32,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RuleSetSyncLogEntry {
+    pub offset_ms: u64,
+    pub level: String,
+    pub tag: Option<String>,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RuleSetSyncProgressEvent {
+    pub run_id: String,
+    pub phase: String,
+    pub elapsed_ms: u64,
+    pub step_durations_ms: RuleSetSyncStepDurations,
+    pub total: usize,
+    pub completed: usize,
+    pub succeeded: usize,
+    pub fallback_count: usize,
+    pub failed_count: usize,
+    pub total_bytes: u64,
+    pub current_tag: Option<String>,
+    pub active_channel: String,
+    pub active_mirror: Option<String>,
+    pub cache_dir: String,
+    pub core_running: bool,
+    pub reloaded: Option<bool>,
+    pub items: Vec<RuleSetSyncItemSnapshot>,
+    pub latest_log: Option<RuleSetSyncLogEntry>,
+}
+
+#[derive(Debug, Clone)]
+pub struct RuleSetSyncRunSummary {
+    pub run_id: String,
+    pub cancelled: bool,
+    pub total: usize,
+    pub succeeded: usize,
+    pub fallback_count: usize,
+    pub failed_count: usize,
+    pub total_bytes: u64,
+    pub elapsed_ms: u64,
+    pub statuses: Vec<RuleSetStatus>,
+}
+
+/// Live state tracker for an active rule-set sync run, shared across Desktop (Tauri)
+/// and Router (Web SSE) backends so all 5 phases emit consistent, truthful progress events.
+pub struct RuleSetSyncTracker {
+    run_id: String,
+    started_at: Instant,
+    phase: String,
+    step_durations_ms: RuleSetSyncStepDurations,
+    items: Vec<RuleSetSyncItemSnapshot>,
+    completed: usize,
+    succeeded: usize,
+    fallback_count: usize,
+    failed_count: usize,
+    total_bytes: u64,
+    current_tag: Option<String>,
+    active_channel: String,
+    active_mirror: Option<String>,
+    cache_dir: String,
+    core_running: bool,
+    reloaded: Option<bool>,
+    cancelled: bool,
+}
+
+impl RuleSetSyncTracker {
+    pub fn elapsed_ms(&self) -> u64 {
+        self.started_at.elapsed().as_millis() as u64
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled
+    }
+
+    pub fn succeeded(&self) -> usize {
+        self.succeeded
+    }
+
+    pub fn fallback_count(&self) -> usize {
+        self.fallback_count
+    }
+
+    pub fn failed_count(&self) -> usize {
+        self.failed_count
+    }
+
+    pub fn total_bytes(&self) -> u64 {
+        self.total_bytes
+    }
+
+    pub fn run_id(&self) -> &str {
+        &self.run_id
+    }
+
+    fn snapshot(&self, latest_log: Option<RuleSetSyncLogEntry>) -> RuleSetSyncProgressEvent {
+        RuleSetSyncProgressEvent {
+            run_id: self.run_id.clone(),
+            phase: self.phase.clone(),
+            elapsed_ms: self.elapsed_ms(),
+            step_durations_ms: self.step_durations_ms.clone(),
+            total: self.items.len(),
+            completed: self.completed,
+            succeeded: self.succeeded,
+            fallback_count: self.fallback_count,
+            failed_count: self.failed_count,
+            total_bytes: self.total_bytes,
+            current_tag: self.current_tag.clone(),
+            active_channel: self.active_channel.clone(),
+            active_mirror: self.active_mirror.clone(),
+            cache_dir: self.cache_dir.clone(),
+            core_running: self.core_running,
+            reloaded: self.reloaded,
+            items: self.items.clone(),
+            latest_log,
+        }
+    }
+
+    fn emit_log<F>(&self, on_event: &mut F, level: &str, tag: Option<&str>, message: String)
+    where
+        F: FnMut(RuleSetSyncProgressEvent),
+    {
+        let entry = RuleSetSyncLogEntry {
+            offset_ms: self.elapsed_ms(),
+            level: level.to_string(),
+            tag: tag.map(|t| t.to_string()),
+            message,
+        };
+        on_event(self.snapshot(Some(entry)));
+    }
+
+    pub fn begin_reload<F>(&mut self, on_event: &mut F)
+    where
+        F: FnMut(RuleSetSyncProgressEvent),
+    {
+        self.phase = "reload".to_string();
+        self.current_tag = None;
+        if self.core_running {
+            self.emit_log(
+                on_event,
+                "info",
+                None,
+                "Reloading active proxy core with updated rule-sets...".to_string(),
+            );
+        } else {
+            self.emit_log(
+                on_event,
+                "info",
+                None,
+                "Proxy core is idle; skipping hot reload (cached rule-sets apply on next start)."
+                    .to_string(),
+            );
+        }
+    }
+
+    pub fn finish_reload<F>(&mut self, on_event: &mut F, reloaded: bool, reload_ms: u64, note: Option<&str>)
+    where
+        F: FnMut(RuleSetSyncProgressEvent),
+    {
+        self.step_durations_ms.reload = Some(reload_ms);
+        self.reloaded = Some(reloaded);
+        self.phase = "done".to_string();
+        self.current_tag = None;
+
+        let summary = if let Some(extra) = note {
+            extra.to_string()
+        } else if self.items.is_empty() {
+            "No active rule-set references to sync.".to_string()
+        } else if self.failed_count == 0 && self.fallback_count == 0 {
+            format!(
+                "Sync complete: {}/{} rule-sets updated ({}) in {:.2}s{}",
+                self.succeeded,
+                self.items.len(),
+                format_bytes_human(self.total_bytes),
+                self.elapsed_ms() as f64 / 1000.0,
+                if reloaded { " (core reloaded)" } else { "" }
+            )
+        } else {
+            format!(
+                "Sync finished with fallback: {} updated, {} cached fallback, {} failed ({}) in {:.2}s",
+                self.succeeded,
+                self.fallback_count,
+                self.failed_count,
+                format_bytes_human(self.total_bytes),
+                self.elapsed_ms() as f64 / 1000.0,
+            )
+        };
+        let level = if self.failed_count > 0 {
+            "error"
+        } else if self.fallback_count > 0 {
+            "warn"
+        } else {
+            "ok"
+        };
+        self.emit_log(on_event, level, None, summary);
+    }
+
+    pub fn finish_cancelled<F>(&mut self, on_event: &mut F)
+    where
+        F: FnMut(RuleSetSyncProgressEvent),
+    {
+        self.cancelled = true;
+        self.phase = "cancelled".to_string();
+        self.current_tag = None;
+        for item in &mut self.items {
+            if item.state == "pending" || item.state == "downloading" || item.state == "verifying" {
+                item.state = "cancelled".to_string();
+            }
+        }
+        self.emit_log(
+            on_event,
+            "warn",
+            None,
+            format!(
+                "Sync cancelled by user after {:.2}s ({}/{} completed; existing cache preserved).",
+                self.elapsed_ms() as f64 / 1000.0,
+                self.completed,
+                self.items.len(),
+            ),
+        );
+    }
+}
+
+/// Validates that `data` starts with the official `SRS` binary magic header and returns
+/// the SRS format version byte (`data[3]`). Rejects empty payloads and HTML error pages
+/// returned with HTTP 200 by misconfigured mirrors or captive portals.
+pub fn validate_srs_binary(data: &[u8]) -> Result<u8> {
+    if data.len() < 4 {
+        return Err(anyhow!(
+            "Invalid .srs payload: too short ({} bytes)",
+            data.len()
+        ));
+    }
+    if &data[0..3] != b"SRS" {
+        return Err(anyhow!(
+            "Invalid .srs binary header (expected 'SRS', got {:02x} {:02x} {:02x})",
+            data[0],
+            data[1],
+            data[2]
+        ));
+    }
+    let version = data[3];
+    if version == 0 || version > 16 {
+        return Err(anyhow!("Unsupported .srs binary version {}", version));
+    }
+    Ok(version)
+}
+
+/// Formats a concise human-readable mirror identifier from a candidate download URL.
+pub fn mirror_label_for_url(url: &str) -> String {
+    if url.contains("cdn.jsdelivr.net/gh/SagerNet/") {
+        return "jsDelivr (SagerNet)".to_string();
+    }
+    if url.contains("cdn.jsdelivr.net/gh/MetaCubeX/") {
+        return "jsDelivr (MetaCubeX)".to_string();
+    }
+    if url.contains("ghfast.top/") {
+        return "ghfast.top".to_string();
+    }
+    if url.contains("raw.githubusercontent.com/SagerNet/") {
+        return "GitHub Raw (SagerNet)".to_string();
+    }
+    if url.contains("raw.githubusercontent.com/MetaCubeX/") {
+        return "GitHub Raw (MetaCubeX)".to_string();
+    }
+    url.split("://")
+        .nth(1)
+        .and_then(|rest| rest.split('/').next())
+        .filter(|host| !host.is_empty())
+        .unwrap_or("custom-mirror")
+        .to_string()
+}
+
+fn format_bytes_human(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{} B", bytes)
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{:.2} MB", bytes as f64 / (1024.0 * 1024.0))
+    }
 }
 
 /// Builds candidate download URLs for official SagerNet sing-geosite / sing-geoip binary `.srs`
@@ -154,6 +464,407 @@ impl RuleCache {
         Some(matched)
     }
 
+    /// Executes a detailed, cancellable multi-stage sync for `target_tags` using `default_rule_set_urls`,
+    /// emitting live `RuleSetSyncProgressEvent` updates across phases `collect`, `channel`, `download`,
+    /// and `verify`. Callers should invoke `tracker.begin_reload` and `tracker.finish_reload` (or
+    /// `tracker.finish_cancelled`) to complete the 5th phase (`reload`).
+    pub async fn sync_tags_with_progress<F>(
+        &self,
+        run_id: String,
+        target_tags: &[String],
+        local_proxy_port: Option<u16>,
+        core_running: bool,
+        cancel: Option<&AtomicBool>,
+        on_event: &mut F,
+    ) -> (RuleSetSyncTracker, Vec<RuleSetStatus>)
+    where
+        F: FnMut(RuleSetSyncProgressEvent),
+    {
+        self.sync_tags_with_url_builder(
+            run_id,
+            target_tags,
+            local_proxy_port,
+            core_running,
+            cancel,
+            default_rule_set_urls,
+            on_event,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn sync_tags_with_url_builder<F, U>(
+        &self,
+        run_id: String,
+        target_tags: &[String],
+        local_proxy_port: Option<u16>,
+        core_running: bool,
+        cancel: Option<&AtomicBool>,
+        url_builder: U,
+        on_event: &mut F,
+    ) -> (RuleSetSyncTracker, Vec<RuleSetStatus>)
+    where
+        F: FnMut(RuleSetSyncProgressEvent),
+        U: Fn(&str) -> Vec<String>,
+    {
+        let started_at = Instant::now();
+        let collect_start = Instant::now();
+
+        let mut items = Vec::with_capacity(target_tags.len());
+        let mut already_cached_count = 0usize;
+        for raw_tag in target_tags {
+            let safe_tag = sanitize_tag(raw_tag);
+            let existing = self
+                .dir
+                .join(format!("{}.srs", safe_tag))
+                .metadata()
+                .map(|m| m.len())
+                .unwrap_or(0);
+            if existing > 0 {
+                already_cached_count += 1;
+            }
+            items.push(RuleSetSyncItemSnapshot {
+                tag: safe_tag,
+                state: "pending".to_string(),
+                bytes: existing,
+                previous_bytes: existing,
+                srs_version: None,
+                mirror: None,
+                via: None,
+                elapsed_ms: None,
+                attempts: 0,
+                error: None,
+            });
+        }
+
+        let active_channel = match local_proxy_port {
+            Some(port) => format!("proxy:{} -> direct", port),
+            None => "direct".to_string(),
+        };
+
+        let mut tracker = RuleSetSyncTracker {
+            run_id,
+            started_at,
+            phase: "collect".to_string(),
+            step_durations_ms: RuleSetSyncStepDurations::default(),
+            items,
+            completed: 0,
+            succeeded: 0,
+            fallback_count: 0,
+            failed_count: 0,
+            total_bytes: 0,
+            current_tag: None,
+            active_channel,
+            active_mirror: None,
+            cache_dir: self.dir.to_string_lossy().to_string(),
+            core_running,
+            reloaded: None,
+            cancelled: false,
+        };
+
+        tracker.emit_log(
+            on_event,
+            "info",
+            None,
+            format!(
+                "Resolved {} target rule-set{} ({} cached locally, {} missing).",
+                tracker.items.len(),
+                if tracker.items.len() == 1 { "" } else { "s" },
+                already_cached_count,
+                tracker.items.len().saturating_sub(already_cached_count),
+            ),
+        );
+        let collect_ms = collect_start.elapsed().as_millis() as u64;
+        tracker.step_durations_ms.collect = Some(collect_ms);
+
+        if is_cancelled(cancel) {
+            tracker.finish_cancelled(on_event);
+            return (tracker, Vec::new());
+        }
+
+        // Phase 2: Prepare download channels (reused HTTP clients).
+        let channel_start = Instant::now();
+        tracker.phase = "channel".to_string();
+        let proxy_client = local_proxy_port.and_then(|port| build_http_client(Some(port)).ok());
+        let direct_client = build_http_client(None).ok();
+        let channel_msg = match (local_proxy_port, proxy_client.is_some()) {
+            (Some(port), true) => format!(
+                "Prepared dual channel: local proxy 127.0.0.1:{} with direct CDN mirror fallback.",
+                port
+            ),
+            (Some(port), false) => format!(
+                "Local proxy 127.0.0.1:{} client unavailable; using direct CDN mirrors.",
+                port
+            ),
+            (None, _) => {
+                "Prepared direct mirror channel (jsDelivr / MetaCubeX / GitHub Raw / ghfast)."
+                    .to_string()
+            }
+        };
+        let channel_ms = channel_start.elapsed().as_millis() as u64;
+        tracker.step_durations_ms.channel = Some(channel_ms);
+        tracker.emit_log(on_event, "info", None, channel_msg);
+
+        if tracker.items.is_empty() {
+            tracker.step_durations_ms.download = Some(0);
+            tracker.step_durations_ms.verify = Some(0);
+            return (tracker, Vec::new());
+        }
+
+        if is_cancelled(cancel) {
+            tracker.finish_cancelled(on_event);
+            return (tracker, Vec::new());
+        }
+
+        // Phase 3: Download each rule-set with mirror fallback + SRS binary verification.
+        tracker.phase = "download".to_string();
+        let download_phase_start = Instant::now();
+        let mut verify_accum_ms: u64 = 0;
+        let mut statuses = Vec::with_capacity(tracker.items.len());
+        let total = tracker.items.len();
+
+        for idx in 0..total {
+            if is_cancelled(cancel) {
+                tracker.finish_cancelled(on_event);
+                return (tracker, statuses);
+            }
+
+            let tag = tracker.items[idx].tag.clone();
+            let dest = self.dir.join(format!("{}.srs", tag));
+            let urls = url_builder(&tag);
+            let item_start = Instant::now();
+
+            tracker.current_tag = Some(tag.clone());
+            tracker.items[idx].state = "downloading".to_string();
+            tracker.emit_log(
+                on_event,
+                "info",
+                Some(&tag),
+                format!(
+                    "[{}/{}] Syncing {} ({} candidate mirrors)...",
+                    idx + 1,
+                    total,
+                    tag,
+                    urls.len()
+                ),
+            );
+
+            let mut channels: Vec<(Option<u16>, String, &reqwest::Client)> = Vec::new();
+            if let (Some(port), Some(client)) = (local_proxy_port, proxy_client.as_ref()) {
+                channels.push((Some(port), format!("proxy:{}", port), client));
+            }
+            if let Some(client) = direct_client.as_ref() {
+                channels.push((None, "direct".to_string(), client));
+            }
+
+            let mut last_error: Option<String> = None;
+            let mut updated_status: Option<RuleSetStatus> = None;
+            let mut was_cancelled = false;
+
+            'channels: for (_port, via_label, client) in channels {
+                for url in &urls {
+                    if is_cancelled(cancel) {
+                        was_cancelled = true;
+                        break 'channels;
+                    }
+                    let mirror_label = mirror_label_for_url(url);
+                    tracker.items[idx].attempts += 1;
+                    tracker.active_mirror = Some(mirror_label.clone());
+                    let attempt_start = Instant::now();
+
+                    match fetch_bytes_with_client(client, url, cancel).await {
+                        Ok(bytes) => {
+                            let fetch_ms = attempt_start.elapsed().as_millis() as u64;
+                            tracker.items[idx].state = "verifying".to_string();
+                            let verify_start = Instant::now();
+                            match validate_srs_binary(&bytes) {
+                                Ok(srs_version) => match write_atomic(&dest, &bytes) {
+                                    Ok(()) => {
+                                        verify_accum_ms = verify_accum_ms
+                                            .saturating_add(verify_start.elapsed().as_millis() as u64);
+                                        let len = bytes.len() as u64;
+                                        let total_item_ms = item_start.elapsed().as_millis() as u64;
+                                        tracker.items[idx].state = "updated".to_string();
+                                        tracker.items[idx].bytes = len;
+                                        tracker.items[idx].srs_version = Some(srs_version);
+                                        tracker.items[idx].mirror = Some(mirror_label.clone());
+                                        tracker.items[idx].via = Some(via_label.clone());
+                                        tracker.items[idx].elapsed_ms = Some(total_item_ms);
+                                        tracker.items[idx].error = None;
+                                        tracker.completed += 1;
+                                        tracker.succeeded += 1;
+                                        tracker.total_bytes = tracker.total_bytes.saturating_add(len);
+                                        tracker.emit_log(
+                                            on_event,
+                                            "ok",
+                                            Some(&tag),
+                                            format!(
+                                                "[{}/{}] {} <- {} ({}) {} in {} ms (SRS v{} verified)",
+                                                idx + 1,
+                                                total,
+                                                tag,
+                                                mirror_label,
+                                                via_label,
+                                                format_bytes_human(len),
+                                                fetch_ms,
+                                                srs_version,
+                                            ),
+                                        );
+                                        updated_status = Some(RuleSetStatus {
+                                            tag: tag.clone(),
+                                            cached_locally: true,
+                                            bytes: len,
+                                            fallback_mode: false,
+                                        });
+                                        break 'channels;
+                                    }
+                                    Err(e) => {
+                                        let msg = format!("atomic write failed: {}", e);
+                                        last_error = Some(msg.clone());
+                                        tracker.emit_log(
+                                            on_event,
+                                            "warn",
+                                            Some(&tag),
+                                            format!("[{}/{}] {} {}", idx + 1, total, tag, msg),
+                                        );
+                                    }
+                                },
+                                Err(e) => {
+                                    verify_accum_ms = verify_accum_ms
+                                        .saturating_add(verify_start.elapsed().as_millis() as u64);
+                                    let msg = format!("{} ({}): {}", mirror_label, via_label, e);
+                                    last_error = Some(msg.clone());
+                                    tracker.emit_log(
+                                        on_event,
+                                        "warn",
+                                        Some(&tag),
+                                        format!(
+                                            "[{}/{}] {} rejected payload from {} ({}): {}; trying next mirror",
+                                            idx + 1,
+                                            total,
+                                            tag,
+                                            mirror_label,
+                                            via_label,
+                                            e,
+                                        ),
+                                    );
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            if is_cancelled(cancel) || e.to_string().contains("SYNC_CANCELLED") {
+                                was_cancelled = true;
+                                break 'channels;
+                            }
+                            let brief = compact_error_message(&e.to_string());
+                            last_error = Some(format!("{} ({}): {}", mirror_label, via_label, brief));
+                            tracker.emit_log(
+                                on_event,
+                                "warn",
+                                Some(&tag),
+                                format!(
+                                    "[{}/{}] {} via {} ({}) failed: {}",
+                                    idx + 1,
+                                    total,
+                                    tag,
+                                    mirror_label,
+                                    via_label,
+                                    brief,
+                                ),
+                            );
+                        }
+                    }
+                }
+            }
+
+            if was_cancelled {
+                tracker.finish_cancelled(on_event);
+                return (tracker, statuses);
+            }
+
+            if let Some(st) = updated_status {
+                statuses.push(st);
+            } else {
+                let existing_len = dest.metadata().map(|m| m.len()).unwrap_or(0);
+                let total_item_ms = item_start.elapsed().as_millis() as u64;
+                tracker.completed += 1;
+                tracker.items[idx].elapsed_ms = Some(total_item_ms);
+                tracker.items[idx].error = last_error.clone();
+                if existing_len > 0 {
+                    tracker.fallback_count += 1;
+                    tracker.items[idx].state = "fallback".to_string();
+                    tracker.items[idx].bytes = existing_len;
+                    tracker.emit_log(
+                        on_event,
+                        "warn",
+                        Some(&tag),
+                        format!(
+                            "[{}/{}] {} unreachable across all mirrors; keeping cached local .srs ({})",
+                            idx + 1,
+                            total,
+                            tag,
+                            format_bytes_human(existing_len),
+                        ),
+                    );
+                } else {
+                    tracker.failed_count += 1;
+                    tracker.items[idx].state = "failed".to_string();
+                    tracker.items[idx].bytes = 0;
+                    tracker.emit_log(
+                        on_event,
+                        "error",
+                        Some(&tag),
+                        format!(
+                            "[{}/{}] {} failed on all mirrors (no local cache; falling back to inline suffixes)",
+                            idx + 1,
+                            total,
+                            tag,
+                        ),
+                    );
+                }
+                statuses.push(RuleSetStatus {
+                    tag,
+                    cached_locally: existing_len > 0,
+                    bytes: existing_len,
+                    fallback_mode: true,
+                });
+            }
+        }
+
+        let download_total_ms = download_phase_start.elapsed().as_millis() as u64;
+        tracker.step_durations_ms.download = Some(download_total_ms);
+
+        // Phase 4: Verify cached .srs integrity on disk.
+        tracker.phase = "verify".to_string();
+        tracker.current_tag = None;
+        let verify_pass_start = Instant::now();
+        let mut verified_on_disk = 0usize;
+        for item in &tracker.items {
+            let path = self.dir.join(format!("{}.srs", item.tag));
+            if let Ok(head) = read_file_head(&path, 4) {
+                if validate_srs_binary(&head).is_ok() {
+                    verified_on_disk += 1;
+                }
+            }
+        }
+        let verify_total_ms =
+            verify_accum_ms.saturating_add(verify_pass_start.elapsed().as_millis() as u64);
+        tracker.step_durations_ms.verify = Some(verify_total_ms);
+        tracker.emit_log(
+            on_event,
+            if verified_on_disk == total { "ok" } else { "warn" },
+            None,
+            format!(
+                "Verified {}/{} binary .srs files on disk ({} downloaded this run).",
+                verified_on_disk,
+                total,
+                format_bytes_human(tracker.total_bytes),
+            ),
+        );
+
+        (tracker, statuses)
+    }
+
     /// Attempts multi-mirror download (via active local proxy first, then direct CDN/mirrors).
     pub async fn refresh_rule_set_auto(
         &self,
@@ -165,9 +876,27 @@ impl RuleCache {
         let urls = default_rule_set_urls(&safe_tag);
 
         if let Some(port) = local_proxy_port {
+            if let Ok(client) = build_http_client(Some(port)) {
+                for url in &urls {
+                    if let Ok(bytes) = fetch_bytes_with_client(&client, url, None).await {
+                        if validate_srs_binary(&bytes).is_ok() && write_atomic(&dest, &bytes).is_ok()
+                        {
+                            return RuleSetStatus {
+                                tag: safe_tag,
+                                cached_locally: true,
+                                bytes: bytes.len() as u64,
+                                fallback_mode: false,
+                            };
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Ok(client) = build_http_client(None) {
             for url in &urls {
-                if let Ok(bytes) = fetch_bytes(url, Some(port)).await {
-                    if write_atomic(&dest, &bytes).is_ok() {
+                if let Ok(bytes) = fetch_bytes_with_client(&client, url, None).await {
+                    if validate_srs_binary(&bytes).is_ok() && write_atomic(&dest, &bytes).is_ok() {
                         return RuleSetStatus {
                             tag: safe_tag,
                             cached_locally: true,
@@ -175,19 +904,6 @@ impl RuleCache {
                             fallback_mode: false,
                         };
                     }
-                }
-            }
-        }
-
-        for url in &urls {
-            if let Ok(bytes) = fetch_bytes(url, None).await {
-                if write_atomic(&dest, &bytes).is_ok() {
-                    return RuleSetStatus {
-                        tag: safe_tag,
-                        cached_locally: true,
-                        bytes: bytes.len() as u64,
-                        fallback_mode: false,
-                    };
                 }
             }
         }
@@ -214,8 +930,24 @@ impl RuleCache {
 
         // Channel 1: Try via local proxy if available.
         if let Some(port) = local_proxy_port {
-            if let Ok(bytes) = fetch_bytes(remote_url, Some(port)).await {
-                if write_atomic(&dest, &bytes).is_ok() {
+            if let Ok(client) = build_http_client(Some(port)) {
+                if let Ok(bytes) = fetch_bytes_with_client(&client, remote_url, None).await {
+                    if validate_srs_binary(&bytes).is_ok() && write_atomic(&dest, &bytes).is_ok() {
+                        return RuleSetStatus {
+                            tag: safe_tag,
+                            cached_locally: true,
+                            bytes: bytes.len() as u64,
+                            fallback_mode: false,
+                        };
+                    }
+                }
+            }
+        }
+
+        // Channel 2: Try direct download.
+        if let Ok(client) = build_http_client(None) {
+            if let Ok(bytes) = fetch_bytes_with_client(&client, remote_url, None).await {
+                if validate_srs_binary(&bytes).is_ok() && write_atomic(&dest, &bytes).is_ok() {
                     return RuleSetStatus {
                         tag: safe_tag,
                         cached_locally: true,
@@ -223,18 +955,6 @@ impl RuleCache {
                         fallback_mode: false,
                     };
                 }
-            }
-        }
-
-        // Channel 2: Try direct download.
-        if let Ok(bytes) = fetch_bytes(remote_url, None).await {
-            if write_atomic(&dest, &bytes).is_ok() {
-                return RuleSetStatus {
-                    tag: safe_tag,
-                    cached_locally: true,
-                    bytes: bytes.len() as u64,
-                    fallback_mode: false,
-                };
             }
         }
 
@@ -249,7 +969,11 @@ impl RuleCache {
     }
 }
 
-async fn fetch_bytes(url: &str, proxy_port: Option<u16>) -> Result<Vec<u8>> {
+fn is_cancelled(cancel: Option<&AtomicBool>) -> bool {
+    cancel.is_some_and(|flag| flag.load(Ordering::Relaxed))
+}
+
+fn build_http_client(proxy_port: Option<u16>) -> Result<reqwest::Client> {
     let mut builder = reqwest::Client::builder()
         .user_agent("Bypax/0.1")
         .connect_timeout(Duration::from_secs(6))
@@ -259,16 +983,65 @@ async fn fetch_bytes(url: &str, proxy_port: Option<u16>) -> Result<Vec<u8>> {
     } else {
         builder = builder.no_proxy();
     }
-    let client = builder.build()?;
-    let resp = client.get(url).send().await?;
-    if !resp.status().is_success() {
-        return Err(anyhow!("HTTP {}", resp.status()));
+    Ok(builder.build()?)
+}
+
+async fn wait_for_cancel(cancel: &AtomicBool) {
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(80)).await;
     }
-    let bytes = resp.bytes().await?.to_vec();
-    if bytes.is_empty() {
-        return Err(anyhow!("Empty .srs payload"));
+}
+
+async fn fetch_bytes_with_client(
+    client: &reqwest::Client,
+    url: &str,
+    cancel: Option<&AtomicBool>,
+) -> Result<Vec<u8>> {
+    if is_cancelled(cancel) {
+        return Err(anyhow!("SYNC_CANCELLED"));
     }
-    Ok(bytes)
+
+    let request_fut = async {
+        let resp = client.get(url).send().await?;
+        if !resp.status().is_success() {
+            return Err(anyhow!("HTTP {}", resp.status()));
+        }
+        let bytes = resp.bytes().await?.to_vec();
+        if bytes.is_empty() {
+            return Err(anyhow!("Empty .srs payload"));
+        }
+        Ok(bytes)
+    };
+
+    if let Some(flag) = cancel {
+        tokio::select! {
+            res = request_fut => res,
+            _ = wait_for_cancel(flag) => Err(anyhow!("SYNC_CANCELLED")),
+        }
+    } else {
+        request_fut.await
+    }
+}
+
+fn read_file_head(path: &Path, len: usize) -> Result<Vec<u8>> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)?;
+    let mut buf = vec![0u8; len];
+    let n = file.read(&mut buf)?;
+    buf.truncate(n);
+    Ok(buf)
+}
+
+fn compact_error_message(raw: &str) -> String {
+    let single_line = raw.lines().next().unwrap_or(raw).trim();
+    if single_line.len() > 140 {
+        format!("{}...", &single_line[..137])
+    } else {
+        single_line.to_string()
+    }
 }
 
 fn write_atomic(dest: &Path, data: &[u8]) -> Result<()> {

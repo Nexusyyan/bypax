@@ -36,7 +36,7 @@ use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::broadcast;
@@ -132,6 +132,7 @@ pub struct RouterRuntime {
     reload_lock: tokio::sync::Mutex<()>,
     fallback_watchdog: Arc<FallbackWatchdog>,
     group_probe_port: AtomicU16,
+    rule_set_sync_cancel: Mutex<Option<Arc<AtomicBool>>>,
 }
 
 impl RouterRuntime {
@@ -221,6 +222,7 @@ impl RouterRuntime {
             reload_lock: tokio::sync::Mutex::new(()),
             fallback_watchdog: Arc::new(FallbackWatchdog::new()),
             group_probe_port: AtomicU16::new(0),
+            rule_set_sync_cancel: Mutex::new(None),
         });
         rt.push_log("info", "Bypax Router daemon initialized");
         Ok(rt)
@@ -1489,11 +1491,141 @@ impl RouterRuntime {
                     .get("tags")
                     .and_then(|v| serde_json::from_value(v.clone()).ok())
                     .unwrap_or_default();
-                let report = self.sync_geo_and_rulesets(tags).await;
+                let (target_tags, proxy_port, core_running) = {
+                    let store = self
+                        .store
+                        .lock()
+                        .map_err(|_| anyhow!("store lock poisoned"))?;
+                    let settings = store.load_settings()?;
+                    let rules = store.list_rules()?;
+                    let running = self.is_core_running();
+
+                    let mut set: HashSet<String> = HashSet::new();
+                    if tags.is_empty() {
+                        for r in rules.iter().filter(|r| r.enabled) {
+                            if let Some(ref tag) = r.rule_set {
+                                let clean = tag.trim();
+                                if !clean.is_empty() {
+                                    set.insert(clean.to_string());
+                                }
+                            }
+                        }
+                        for cr in settings.dns_custom_rules.iter().filter(|r| r.enabled) {
+                            if let Some(ref tag) = cr.rule_set {
+                                let clean = tag.trim();
+                                if !clean.is_empty() {
+                                    set.insert(clean.to_string());
+                                }
+                            }
+                        }
+                        if set.contains("geosite-cn") {
+                            set.insert("geoip-cn".to_string());
+                        }
+                    } else {
+                        for t in tags {
+                            let clean = t.trim();
+                            if !clean.is_empty() {
+                                set.insert(clean.to_string());
+                            }
+                        }
+                    }
+                    let mut sorted: Vec<String> = set.into_iter().collect();
+                    sorted.sort();
+                    (
+                        sorted,
+                        if running && settings.mixed_port > 0 {
+                            Some(settings.mixed_port)
+                        } else {
+                            None
+                        },
+                        running,
+                    )
+                };
+
+                let cancel_flag = Arc::new(AtomicBool::new(false));
+                if let Ok(mut guard) = self.rule_set_sync_cancel.lock() {
+                    if let Some(prev) = guard.replace(Arc::clone(&cancel_flag)) {
+                        prev.store(true, Ordering::Relaxed);
+                    }
+                }
+
+                let run_id = format!("rs-{}", chrono::Utc::now().timestamp_millis());
+                let tx = self.events_tx.clone();
+                let mut emit_progress = |ev: bypax_core::rule_cache::RuleSetSyncProgressEvent| {
+                    let _ = tx.send(RouterSseEvent {
+                        event: "bypax-ruleset-sync-progress".to_string(),
+                        payload: serde_json::to_value(ev).unwrap_or(Value::Null),
+                    });
+                };
+
+                let (mut tracker, _statuses) = self
+                    .rule_cache
+                    .sync_tags_with_progress(
+                        run_id.clone(),
+                        &target_tags,
+                        proxy_port,
+                        core_running,
+                        Some(&cancel_flag),
+                        &mut emit_progress,
+                    )
+                    .await;
+
+                if let Ok(mut guard) = self.rule_set_sync_cancel.lock() {
+                    if guard
+                        .as_ref()
+                        .is_some_and(|existing| Arc::ptr_eq(existing, &cancel_flag))
+                    {
+                        *guard = None;
+                    }
+                }
+
+                let mut reloaded = false;
+                if !tracker.is_cancelled() {
+                    tracker.begin_reload(&mut emit_progress);
+                    let reload_start = Instant::now();
+                    let mut reload_note: Option<String> = None;
+                    if core_running && !target_tags.is_empty() {
+                        match self.start_or_reload_transactional(false).await {
+                            Ok(_) => reloaded = true,
+                            Err(err) => {
+                                reload_note = Some(format!(
+                                    "Rule-sets cached, but router core reload failed: {}",
+                                    err
+                                ));
+                            }
+                        }
+                    }
+                    let reload_ms = reload_start.elapsed().as_millis() as u64;
+                    tracker.finish_reload(
+                        &mut emit_progress,
+                        reloaded,
+                        reload_ms,
+                        reload_note.as_deref(),
+                    );
+                }
+
+                self.emit_state_sync();
                 Ok(json!({
-                    "statuses": report.rule_sets,
+                    "statuses": self.rule_cache.list_cached(),
                     "compiled": self.compile_current()?,
+                    "runId": run_id,
+                    "cancelled": tracker.is_cancelled(),
+                    "total": target_tags.len(),
+                    "succeeded": tracker.succeeded(),
+                    "fallbackCount": tracker.fallback_count(),
+                    "failedCount": tracker.failed_count(),
+                    "totalBytes": tracker.total_bytes(),
+                    "elapsedMs": tracker.elapsed_ms(),
+                    "reloaded": reloaded,
                 }))
+            }
+            "cancel_rule_set_sync" => {
+                if let Ok(guard) = self.rule_set_sync_cancel.lock() {
+                    if let Some(flag) = guard.as_ref() {
+                        flag.store(true, Ordering::Relaxed);
+                    }
+                }
+                Ok(json!(null))
             }
             "test_route_target" => {
                 let input = params["input"]
