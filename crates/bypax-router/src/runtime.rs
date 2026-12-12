@@ -22,6 +22,9 @@ use bypax_core::model::{
 use bypax_core::parser::parse_payload;
 use bypax_core::route_eval::evaluate_route_target_with_groups;
 use bypax_core::rule_cache::RuleCache;
+use bypax_core::speedtest::{
+    run_speed_test_batch, SpeedTestContext, SpeedTestOptions, SpeedTestProgressEvent,
+};
 use bypax_core::storage::{rule_preset_catalog, DataPaths, Store};
 use bypax_core::supervisor::{CoreSupervisor, LogRing, MAX_LOG_RING_ENTRIES};
 use bypax_core::tester::{
@@ -133,6 +136,7 @@ pub struct RouterRuntime {
     fallback_watchdog: Arc<FallbackWatchdog>,
     group_probe_port: AtomicU16,
     rule_set_sync_cancel: Mutex<Option<Arc<AtomicBool>>>,
+    speed_test_cancel: Mutex<Option<Arc<AtomicBool>>>,
 }
 
 impl RouterRuntime {
@@ -223,6 +227,7 @@ impl RouterRuntime {
             fallback_watchdog: Arc::new(FallbackWatchdog::new()),
             group_probe_port: AtomicU16::new(0),
             rule_set_sync_cancel: Mutex::new(None),
+            speed_test_cancel: Mutex::new(None),
         });
         rt.push_log("info", "Bypax Router daemon initialized");
         Ok(rt)
@@ -1621,6 +1626,127 @@ impl RouterRuntime {
             }
             "cancel_rule_set_sync" => {
                 if let Ok(guard) = self.rule_set_sync_cancel.lock() {
+                    if let Some(flag) = guard.as_ref() {
+                        flag.store(true, Ordering::Relaxed);
+                    }
+                }
+                Ok(json!(null))
+            }
+            "run_speed_test" => {
+                let target_ids: Vec<String> = params
+                    .get("targetIds")
+                    .and_then(|v| serde_json::from_value(v.clone()).ok())
+                    .unwrap_or_default();
+                if target_ids.is_empty() {
+                    return Err(anyhow!("No speed test targets provided"));
+                }
+                let provider = params
+                    .get("provider")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string());
+                let preset = params
+                    .get("preset")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string());
+                let threads = params
+                    .get("threads")
+                    .and_then(|v| v.as_u64())
+                    .map(|n| n.clamp(1, 8) as u8);
+                let download_only = params
+                    .get("downloadOnly")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+
+                let (settings, nodes, chains, groups, core_running) = {
+                    let store = self
+                        .store
+                        .lock()
+                        .map_err(|_| anyhow!("store lock poisoned"))?;
+                    (
+                        store.load_settings()?,
+                        store.list_nodes()?,
+                        store.list_proxy_chains()?,
+                        store.list_groups()?,
+                        self.is_core_running(),
+                    )
+                };
+
+                let sing_box_path = self
+                    .core_manager
+                    .resolve_binary_path()
+                    .unwrap_or_else(|| self.core_manager.binary_path());
+
+                let cancel_flag = Arc::new(AtomicBool::new(false));
+                if let Ok(mut guard) = self.speed_test_cancel.lock() {
+                    if let Some(prev) = guard.replace(Arc::clone(&cancel_flag)) {
+                        prev.store(true, Ordering::Relaxed);
+                    }
+                }
+
+                let opts = SpeedTestOptions {
+                    provider: provider
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| settings.speed_test_provider.clone()),
+                    preset: preset
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| settings.speed_test_preset.clone()),
+                    threads: threads.unwrap_or(settings.speed_test_threads).clamp(1, 8),
+                    download_only,
+                    custom_download_url: settings.speed_test_download_url.clone(),
+                    custom_upload_url: settings.speed_test_upload_url.clone(),
+                    local_dns_server: Some(settings.dns_local_server.clone()),
+                    dns_strategy: Some(settings.dns_strategy.clone()),
+                };
+
+                let ctx = SpeedTestContext {
+                    sing_box_path: &sing_box_path,
+                    xray_path: None,
+                    active_mixed_port: if core_running && settings.mixed_port > 0 {
+                        Some(settings.mixed_port)
+                    } else {
+                        None
+                    },
+                    main_node_id: settings.main_node_id.as_deref(),
+                    nodes: &nodes,
+                    chains: &chains,
+                    groups: &groups,
+                };
+
+                let run_id = format!("st-{}", chrono::Utc::now().timestamp_millis());
+                let tx = self.events_tx.clone();
+                let res = run_speed_test_batch(
+                    run_id,
+                    &target_ids,
+                    &ctx,
+                    &opts,
+                    Some(&cancel_flag),
+                    move |ev: SpeedTestProgressEvent| {
+                        let _ = tx.send(RouterSseEvent {
+                            event: "bypax-speedtest-progress".to_string(),
+                            payload: serde_json::to_value(ev).unwrap_or(Value::Null),
+                        });
+                    },
+                    |tid, info| {
+                        if let Ok(store) = self.store.lock() {
+                            let _ = store.record_speed_test(tid, info);
+                        }
+                    },
+                )
+                .await;
+
+                if let Ok(mut guard) = self.speed_test_cancel.lock() {
+                    if guard
+                        .as_ref()
+                        .is_some_and(|existing| Arc::ptr_eq(existing, &cancel_flag))
+                    {
+                        *guard = None;
+                    }
+                }
+                self.emit_state_sync();
+                Ok(serde_json::to_value(res)?)
+            }
+            "cancel_speed_test" => {
+                if let Ok(guard) = self.speed_test_cancel.lock() {
                     if let Some(flag) = guard.as_ref() {
                         flag.store(true, Ordering::Relaxed);
                     }

@@ -997,6 +997,9 @@ fn match_subscription_nodes(
             if node.exit_ip.is_none() {
                 node.exit_ip = old.exit_ip.clone();
             }
+            if node.speed_test.is_none() {
+                node.speed_test = old.speed_test.clone();
+            }
             let diffs = diff_node_parameters(old, &node);
             if diffs.is_empty() {
                 unchanged_count += 1;
@@ -2749,6 +2752,69 @@ impl Store {
         )
     }
 
+    pub fn update_node_speed_test(
+        &self,
+        id: &str,
+        info: &crate::model::SpeedTestInfo,
+    ) -> Result<()> {
+        let existing: Option<String> = self
+            .conn
+            .query_row("SELECT payload FROM nodes WHERE id = ?1", params![id], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        if let Some(raw) = existing {
+            let mut node: NodeIR = serde_json::from_str(&raw)?;
+            node.speed_test = Some(info.clone());
+            let updated = serde_json::to_string(&node)?;
+            self.conn.execute(
+                "UPDATE nodes SET payload = ?2 WHERE id = ?1",
+                params![id, updated],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn update_chain_speed_test(
+        &self,
+        id: &str,
+        info: &crate::model::SpeedTestInfo,
+    ) -> Result<()> {
+        let existing: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT payload FROM proxy_chains WHERE id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(raw) = existing {
+            let mut chain: ProxyChain = serde_json::from_str(&raw)?;
+            chain.speed_test = Some(info.clone());
+            let updated = serde_json::to_string(&chain)?;
+            self.conn.execute(
+                "UPDATE proxy_chains SET payload = ?2 WHERE id = ?1",
+                params![id, updated],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn record_speed_test(
+        &self,
+        target_id: &str,
+        info: &crate::model::SpeedTestInfo,
+    ) -> Result<()> {
+        if let Some(chain_id) = target_id.strip_prefix("chain:") {
+            return self.update_chain_speed_test(chain_id, info);
+        }
+        if target_id == "direct" || target_id == "active" || target_id.starts_with("group:") {
+            return Ok(());
+        }
+        let clean = target_id.strip_prefix("node:").unwrap_or(target_id);
+        self.update_node_speed_test(clean, info)
+    }
+
     pub fn list_proxy_chains(&self) -> Result<Vec<ProxyChain>> {
         let mut stmt = self
             .conn
@@ -3699,6 +3765,7 @@ mod connection_history_sort_tests {
             enabled: true,
             real_delay_ms: None,
             exit_ip: None,
+            speed_test: None,
             description: None,
             created_at: "2026-01-01T00:00:00Z".to_string(),
         };

@@ -116,6 +116,62 @@ pub struct ExitIpInfo {
     pub checked_at: i64,
 }
 
+fn opt_f64_key(v: Option<f64>) -> Option<i64> {
+    v.map(|x| {
+        if x.is_finite() {
+            (x * 100.0).round() as i64
+        } else {
+            0
+        }
+    })
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpeedTestInfo {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub down_mbps: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub up_mbps: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peak_down_mbps: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peak_up_mbps: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ping_ms: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jitter_ms: Option<f64>,
+    #[serde(default)]
+    pub down_bytes: u64,
+    #[serde(default)]
+    pub up_bytes: u64,
+    pub provider: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub colo: Option<String>,
+    #[serde(default)]
+    pub upload_skipped: bool,
+    pub tested_at: i64,
+}
+
+impl PartialEq for SpeedTestInfo {
+    fn eq(&self, other: &Self) -> bool {
+        opt_f64_key(self.down_mbps) == opt_f64_key(other.down_mbps)
+            && opt_f64_key(self.up_mbps) == opt_f64_key(other.up_mbps)
+            && opt_f64_key(self.peak_down_mbps) == opt_f64_key(other.peak_down_mbps)
+            && opt_f64_key(self.peak_up_mbps) == opt_f64_key(other.peak_up_mbps)
+            && self.ping_ms == other.ping_ms
+            && opt_f64_key(self.jitter_ms) == opt_f64_key(other.jitter_ms)
+            && self.down_bytes == other.down_bytes
+            && self.up_bytes == other.up_bytes
+            && self.provider == other.provider
+            && self.colo == other.colo
+            && self.upload_skipped == other.upload_skipped
+            && self.tested_at == other.tested_at
+    }
+}
+
+impl Eq for SpeedTestInfo {}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NodeIR {
@@ -187,6 +243,8 @@ pub struct NodeIR {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit_ip: Option<ExitIpInfo>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speed_test: Option<SpeedTestInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub raw_uri: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub managed_by: Option<String>,
@@ -243,6 +301,7 @@ impl NodeIR {
             detour: None,
             real_delay_ms: None,
             exit_ip: None,
+            speed_test: None,
             raw_uri: None,
             managed_by: None,
             created_at: chrono::Utc::now().to_rfc3339(),
@@ -356,6 +415,8 @@ pub struct ProxyChain {
     pub real_delay_ms: Option<i32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit_ip: Option<ExitIpInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speed_test: Option<SpeedTestInfo>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
     pub created_at: String,
@@ -1141,6 +1202,18 @@ fn default_exit_ip_provider() -> String {
     "ipwho_is".to_string()
 }
 
+fn default_speed_test_provider() -> String {
+    "auto".to_string()
+}
+
+fn default_speed_test_preset() -> String {
+    "standard".to_string()
+}
+
+fn default_speed_test_threads() -> u8 {
+    4
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum IdleMemoryReclaimMode {
@@ -1292,6 +1365,16 @@ pub struct AppSettings {
     pub exit_ip_custom_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit_ip_custom_auth: Option<String>,
+    #[serde(default = "default_speed_test_provider")]
+    pub speed_test_provider: String,
+    #[serde(default = "default_speed_test_preset")]
+    pub speed_test_preset: String,
+    #[serde(default = "default_speed_test_threads")]
+    pub speed_test_threads: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speed_test_download_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speed_test_upload_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_takeover_sys_proxy: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1330,6 +1413,11 @@ impl AppSettings {
             s.exit_ip_provider.clear();
             s.exit_ip_custom_url = None;
             s.exit_ip_custom_auth = None;
+            s.speed_test_provider.clear();
+            s.speed_test_preset.clear();
+            s.speed_test_threads = 0;
+            s.speed_test_download_url = None;
+            s.speed_test_upload_url = None;
             s.last_takeover_sys_proxy = None;
             s.last_takeover_capture_mode = None;
             s
@@ -1409,6 +1497,11 @@ impl Default for AppSettings {
             exit_ip_provider: default_exit_ip_provider(),
             exit_ip_custom_url: None,
             exit_ip_custom_auth: None,
+            speed_test_provider: default_speed_test_provider(),
+            speed_test_preset: default_speed_test_preset(),
+            speed_test_threads: default_speed_test_threads(),
+            speed_test_download_url: None,
+            speed_test_upload_url: None,
             last_takeover_sys_proxy: None,
             last_takeover_capture_mode: None,
         }

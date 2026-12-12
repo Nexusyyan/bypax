@@ -10,7 +10,7 @@ use crate::model::{
     ExitIpInfo, ExitIpReport, InboundPort, LatencyProgressEvent, LatencyResult, NodeIR,
     OutboundGroup, Protocol, ProxyChain,
 };
-use crate::supervisor::{spawn_managed_process, spawn_managed_xray_process};
+use crate::supervisor::{spawn_managed_process, spawn_managed_xray_process, ManagedProcess};
 use crate::xray_compiler::{
     build_xray_sidecar_config, compile_xray_outbound, XrayBridgeAllocator, XrayBridgeInbound,
 };
@@ -2525,6 +2525,409 @@ pub async fn probe_single_target_exit_ip(
             }
             let _ = std::fs::remove_dir_all(&tmp_dir);
             res
+        }
+    }
+}
+
+/// Isolated zero-disruption loopback SOCKS5 tunnel for a single node (native, pure Xray,
+/// or mixed detour) or `chain:<id>`, automatically tearing down all managed child processes
+/// and temporary config directories on drop.
+pub struct EphemeralTargetTunnel {
+    proxy_url: String,
+    sb_guard: Option<ManagedProcess>,
+    xr_guard: Option<ManagedProcess>,
+    tmp_dir: std::path::PathBuf,
+}
+
+impl EphemeralTargetTunnel {
+    pub fn proxy_url(&self) -> &str {
+        &self.proxy_url
+    }
+}
+
+impl Drop for EphemeralTargetTunnel {
+    fn drop(&mut self) {
+        if let Some(mut sb) = self.sb_guard.take() {
+            sb.terminate();
+        }
+        if let Some(mut xr) = self.xr_guard.take() {
+            xr.terminate();
+        }
+        let _ = std::fs::remove_dir_all(&self.tmp_dir);
+    }
+}
+
+/// Spawns an isolated no-TUN loopback SOCKS5 tunnel bound exclusively to `target_id`
+/// (`node:<id>`, raw `<id>`, or `chain:<id>`). Caller drops the returned guard to tear down.
+#[allow(clippy::too_many_arguments)]
+pub async fn spawn_ephemeral_target_tunnel(
+    sing_box_path: &Path,
+    xray_path: Option<&Path>,
+    target_id: &str,
+    all_nodes: &[NodeIR],
+    all_chains: &[ProxyChain],
+    local_dns_server: Option<&str>,
+    dns_strategy: Option<&str>,
+) -> Result<EphemeralTargetTunnel> {
+    let node_map: HashMap<&str, &NodeIR> = all_nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+
+    if let Some(chain_id) = target_id.strip_prefix("chain:") {
+        let chain = all_chains
+            .iter()
+            .find(|c| c.id == chain_id)
+            .ok_or_else(|| anyhow!("Proxy chain '{}' not found", chain_id))?;
+        if let Err(missing) = validate_chain_hops(chain, &node_map) {
+            return Err(anyhow!(
+                "Proxy chain has invalid or missing hops: {:?}",
+                missing
+            ));
+        }
+        let needs_xray = chain_requires_xray(chain, &node_map);
+        if needs_xray && xray_path.is_none() {
+            return Err(anyhow!("XRAY_NOT_INSTALLED"));
+        }
+        if !sing_box_path.exists() {
+            return Err(anyhow!(
+                "CORE_NOT_INSTALLED: sing-box binary not found at {}",
+                sing_box_path.display()
+            ));
+        }
+
+        let control_port = allocate_free_loopback_port()?;
+        let proxy_port = allocate_free_loopback_port()?;
+        let secret = uuid::Uuid::new_v4().simple().to_string();
+        let tmp_dir =
+            std::env::temp_dir().join(format!("bypax-speed-chain-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp_dir)?;
+        let sb_cfg_path = tmp_dir.join("speed-chain.json");
+        let xr_cfg_path = tmp_dir.join("speed-xray.json");
+
+        let mut outbounds: Vec<Value> = vec![json!({ "type": "direct", "tag": "direct" })];
+        let mut endpoints: Vec<Value> = Vec::new();
+        let base_tag = chain_outbound_tag(&chain.id);
+        let mut xray_acc = XrayCompileAccumulator::new(XrayBridgeAllocator::new());
+        compile_chain_hops_inductive(
+            chain,
+            &node_map,
+            &mut outbounds,
+            &mut endpoints,
+            &mut xray_acc,
+        )?;
+
+        let mut inbounds: Vec<Value> = Vec::new();
+        let mut route_rules: Vec<Value> = xray_acc.build_singbox_front_relay_rules();
+        if let Some(relay_in) = xray_acc.build_singbox_front_relay_inbound() {
+            inbounds.push(relay_in);
+        }
+        inbounds.push(json!({
+            "type": "socks",
+            "tag": "speed-socks",
+            "listen": "127.0.0.1",
+            "listen_port": proxy_port,
+            "users": [{ "username": "speed", "password": &secret }]
+        }));
+        route_rules.push(json!({
+            "inbound": ["speed-socks"],
+            "auth_user": ["speed"],
+            "outbound": base_tag
+        }));
+
+        let xray_probe_ports = xray_acc.probe_ports.clone();
+        let xray_cfg = if xray_acc.has_xray_bridges() {
+            Some(build_xray_sidecar_config(
+                &xray_acc.inbounds,
+                xray_acc.outbounds.clone(),
+                local_dns_server.unwrap_or("223.5.5.5"),
+                dns_strategy.unwrap_or("prefer_ipv4"),
+                "error",
+            ))
+        } else {
+            None
+        };
+        drop(xray_acc);
+
+        let dns_servers = build_ephemeral_dns_servers(local_dns_server);
+        let mut cfg = serde_json::Map::new();
+        cfg.insert("log".to_string(), json!({ "level": "error" }));
+        cfg.insert(
+            "dns".to_string(),
+            json!({ "servers": dns_servers, "final": "dns-local" }),
+        );
+        if !endpoints.is_empty() {
+            cfg.insert("endpoints".to_string(), Value::Array(endpoints));
+        }
+        cfg.insert("inbounds".to_string(), Value::Array(inbounds));
+        cfg.insert("outbounds".to_string(), Value::Array(outbounds));
+        cfg.insert(
+            "route".to_string(),
+            json!({
+                "auto_detect_interface": true,
+                "default_domain_resolver": "dns-local",
+                "rules": route_rules,
+                "final": "direct"
+            }),
+        );
+        cfg.insert(
+            "experimental".to_string(),
+            json!({
+                "clash_api": {
+                    "external_controller": format!("127.0.0.1:{}", control_port),
+                    "secret": &secret
+                }
+            }),
+        );
+        std::fs::write(&sb_cfg_path, serde_json::to_string_pretty(&Value::Object(cfg))?)?;
+
+        let xr_guard = if let (Some(x_cfg), Some(x_path)) = (&xray_cfg, xray_path) {
+            std::fs::write(&xr_cfg_path, serde_json::to_string_pretty(x_cfg)?)?;
+            let proc = spawn_managed_xray_process(x_path, &xr_cfg_path)?;
+            if !wait_for_tcp_ports(&xray_probe_ports, 50).await {
+                drop(proc);
+                let _ = std::fs::remove_dir_all(&tmp_dir);
+                return Err(anyhow!("Isolated Xray sidecar failed to start"));
+            }
+            Some(proc)
+        } else {
+            None
+        };
+
+        let sb_guard = spawn_managed_process(sing_box_path, &sb_cfg_path)?;
+        let mut tunnel = EphemeralTargetTunnel {
+            proxy_url: format!("socks5h://speed:{}@127.0.0.1:{}", secret, proxy_port),
+            sb_guard: Some(sb_guard),
+            xr_guard,
+            tmp_dir,
+        };
+
+        let ctrl = ControlClient::new(control_port, &secret)?;
+        for _ in 0..45 {
+            if ctrl.get_version().await.is_ok()
+                && TcpStream::connect(("127.0.0.1", proxy_port)).await.is_ok()
+            {
+                return Ok(tunnel);
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        // Drop tunnel cleanly on timeout
+        tunnel.proxy_url.clear();
+        return Err(anyhow!("Isolated proxy chain speed-test tunnel failed to start"));
+    }
+
+    let clean_id = target_id.strip_prefix("node:").unwrap_or(target_id);
+    let node = *node_map
+        .get(clean_id)
+        .ok_or_else(|| anyhow!("Node '{}' not found", clean_id))?;
+
+    match classify_node_runtime(node, &node_map) {
+        NodeRuntimeKind::PureXray => {
+            let Some(x_path) = xray_path else {
+                return Err(anyhow!("XRAY_NOT_INSTALLED"));
+            };
+            let tmp_dir =
+                std::env::temp_dir().join(format!("bypax-speed-xray-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&tmp_dir)?;
+            let xr_cfg_path = tmp_dir.join("speed-xray.json");
+
+            let mut closure: BTreeSet<String> = BTreeSet::new();
+            let mut queue: Vec<&NodeIR> = vec![node];
+            while let Some(n) = queue.pop() {
+                if closure.insert(n.id.clone()) {
+                    if let Some(ref dep_id) = n.detour {
+                        if let Some(dep) = node_map.get(dep_id.as_str()) {
+                            queue.push(*dep);
+                        }
+                    }
+                }
+            }
+
+            let mut alloc = XrayBridgeAllocator::new();
+            let secret = alloc.secret().to_string();
+            let mut tags: HashMap<String, String> = HashMap::new();
+            for id in &closure {
+                tags.insert(id.clone(), format!("xs-out-{}", alloc.next_bridge_id()));
+            }
+            let mut xr_outbounds = Vec::new();
+            for id in &closure {
+                let n = node_map[id.as_str()];
+                let dp = n
+                    .detour
+                    .as_ref()
+                    .filter(|d| *d != id)
+                    .and_then(|d| tags.get(d))
+                    .map(|s| s.as_str());
+                xr_outbounds.push(compile_xray_outbound(n, &tags[id], dp)?);
+            }
+            let port = alloc.allocate_port()?;
+            let ib = XrayBridgeInbound {
+                inbound_tag: "xs-in-0".to_string(),
+                listen_port: port,
+                auth_user: "speed".to_string(),
+                auth_pass: secret.clone(),
+                target_outbound_tag: tags[&node.id].clone(),
+            };
+            drop(alloc);
+
+            let xray_cfg = build_xray_sidecar_config(
+                &[ib],
+                xr_outbounds,
+                local_dns_server.unwrap_or("223.5.5.5"),
+                dns_strategy.unwrap_or("prefer_ipv4"),
+                "error",
+            );
+            std::fs::write(&xr_cfg_path, serde_json::to_string_pretty(&xray_cfg)?)?;
+
+            let guard = spawn_managed_xray_process(x_path, &xr_cfg_path)?;
+            let tunnel = EphemeralTargetTunnel {
+                proxy_url: format!("socks5h://speed:{}@127.0.0.1:{}", secret, port),
+                sb_guard: None,
+                xr_guard: Some(guard),
+                tmp_dir,
+            };
+            if wait_for_tcp_ports(&[port], 50).await {
+                Ok(tunnel)
+            } else {
+                Err(anyhow!("Isolated Xray speed-test tunnel failed to start"))
+            }
+        }
+        NodeRuntimeKind::Native | NodeRuntimeKind::MixedXray => {
+            let needs_xray = classify_node_runtime(node, &node_map) == NodeRuntimeKind::MixedXray;
+            if needs_xray && xray_path.is_none() {
+                return Err(anyhow!("XRAY_NOT_INSTALLED"));
+            }
+            if !sing_box_path.exists() {
+                return Err(anyhow!(
+                    "CORE_NOT_INSTALLED: sing-box binary not found at {}",
+                    sing_box_path.display()
+                ));
+            }
+
+            let control_port = allocate_free_loopback_port()?;
+            let proxy_port = allocate_free_loopback_port()?;
+            let secret = uuid::Uuid::new_v4().simple().to_string();
+            let tmp_dir =
+                std::env::temp_dir().join(format!("bypax-speed-node-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&tmp_dir)?;
+            let sb_cfg_path = tmp_dir.join("speed-node.json");
+            let xr_cfg_path = tmp_dir.join("speed-xray.json");
+
+            let mut reachable: BTreeSet<String> = BTreeSet::new();
+            let mut queue: Vec<&NodeIR> = vec![node];
+            while let Some(n) = queue.pop() {
+                if reachable.insert(n.id.clone()) {
+                    if let Some(ref dep_id) = n.detour {
+                        if let Some(dep) = node_map.get(dep_id.as_str()) {
+                            queue.push(*dep);
+                        }
+                    }
+                }
+            }
+
+            let mut sb_outbounds: Vec<Value> = vec![json!({ "type": "direct", "tag": "direct" })];
+            let mut sb_endpoints: Vec<Value> = Vec::new();
+            let mut xray_acc = XrayCompileAccumulator::new(XrayBridgeAllocator::new());
+            compile_standalone_nodes_with_xray(
+                &reachable,
+                &node_map,
+                &mut sb_outbounds,
+                &mut sb_endpoints,
+                &mut xray_acc,
+            )?;
+
+            let mut sb_inbounds: Vec<Value> = Vec::new();
+            let mut route_rules: Vec<Value> = xray_acc.build_singbox_front_relay_rules();
+            if let Some(relay_in) = xray_acc.build_singbox_front_relay_inbound() {
+                sb_inbounds.push(relay_in);
+            }
+            sb_inbounds.push(json!({
+                "type": "socks",
+                "tag": "speed-socks",
+                "listen": "127.0.0.1",
+                "listen_port": proxy_port,
+                "users": [{ "username": "speed", "password": &secret }]
+            }));
+            route_rules.push(json!({
+                "inbound": ["speed-socks"],
+                "auth_user": ["speed"],
+                "outbound": node.id
+            }));
+
+            let xray_probe_ports = xray_acc.probe_ports.clone();
+            let xray_cfg = if xray_acc.has_xray_bridges() {
+                Some(build_xray_sidecar_config(
+                    &xray_acc.inbounds,
+                    xray_acc.outbounds.clone(),
+                    local_dns_server.unwrap_or("223.5.5.5"),
+                    dns_strategy.unwrap_or("prefer_ipv4"),
+                    "error",
+                ))
+            } else {
+                None
+            };
+            drop(xray_acc);
+
+            let dns_servers = build_ephemeral_dns_servers(local_dns_server);
+            let mut cfg = serde_json::Map::new();
+            cfg.insert("log".to_string(), json!({ "level": "error" }));
+            cfg.insert(
+                "dns".to_string(),
+                json!({ "servers": dns_servers, "final": "dns-local" }),
+            );
+            if !sb_endpoints.is_empty() {
+                cfg.insert("endpoints".to_string(), Value::Array(sb_endpoints));
+            }
+            cfg.insert("inbounds".to_string(), Value::Array(sb_inbounds));
+            cfg.insert("outbounds".to_string(), Value::Array(sb_outbounds));
+            cfg.insert(
+                "route".to_string(),
+                json!({
+                    "auto_detect_interface": true,
+                    "default_domain_resolver": "dns-local",
+                    "rules": route_rules,
+                    "final": "direct"
+                }),
+            );
+            cfg.insert(
+                "experimental".to_string(),
+                json!({
+                    "clash_api": {
+                        "external_controller": format!("127.0.0.1:{}", control_port),
+                        "secret": &secret
+                    }
+                }),
+            );
+            std::fs::write(&sb_cfg_path, serde_json::to_string_pretty(&Value::Object(cfg))?)?;
+
+            let xr_guard = if let (Some(x_cfg), Some(x_path)) = (&xray_cfg, xray_path) {
+                std::fs::write(&xr_cfg_path, serde_json::to_string_pretty(x_cfg)?)?;
+                let proc = spawn_managed_xray_process(x_path, &xr_cfg_path)?;
+                if !wait_for_tcp_ports(&xray_probe_ports, 50).await {
+                    drop(proc);
+                    let _ = std::fs::remove_dir_all(&tmp_dir);
+                    return Err(anyhow!("Isolated Xray sidecar failed to start"));
+                }
+                Some(proc)
+            } else {
+                None
+            };
+
+            let sb_guard = spawn_managed_process(sing_box_path, &sb_cfg_path)?;
+            let tunnel = EphemeralTargetTunnel {
+                proxy_url: format!("socks5h://speed:{}@127.0.0.1:{}", secret, proxy_port),
+                sb_guard: Some(sb_guard),
+                xr_guard,
+                tmp_dir,
+            };
+
+            let ctrl = ControlClient::new(control_port, &secret)?;
+            for _ in 0..45 {
+                if ctrl.get_version().await.is_ok()
+                    && TcpStream::connect(("127.0.0.1", proxy_port)).await.is_ok()
+                {
+                    return Ok(tunnel);
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            Err(anyhow!("Isolated node speed-test tunnel failed to start"))
         }
     }
 }

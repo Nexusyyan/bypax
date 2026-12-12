@@ -10,6 +10,7 @@ pub mod netguard;
 pub mod parser;
 pub mod route_eval;
 pub mod rule_cache;
+pub mod speedtest;
 pub mod storage;
 pub mod supervisor;
 pub mod tester;

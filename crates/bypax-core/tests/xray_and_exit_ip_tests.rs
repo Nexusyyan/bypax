@@ -365,6 +365,7 @@ fn storage_persists_exit_ip_and_diffs_xray_parameters() -> Result<()> {
         enabled: true,
         real_delay_ms: None,
         exit_ip: None,
+        speed_test: None,
         description: None,
         created_at: "2026-12-03T00:00:00Z".to_string(),
     };
@@ -539,6 +540,7 @@ fn compiler_supports_all_four_mixed_chain_transitions_and_tun_antiloop() -> Resu
             enabled: true,
             real_delay_ms: None,
             exit_ip: None,
+            speed_test: None,
             description: None,
             created_at: "2026-12-03T00:00:00Z".to_string(),
         },
@@ -550,6 +552,7 @@ fn compiler_supports_all_four_mixed_chain_transitions_and_tun_antiloop() -> Resu
             enabled: true,
             real_delay_ms: None,
             exit_ip: None,
+            speed_test: None,
             description: None,
             created_at: "2026-12-03T00:00:00Z".to_string(),
         },
@@ -561,6 +564,7 @@ fn compiler_supports_all_four_mixed_chain_transitions_and_tun_antiloop() -> Resu
             enabled: true,
             real_delay_ms: None,
             exit_ip: None,
+            speed_test: None,
             description: None,
             created_at: "2026-12-03T00:00:00Z".to_string(),
         },
@@ -576,6 +580,7 @@ fn compiler_supports_all_four_mixed_chain_transitions_and_tun_antiloop() -> Resu
             enabled: true,
             real_delay_ms: None,
             exit_ip: None,
+            speed_test: None,
             description: None,
             created_at: "2026-12-03T00:00:00Z".to_string(),
         },
@@ -837,6 +842,7 @@ async fn tester_returns_xray_not_installed_when_xray_missing() -> Result<()> {
         enabled: true,
         real_delay_ms: None,
         exit_ip: None,
+        speed_test: None,
         description: None,
         created_at: "2026-12-03T00:00:00Z".to_string(),
     };
@@ -958,6 +964,7 @@ fn real_xray_v26_binary_preflight_and_supervisor_smoke() -> Result<()> {
         enabled: true,
         real_delay_ms: None,
         exit_ip: None,
+        speed_test: None,
         description: None,
         created_at: "2026-12-03T00:00:00Z".to_string(),
     };
@@ -968,6 +975,7 @@ fn real_xray_v26_binary_preflight_and_supervisor_smoke() -> Result<()> {
         enabled: true,
         real_delay_ms: None,
         exit_ip: None,
+        speed_test: None,
         description: None,
         created_at: "2026-12-03T00:00:00Z".to_string(),
     };

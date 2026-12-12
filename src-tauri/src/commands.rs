@@ -23,6 +23,10 @@ use bypax_core::model::{
 use bypax_core::parser::{parse_payload, ImportSummary};
 use bypax_core::route_eval::evaluate_route_target_full;
 use bypax_core::rule_cache::RuleSetStatus;
+use bypax_core::speedtest::{
+    run_speed_test_batch, SpeedTestContext, SpeedTestOptions, SpeedTestProgressEvent,
+    SpeedTestRunResult,
+};
 use bypax_core::storage::{classify_platform, extract_host, rule_preset_catalog};
 use bypax_core::tester::{
     batch_real_delay_ext, probe_exit_ip_for_target, probe_single_target_exit_ip,
@@ -2010,6 +2014,135 @@ pub async fn sync_rule_sets(
 #[tauri::command]
 pub fn cancel_rule_set_sync(state: State<'_, AppState>) -> Result<(), String> {
     if let Ok(guard) = state.rule_set_sync_cancel.lock() {
+        if let Some(flag) = guard.as_ref() {
+            flag.store(true, Ordering::Relaxed);
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn run_speed_test(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    target_ids: Vec<String>,
+    provider: Option<String>,
+    preset: Option<String>,
+    threads: Option<u8>,
+    download_only: Option<bool>,
+) -> Result<SpeedTestRunResult, String> {
+    let _job_guard = state.enter_ui_job();
+    if target_ids.is_empty() {
+        return Err("No speed test targets provided".to_string());
+    }
+
+    let (settings, nodes, chains, groups, core_running) = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| "store lock poisoned".to_string())?;
+        (
+            store.load_settings().map_err(|e| e.to_string())?,
+            store.list_nodes().map_err(|e| e.to_string())?,
+            store.list_proxy_chains().map_err(|e| e.to_string())?,
+            store.list_groups().map_err(|e| e.to_string())?,
+            state.is_core_running(),
+        )
+    };
+
+    let sing_box_path = state
+        .core_manager
+        .resolve_binary_path()
+        .unwrap_or_else(|| state.core_manager.binary_path());
+    let xray_path = state.xray_manager.resolve_binary_path();
+
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    if let Ok(mut guard) = state.speed_test_cancel.lock() {
+        if let Some(prev) = guard.replace(Arc::clone(&cancel_flag)) {
+            prev.store(true, Ordering::Relaxed);
+        }
+    }
+
+    let opts = SpeedTestOptions {
+        provider: provider
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| settings.speed_test_provider.clone()),
+        preset: preset
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| settings.speed_test_preset.clone()),
+        threads: threads.unwrap_or(settings.speed_test_threads).clamp(1, 8),
+        download_only: download_only.unwrap_or(false),
+        custom_download_url: settings.speed_test_download_url.clone(),
+        custom_upload_url: settings.speed_test_upload_url.clone(),
+        local_dns_server: Some(settings.dns_local_server.clone()),
+        dns_strategy: Some(settings.dns_strategy.clone()),
+    };
+
+    let ctx = SpeedTestContext {
+        sing_box_path: &sing_box_path,
+        xray_path: xray_path.as_deref(),
+        active_mixed_port: if core_running && settings.mixed_port > 0 {
+            Some(settings.mixed_port)
+        } else {
+            None
+        },
+        main_node_id: settings.main_node_id.as_deref(),
+        nodes: &nodes,
+        chains: &chains,
+        groups: &groups,
+    };
+
+    let run_id = format!("st-{}", chrono::Utc::now().timestamp_millis());
+    let emit_handle = app.clone();
+    let result = run_speed_test_batch(
+        run_id,
+        &target_ids,
+        &ctx,
+        &opts,
+        Some(&cancel_flag),
+        move |ev: SpeedTestProgressEvent| {
+            let _ = emit_handle.emit("bypax-speedtest-progress", ev);
+        },
+        |tid, info| {
+            if let Ok(store) = state.store.lock() {
+                let _ = store.record_speed_test(tid, info);
+            }
+        },
+    )
+    .await;
+
+    if let Ok(mut guard) = state.speed_test_cancel.lock() {
+        if guard
+            .as_ref()
+            .is_some_and(|existing| Arc::ptr_eq(existing, &cancel_flag))
+        {
+            *guard = None;
+        }
+    }
+
+    let ok_count = result.results.iter().filter(|r| r.state == "done").count();
+    state.push_log(
+        if result.cancelled { "WARN" } else { "INFO" },
+        format!(
+            "speedtest: {} ({}/{} targets completed in {:.1}s)",
+            if result.cancelled {
+                "cancelled"
+            } else {
+                "finished"
+            },
+            ok_count,
+            result.results.len(),
+            result.elapsed_ms as f64 / 1000.0
+        ),
+    );
+    notify_sync(&app);
+    Ok(result)
+}
+
+#[tauri::command]
+pub fn cancel_speed_test(state: State<'_, AppState>) -> Result<(), String> {
+    if let Ok(guard) = state.speed_test_cancel.lock() {
         if let Some(flag) = guard.as_ref() {
             flag.store(true, Ordering::Relaxed);
         }
