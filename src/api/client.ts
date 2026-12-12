@@ -58,6 +58,8 @@ import type {
   ServiceActionKind,
   SetCaptureModeResult,
   SimpleRoutingRule,
+  SpeedTestProgressEvent,
+  SpeedTestRunResult,
   SubscriptionCommitResult,
   SubscriptionExportUrlDto,
   SubscriptionGroup,
@@ -200,6 +202,7 @@ function ensureWebSse(): void {
   es.addEventListener("bypax-core-download-progress", dispatch("bypax-core-download-progress"));
   es.addEventListener("bypax-xray-download-progress", dispatch("bypax-xray-download-progress"));
   es.addEventListener("bypax-ruleset-sync-progress", dispatch("bypax-ruleset-sync-progress"));
+  es.addEventListener("bypax-speedtest-progress", dispatch("bypax-speedtest-progress"));
   sharedEventSource = es;
 }
 
@@ -674,6 +677,34 @@ export const api = {
     );
   },
 
+  async runSpeedTest(
+    targetIds: string[],
+    options?: {
+      provider?: string;
+      preset?: string;
+      threads?: number;
+      downloadOnly?: boolean;
+    },
+  ): Promise<SpeedTestRunResult> {
+    return invokeRpc<SpeedTestRunResult>(
+      "run_speed_test",
+      {
+        targetIds,
+        provider: options?.provider ?? null,
+        preset: options?.preset ?? null,
+        threads: options?.threads ?? null,
+        downloadOnly: options?.downloadOnly ?? false,
+      },
+      (mock) => mock.runSpeedTest(targetIds, options),
+    );
+  },
+
+  async cancelSpeedTest(): Promise<void> {
+    await invokeRpc<void>("cancel_speed_test", undefined, (mock) =>
+      mock.cancelSpeedTest(),
+    );
+  },
+
   async testRouteTarget(input: string, processName?: string): Promise<RouteTestResult> {
     return invokeRpc<RouteTestResult>(
       "test_route_target",
@@ -1042,6 +1073,23 @@ export const api = {
     }
     const mock = await loadMockBackend();
     return mock.onRuleSetSyncProgress(cb);
+  },
+
+  async onSpeedTestProgress(
+    cb: (ev: SpeedTestProgressEvent) => void,
+  ): Promise<() => void> {
+    if (isTauriEnv()) {
+      return listen<SpeedTestProgressEvent>("bypax-speedtest-progress", (e) =>
+        cb(e.payload),
+      );
+    }
+    if (isWebRuntime()) {
+      return subscribeWebSse("bypax-speedtest-progress", (p) =>
+        cb(p as SpeedTestProgressEvent),
+      );
+    }
+    const mock = await loadMockBackend();
+    return mock.onSpeedTestProgress(cb);
   },
 
   async getTraySnapshot(): Promise<TraySnapshotPayload> {

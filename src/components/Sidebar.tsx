@@ -10,6 +10,7 @@ import {
   Server,
   Settings,
   Waypoints,
+  Zap,
 } from "lucide-react";
 import type { Dict } from "../i18n";
 import type {
@@ -47,6 +48,7 @@ interface SidebarProps {
   mainGroupActiveLabel?: string | null;
   mainNodeTesting: boolean;
   onRetestMainNode: () => void;
+  onSpeedTestMain?: () => void;
   onCheckExitIp?: (target: string, label?: string) => void;
   mixedPort: number;
   coreInfo: CoreInfo;
@@ -101,6 +103,7 @@ export function Sidebar({
   mainGroupActiveLabel = null,
   mainNodeTesting,
   onRetestMainNode,
+  onSpeedTestMain,
   onCheckExitIp,
   mixedPort,
   coreInfo,
@@ -342,6 +345,17 @@ export function Sidebar({
               }}
             />
           )}
+          {hasActiveExit && onSpeedTestMain && (
+            <button
+              type="button"
+              onClick={onSpeedTestMain}
+              title={dict.nav.speedTestMainBtn}
+              aria-label={dict.nav.speedTestMainBtn}
+              className="ui-btn-ghost h-7 w-7 p-0 text-[var(--text-secondary)] hover:text-[var(--accent-focus)]"
+            >
+              <Zap className="h-3.5 w-3.5" strokeWidth={1.6} />
+            </button>
+          )}
           {isRouter && onCheckExitIp && (
             <button
               type="button"
@@ -369,6 +383,17 @@ export function Sidebar({
               {dict.nav.mainNodeLabel}
             </span>
             <div className="flex items-center gap-1">
+              {hasActiveExit && onSpeedTestMain && (
+                <button
+                  type="button"
+                  onClick={onSpeedTestMain}
+                  title={dict.nav.speedTestMainBtn}
+                  aria-label={dict.nav.speedTestMainBtn}
+                  className="ui-btn-ghost h-5 w-5 p-0 text-[var(--text-secondary)] hover:text-[var(--accent-focus)]"
+                >
+                  <Zap className="h-3 w-3" strokeWidth={1.6} />
+                </button>
+              )}
               {isRouter && onCheckExitIp && (
                 <button
                   type="button"

@@ -69,6 +69,12 @@ import type {
   ServiceActionKind,
   SetCaptureModeResult,
   SimpleRoutingRule,
+  SpeedTestInfo,
+  SpeedTestProgressEvent,
+  SpeedTestQueueItem,
+  SpeedTestRunResult,
+  SpeedTestSamplePoint,
+  SpeedTestStepDurations,
   SubscriptionAffectedReference,
   SubscriptionCommitResult,
   SubscriptionExportUrlDto,
@@ -174,6 +180,354 @@ interface MockStore {
 
 const mockRuleSetSyncListeners = new Set<(ev: RuleSetSyncProgressEvent) => void>();
 const mockRuleSetSyncCancelFlag = { cancelled: false };
+
+const mockSpeedTestListeners = new Set<(ev: SpeedTestProgressEvent) => void>();
+const mockSpeedTestCancelFlag = { cancelled: false };
+
+function emitMockSpeedTest(ev: SpeedTestProgressEvent): void {
+  mockSpeedTestListeners.forEach((fn) => fn(ev));
+}
+
+function resolveMockSpeedTarget(targetId: string): {
+  targetId: string;
+  label: string;
+  region: string | null;
+  protocol: string | null;
+} {
+  if (targetId === "direct") {
+    return { targetId: "direct", label: "Direct", region: null, protocol: "DIRECT" };
+  }
+  if (targetId === "active") {
+    const mainId = store.settings.mainNodeId;
+    if (mainId) {
+      const resolved = resolveMockSpeedTarget(mainId);
+      return { ...resolved, targetId: "active" };
+    }
+    return { targetId: "active", label: "Main Exit", region: null, protocol: null };
+  }
+  if (targetId.startsWith("group:")) {
+    const gid = targetId.slice("group:".length);
+    const g = store.groups.find((x) => x.id === gid);
+    if (g) {
+      return { targetId, label: g.name, region: g.region ?? null, protocol: "GROUP" };
+    }
+  }
+  if (targetId.startsWith("chain:")) {
+    const cid = targetId.slice("chain:".length);
+    const c = store.chains.find((x) => x.id === cid);
+    if (c) {
+      const lastHop = c.hops.length > 0 ? store.nodes.find((n) => n.id === c.hops[c.hops.length - 1]) : null;
+      return {
+        targetId,
+        label: c.name,
+        region: lastHop?.region ?? null,
+        protocol: `${c.hops.length}H CHAIN`,
+      };
+    }
+  }
+  const clean = targetId.startsWith("node:") ? targetId.slice("node:".length) : targetId;
+  const node = store.nodes.find((n) => n.id === clean);
+  if (node) {
+    return {
+      targetId: node.id,
+      label: node.remark,
+      region: node.region,
+      protocol: node.protocol.toUpperCase(),
+    };
+  }
+  return { targetId, label: targetId, region: null, protocol: null };
+}
+
+async function runMockSpeedTest(
+  targetIds: string[],
+  options?: {
+    provider?: string;
+    preset?: string;
+    threads?: number;
+    downloadOnly?: boolean;
+  },
+): Promise<SpeedTestRunResult> {
+  mockSpeedTestCancelFlag.cancelled = false;
+  const runId = `st-mock-${Date.now()}`;
+  const runStarted = Date.now();
+  const elapsed = () => Math.max(0, Date.now() - runStarted);
+
+  const providerPref = (options?.provider || store.settings.speedTestProvider || "auto").toLowerCase();
+  const preset = (options?.preset || store.settings.speedTestPreset || "standard").toLowerCase();
+  const threads = Math.min(8, Math.max(1, options?.threads ?? store.settings.speedTestThreads ?? 4));
+  const downloadOnly = Boolean(options?.downloadOnly);
+
+  const queue: SpeedTestQueueItem[] = targetIds.map((tid) => {
+    const meta = resolveMockSpeedTarget(tid);
+    return {
+      targetId: meta.targetId,
+      label: meta.label,
+      region: meta.region,
+      protocol: meta.protocol,
+      state: "pending",
+      downMbps: null,
+      upMbps: null,
+      peakDownMbps: null,
+      peakUpMbps: null,
+      pingMs: null,
+      jitterMs: null,
+      downBytes: 0,
+      upBytes: 0,
+      provider: null,
+      colo: null,
+      uploadSkipped: false,
+      uploadSkipReason: null,
+      elapsedMs: null,
+      error: null,
+    };
+  });
+
+  const colosByRegion: Record<string, string> = {
+    JP: "NRT (Tokyo)",
+    HK: "HKG (Hong Kong)",
+    SG: "SIN (Singapore)",
+    TW: "TPE (Taipei)",
+    US: "SJC (San Jose)",
+    DE: "FRA (Frankfurt)",
+    UK: "LHR (London)",
+  };
+
+  let cancelledAny = false;
+
+  for (let idx = 0; idx < queue.length; idx += 1) {
+    if (mockSpeedTestCancelFlag.cancelled) {
+      cancelledAny = true;
+      for (let j = idx; j < queue.length; j += 1) {
+        queue[j].state = "cancelled";
+      }
+      break;
+    }
+
+    const item = queue[idx];
+    const itemStarted = Date.now();
+    item.state = "running";
+    const stepDurations: SpeedTestStepDurations = {};
+    const samples: SpeedTestSamplePoint[] = [];
+    const activeProvider = providerPref === "cachefly" ? "cachefly" : providerPref === "custom" ? "custom" : "cloudflare";
+    const colo = activeProvider === "cloudflare"
+      ? (item.region && colosByRegion[item.region] ? colosByRegion[item.region] : "NRT (Tokyo)")
+      : null;
+
+    const hashSeed = item.targetId.split("").reduce((acc, ch) => acc + ch.charCodeAt(0), 0);
+    const baseDown = item.targetId === "direct" ? 412.4 : 165 + (hashSeed % 185) + (idx % 3) * 14.3;
+    const baseUp = item.targetId === "direct" ? 128.8 : 54 + (hashSeed % 72) + (idx % 2) * 8.6;
+    const basePing = item.targetId === "direct" ? 14 : 34 + (hashSeed % 95);
+    const baseJitter = Number((1.4 + (hashSeed % 45) / 10).toFixed(1));
+
+    let pingMs: number | null = null;
+    let jitterMs: number | null = null;
+    let liveDown: number | null = null;
+    let avgDown: number | null = null;
+    let peakDown: number | null = null;
+    let liveUp: number | null = null;
+    let avgUp: number | null = null;
+    let peakUp: number | null = null;
+    let downBytes = 0;
+    let upBytes = 0;
+    let uploadSkipped = downloadOnly || activeProvider === "cachefly";
+    let uploadSkipReason: string | null = downloadOnly
+      ? "Download-only mode"
+      : activeProvider === "cachefly"
+        ? "CacheFly CDN is download-only"
+        : null;
+
+    const pushEv = (phase: string, level?: string, msg?: string, error?: string | null) => {
+      const off = elapsed();
+      emitMockSpeedTest({
+        runId,
+        phase,
+        elapsedMs: off,
+        stepDurationsMs: { ...stepDurations },
+        targetId: item.targetId,
+        targetLabel: item.label,
+        targetRegion: item.region,
+        targetProtocol: item.protocol,
+        provider: activeProvider,
+        preset,
+        threads,
+        colo,
+        pingMs,
+        jitterMs,
+        liveDownMbps: liveDown,
+        avgDownMbps: avgDown,
+        peakDownMbps: peakDown,
+        liveUpMbps: liveUp,
+        avgUpMbps: avgUp,
+        peakUpMbps: peakUp,
+        downBytes,
+        upBytes,
+        uploadSkipped,
+        uploadSkipReason,
+        samples: samples.map((s) => ({ ...s })),
+        queueIndex: idx,
+        queueTotal: queue.length,
+        queue: queue.map((q) => ({ ...q })),
+        latestLog: level && msg ? { offsetMs: off, level, message: msg } : null,
+        error: error ?? null,
+      });
+    };
+
+    pushEv("prepare", "info", `[${idx + 1}/${queue.length}] Preparing speed test for ${item.label} (${preset}, ${threads} streams)...`);
+    await sleepMock(160);
+    if (mockSpeedTestCancelFlag.cancelled) {
+      cancelledAny = true;
+      for (let j = idx; j < queue.length; j += 1) queue[j].state = "cancelled";
+      pushEv("cancelled", "warn", "Speed test cancelled by user.");
+      break;
+    }
+    stepDurations.prepare = 160;
+    pushEv("prepare", "ok", `Tunnel ready${colo ? ` | PoP ${colo}` : ""}`);
+
+    pushEv("ping", "info", `Measuring RTT & jitter via ${activeProvider}...`);
+    await sleepMock(180);
+    if (mockSpeedTestCancelFlag.cancelled) {
+      cancelledAny = true;
+      for (let j = idx; j < queue.length; j += 1) queue[j].state = "cancelled";
+      pushEv("cancelled", "warn", "Speed test cancelled by user.");
+      break;
+    }
+    pingMs = basePing;
+    jitterMs = baseJitter;
+    stepDurations.ping = 180;
+    pushEv("ping", "ok", `RTT ${pingMs} ms | jitter ${jitterMs.toFixed(1)} ms`);
+
+    // Download phase: 8 quick samples
+    pushEv("download", "info", `Starting ${threads}-stream download test via ${activeProvider}...`);
+    const dlTicks = queue.length > 1 ? 5 : 8;
+    const dlCurve = [0.42, 0.78, 0.96, 1.08, 1.03, 1.06, 0.98, 1.02];
+    let dlSum = 0;
+    let dlPeak = 0;
+    for (let t = 0; t < dlTicks; t += 1) {
+      await sleepMock(110);
+      if (mockSpeedTestCancelFlag.cancelled) {
+        cancelledAny = true;
+        break;
+      }
+      const val = Number((baseDown * dlCurve[t % dlCurve.length]).toFixed(1));
+      dlPeak = Math.max(dlPeak, val);
+      dlSum += val;
+      liveDown = val;
+      avgDown = Number((dlSum / (t + 1)).toFixed(1));
+      peakDown = Number(dlPeak.toFixed(1));
+      downBytes += Math.round((val * 1_000_000 / 8) * 0.45);
+      samples.push({ offsetMs: elapsed(), phase: "download", mbps: val });
+      pushEv("download");
+    }
+    if (cancelledAny) {
+      for (let j = idx; j < queue.length; j += 1) queue[j].state = "cancelled";
+      pushEv("cancelled", "warn", "Speed test cancelled during download.");
+      break;
+    }
+    avgDown = Number(baseDown.toFixed(1));
+    liveDown = avgDown;
+    peakDown = Number(Math.max(dlPeak, avgDown * 1.07).toFixed(1));
+    stepDurations.download = dlTicks * 110;
+    pushEv(
+      "download",
+      "ok",
+      `Download ${avgDown.toFixed(1)} Mbps (${(avgDown / 8).toFixed(1)} MB/s, peak ${peakDown.toFixed(1)} Mbps, ${(downBytes / (1024 * 1024)).toFixed(1)} MB)`,
+    );
+
+    if (!uploadSkipped) {
+      pushEv("upload", "info", `Starting ${threads}-stream upload test via ${activeProvider}...`);
+      const upTicks = queue.length > 1 ? 4 : 6;
+      const upCurve = [0.48, 0.84, 1.04, 1.09, 0.99, 1.01];
+      let upSum = 0;
+      let upPeak = 0;
+      for (let t = 0; t < upTicks; t += 1) {
+        await sleepMock(110);
+        if (mockSpeedTestCancelFlag.cancelled) {
+          cancelledAny = true;
+          break;
+        }
+        const val = Number((baseUp * upCurve[t % upCurve.length]).toFixed(1));
+        upPeak = Math.max(upPeak, val);
+        upSum += val;
+        liveUp = val;
+        avgUp = Number((upSum / (t + 1)).toFixed(1));
+        peakUp = Number(upPeak.toFixed(1));
+        upBytes += Math.round((val * 1_000_000 / 8) * 0.45);
+        samples.push({ offsetMs: elapsed(), phase: "upload", mbps: val });
+        pushEv("upload");
+      }
+      if (cancelledAny) {
+        for (let j = idx; j < queue.length; j += 1) queue[j].state = "cancelled";
+        pushEv("cancelled", "warn", "Speed test cancelled during upload.");
+        break;
+      }
+      avgUp = Number(baseUp.toFixed(1));
+      liveUp = avgUp;
+      peakUp = Number(Math.max(upPeak, avgUp * 1.08).toFixed(1));
+      stepDurations.upload = upTicks * 110;
+      pushEv(
+        "upload",
+        "ok",
+        `Upload ${avgUp.toFixed(1)} Mbps (${(avgUp / 8).toFixed(1)} MB/s, peak ${peakUp.toFixed(1)} Mbps, ${(upBytes / (1024 * 1024)).toFixed(1)} MB)`,
+      );
+    } else {
+      stepDurations.upload = 0;
+      pushEv("upload", "warn", `Upload skipped: ${uploadSkipReason ?? "download-only"}.`);
+    }
+
+    item.state = "done";
+    item.downMbps = avgDown;
+    item.upMbps = avgUp;
+    item.peakDownMbps = peakDown;
+    item.peakUpMbps = peakUp;
+    item.pingMs = pingMs;
+    item.jitterMs = jitterMs;
+    item.downBytes = downBytes;
+    item.upBytes = upBytes;
+    item.provider = activeProvider;
+    item.colo = colo;
+    item.uploadSkipped = uploadSkipped;
+    item.uploadSkipReason = uploadSkipReason;
+    item.elapsedMs = Date.now() - itemStarted;
+
+    // Persist speed test result onto store nodes / chains
+    const persistedInfo: SpeedTestInfo = {
+      downMbps: avgDown,
+      upMbps: avgUp,
+      peakDownMbps: peakDown,
+      peakUpMbps: peakUp,
+      pingMs,
+      jitterMs,
+      downBytes,
+      upBytes,
+      provider: activeProvider,
+      colo,
+      uploadSkipped,
+      testedAt: Math.floor(Date.now() / 1000),
+    };
+    if (item.targetId.startsWith("chain:")) {
+      const cid = item.targetId.slice("chain:".length);
+      const chain = store.chains.find((c) => c.id === cid);
+      if (chain) chain.speedTest = persistedInfo;
+    } else if (item.targetId !== "direct" && item.targetId !== "active" && !item.targetId.startsWith("group:")) {
+      const node = store.nodes.find((n) => n.id === item.targetId);
+      if (node) node.speedTest = persistedInfo;
+    }
+
+    const isLast = idx + 1 === queue.length;
+    pushEv(
+      isLast ? "done" : "upload",
+      "ok",
+      `[${idx + 1}/${queue.length}] ${item.label} finished: down ${avgDown?.toFixed(1) ?? "--"} Mbps${avgUp != null ? `, up ${avgUp.toFixed(1)} Mbps` : ", up skipped"}`,
+    );
+  }
+
+  return {
+    runId,
+    cancelled: cancelledAny,
+    elapsedMs: elapsed(),
+    results: queue,
+  };
+}
 
 function emitMockRuleSetSync(ev: RuleSetSyncProgressEvent): void {
   mockRuleSetSyncListeners.forEach((fn) => fn(ev));
@@ -1115,6 +1469,11 @@ const store: MockStore = {
     exitIpProvider: "ipwho_is",
     exitIpCustomUrl: null,
     exitIpCustomAuth: null,
+    speedTestProvider: "auto",
+    speedTestPreset: "standard",
+    speedTestThreads: 4,
+    speedTestDownloadUrl: null,
+    speedTestUploadUrl: null,
     lastTakeoverSysProxy: true,
     lastTakeoverCaptureMode: "apps",
     router: {
@@ -4669,6 +5028,30 @@ export const mockBackend = {
     mockRuleSetSyncListeners.add(cb);
     return () => {
       mockRuleSetSyncListeners.delete(cb);
+    };
+  },
+
+  runSpeedTest(
+    targetIds: string[],
+    options?: {
+      provider?: string;
+      preset?: string;
+      threads?: number;
+      downloadOnly?: boolean;
+    },
+  ): Promise<SpeedTestRunResult> {
+    ensureInit();
+    return runMockSpeedTest(targetIds, options);
+  },
+
+  cancelSpeedTest(): void {
+    mockSpeedTestCancelFlag.cancelled = true;
+  },
+
+  onSpeedTestProgress(cb: (ev: SpeedTestProgressEvent) => void): () => void {
+    mockSpeedTestListeners.add(cb);
+    return () => {
+      mockSpeedTestListeners.delete(cb);
     };
   },
 

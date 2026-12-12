@@ -45,6 +45,7 @@ import {
   Unlink,
   Waypoints,
   X,
+  Zap,
 } from "lucide-react";
 import { FlowEdge, type BypaxFlowEdge } from "../../components/flow/FlowEdge";
 import { NodeLabel, RegionFlag } from "../../components/RegionFlag";
@@ -79,9 +80,11 @@ interface ChainsViewProps {
   mainNodeId?: string | null;
   initialChainId?: string | null;
   testingChainId: string | null;
+  speedTestRunning?: boolean;
   onSaveChain: (chain: ProxyChain) => Promise<ProxyChain | null>;
   onDeleteChain: (id: string) => Promise<void>;
   onTestChainDelay: (chainId: string) => Promise<void>;
+  onSpeedTestChain?: (chainId: string) => void;
   onSelectMainChain: (chainId: string) => Promise<void>;
   onGoToNodes: () => void;
   onOpenCoreView: () => void;
@@ -516,9 +519,11 @@ function ChainsStudioInner({
   mainNodeId,
   initialChainId,
   testingChainId,
+  speedTestRunning = false,
   onSaveChain,
   onDeleteChain,
   onTestChainDelay,
+  onSpeedTestChain,
   onSelectMainChain,
   onGoToNodes,
   onOpenCoreView,
@@ -1136,6 +1141,23 @@ function ChainsStudioInner({
                   </span>
                 )}
               </button>
+
+              {onSpeedTestChain && (
+                <button
+                  type="button"
+                  disabled={speedTestRunning || dirty || !validation.valid}
+                  onClick={() => onSpeedTestChain(draftId)}
+                  className="ui-btn-secondary h-8"
+                >
+                  <Zap className="h-3.5 w-3.5 text-[var(--accent-focus)]" strokeWidth={1.6} />
+                  <span>{dict.chains.speedTestBtn}</span>
+                  {activeSavedChain?.speedTest?.downMbps != null && (
+                    <span className="font-mono text-[11.5px] font-medium num-tabular text-[var(--text-secondary)]">
+                      {`\u2193${Math.round(activeSavedChain.speedTest.downMbps)}M`}
+                    </span>
+                  )}
+                </button>
+              )}
 
               <button
                 type="button"

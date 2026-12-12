@@ -1180,4 +1180,57 @@ describe("Bypax frontend utilities, brand hygiene & i18n parity", () => {
     expect(cancelledRes.cancelled).toBe(true);
     expect(cancelPhases[cancelPhases.length - 1]).toBe("cancelled");
   });
+
+  it("streams serial batch bandwidth speed test, persists results, and supports cancel", async () => {
+    const events: Array<{ phase: string; queueIndex: number; targetId: string }> = [];
+    const unsub = mockBackend.onSpeedTestProgress((ev) => {
+      events.push({ phase: ev.phase, queueIndex: ev.queueIndex, targetId: ev.targetId });
+    });
+
+    const boot = mockBackend.getBootstrapState();
+    const firstNode = boot.nodes[0];
+    const firstChain = boot.chains[0];
+    expect(firstNode).toBeTruthy();
+    expect(firstChain).toBeTruthy();
+
+    const targets = [firstNode.id, `chain:${firstChain.id}`];
+    const res = await mockBackend.runSpeedTest(targets, {
+      preset: "fast",
+      provider: "auto",
+      threads: 4,
+    });
+    unsub();
+
+    expect(res.cancelled).toBe(false);
+    expect(res.results.length).toBe(2);
+    expect(res.results[0].downMbps).toBeGreaterThan(0);
+    expect(res.results[0].upMbps).toBeGreaterThan(0);
+    expect(res.results[1].downMbps).toBeGreaterThan(0);
+
+    const phases = events.map((e) => e.phase);
+    expect(phases).toContain("prepare");
+    expect(phases).toContain("ping");
+    expect(phases).toContain("download");
+    expect(phases).toContain("upload");
+    expect(phases[phases.length - 1]).toBe("done");
+
+    const after = mockBackend.getBootstrapState();
+    expect(after.nodes.find((n) => n.id === firstNode.id)?.speedTest?.downMbps).toBeGreaterThan(0);
+    expect(after.chains.find((c) => c.id === firstChain.id)?.speedTest?.downMbps).toBeGreaterThan(0);
+
+    // Cooperative cancel mid-run
+    const cancelPhases: string[] = [];
+    const unsubCancel = mockBackend.onSpeedTestProgress((ev) => {
+      cancelPhases.push(ev.phase);
+      if (ev.phase === "download") {
+        mockBackend.cancelSpeedTest();
+      }
+    });
+    const cancelledRes = await mockBackend.runSpeedTest([firstNode.id], {
+      preset: "fast",
+    });
+    unsubCancel();
+    expect(cancelledRes.cancelled).toBe(true);
+    expect(cancelPhases[cancelPhases.length - 1]).toBe("cancelled");
+  });
 });

@@ -3,6 +3,7 @@ import { api, isWebAuthError } from "./api/client";
 import { BootstrapScreen } from "./components/BootstrapScreen";
 import { ExitIpModal, type ExitIpModalRequest } from "./components/ExitIpModal";
 import { Sidebar } from "./components/Sidebar";
+import { SpeedTestModal } from "./components/SpeedTestModal";
 import { TitleBar } from "./components/TitleBar";
 import { WebAuthModal } from "./components/WebAuthModal";
 import { NodesView } from "./features/nodes/NodesView";
@@ -82,6 +83,11 @@ import type {
   RuntimeKind,
   ServiceActionKind,
   SimpleRoutingRule,
+  SpeedTestInfo,
+  SpeedTestPresetId,
+  SpeedTestProgressEvent,
+  SpeedTestQueueItem,
+  SpeedTestSessionState,
   SubscriptionCommitResult,
   SubscriptionGroup,
   SubscriptionRefreshPreview,
@@ -203,6 +209,11 @@ const DEFAULT_SETTINGS: AppSettings = {
   exitIpProvider: "ipwho_is",
   exitIpCustomUrl: null,
   exitIpCustomAuth: null,
+  speedTestProvider: "auto",
+  speedTestPreset: "standard",
+  speedTestThreads: 4,
+  speedTestDownloadUrl: null,
+  speedTestUploadUrl: null,
   lastTakeoverSysProxy: null,
   lastTakeoverCaptureMode: null,
 };
@@ -364,6 +375,11 @@ export default function App() {
   const [cancellingRuleSetSync, setCancellingRuleSetSync] = useState(false);
   const ruleSetSyncModalOpenRef = useRef(false);
   ruleSetSyncModalOpenRef.current = ruleSetSyncModalOpen;
+  const [speedTestRunning, setSpeedTestRunning] = useState(false);
+  const [speedTestModalOpen, setSpeedTestModalOpen] = useState(false);
+  const [speedTestSession, setSpeedTestSession] =
+    useState<SpeedTestSessionState | null>(null);
+  const [cancellingSpeedTest, setCancellingSpeedTest] = useState(false);
   const [applyingStrategy, setApplyingStrategy] = useState(false);
   const [coreBusy, setCoreBusy] = useState(false);
   const [downloadingCore, setDownloadingCore] = useState(false);
@@ -684,6 +700,136 @@ export default function App() {
     return () => {
       active = false;
       if (unlistenRuleSetProg) unlistenRuleSetProg();
+    };
+  }, [webAuthRequired]);
+
+  // Listen to bandwidth speed test streaming progress events (Desktop Tauri, Router SSE, and Mock Preview).
+  useEffect(() => {
+    if (webAuthRequired) return;
+    let active = true;
+    let unlistenSpeedProg: (() => void) | undefined;
+    void api
+      .onSpeedTestProgress((ev: SpeedTestProgressEvent) => {
+        const now = Date.now();
+        setSpeedTestSession((prev) => {
+          const sameRun = prev && (prev.runId === ev.runId || prev.runId === "pending");
+          const sameTarget = sameRun && prev.queueIndex === ev.queueIndex && prev.targetId === ev.targetId;
+          const prevLogs = sameRun ? prev.logs : [];
+          const nextLogs = ev.latestLog ? [...prevLogs, ev.latestLog] : prevLogs;
+          const phaseChanged = !sameTarget || prev.phase !== ev.phase;
+          const nextTargetIds = sameRun
+            ? prev.targetIds
+            : ev.queue.length > 0
+              ? ev.queue.map((q) => q.targetId)
+              : [ev.targetId];
+          return {
+            runId: ev.runId,
+            targetIds: nextTargetIds,
+            startedAtClientMs: sameRun ? prev.startedAtClientMs : now - ev.elapsedMs,
+            phase: ev.phase,
+            phaseStartedAtClientMs: phaseChanged ? now : prev.phaseStartedAtClientMs,
+            elapsedMs: ev.elapsedMs,
+            stepDurationsMs: ev.stepDurationsMs ?? {},
+            queueIndex: ev.queueIndex,
+            queueTotal: ev.queueTotal,
+            targetId: ev.targetId,
+            targetLabel: ev.targetLabel,
+            targetRegion: ev.targetRegion ?? null,
+            targetProtocol: ev.targetProtocol ?? null,
+            provider: ev.provider,
+            colo: ev.colo ?? (sameTarget ? prev.colo : null),
+            preset: ev.preset,
+            threads: ev.threads,
+            downloadOnly: sameRun ? prev.downloadOnly : ev.uploadSkipped,
+            pingMs: ev.pingMs ?? (sameTarget ? prev.pingMs : null),
+            jitterMs: ev.jitterMs ?? (sameTarget ? prev.jitterMs : null),
+            liveDownMbps: ev.liveDownMbps ?? (sameTarget ? prev.liveDownMbps : null),
+            avgDownMbps: ev.avgDownMbps ?? (sameTarget ? prev.avgDownMbps : null),
+            peakDownMbps: ev.peakDownMbps ?? (sameTarget ? prev.peakDownMbps : null),
+            downBytes: ev.downBytes,
+            liveUpMbps: ev.liveUpMbps ?? (sameTarget ? prev.liveUpMbps : null),
+            avgUpMbps: ev.avgUpMbps ?? (sameTarget ? prev.avgUpMbps : null),
+            peakUpMbps: ev.peakUpMbps ?? (sameTarget ? prev.peakUpMbps : null),
+            upBytes: ev.upBytes,
+            uploadSkipped: ev.uploadSkipped,
+            uploadSkipReason: ev.uploadSkipReason ?? null,
+            samples: ev.samples,
+            queue: ev.queue,
+            logs: nextLogs,
+            errorMessage: ev.error ?? (ev.phase === "error" ? prev?.errorMessage ?? null : null),
+          };
+        });
+
+        // Optimistically reflect completed queue item speeds onto Nodes & Chains rows.
+        const completedItems = ev.queue.filter(
+          (item) => item.state === "done" && (item.downMbps != null || item.upMbps != null),
+        );
+        if (completedItems.length > 0) {
+          const byTarget = new Map<string, SpeedTestInfo>();
+          const testedAt = Math.floor(Date.now() / 1000);
+          for (const item of completedItems) {
+            byTarget.set(item.targetId, {
+              downMbps: item.downMbps ?? null,
+              upMbps: item.upMbps ?? null,
+              peakDownMbps: item.peakDownMbps ?? null,
+              peakUpMbps: item.peakUpMbps ?? null,
+              pingMs: item.pingMs ?? null,
+              jitterMs: item.jitterMs ?? null,
+              downBytes: item.downBytes,
+              upBytes: item.upBytes,
+              provider: item.provider ?? ev.provider,
+              colo: item.colo ?? ev.colo ?? null,
+              uploadSkipped: item.uploadSkipped,
+              testedAt,
+            });
+          }
+          setNodes((prev) => {
+            let changed = false;
+            const next = prev.map((n) => {
+              const info = byTarget.get(n.id);
+              if (!info) return n;
+              if (
+                n.speedTest?.downMbps === info.downMbps &&
+                n.speedTest?.upMbps === info.upMbps &&
+                n.speedTest?.pingMs === info.pingMs
+              ) {
+                return n;
+              }
+              changed = true;
+              return { ...n, speedTest: info };
+            });
+            return changed ? next : prev;
+          });
+          setChains((prev) => {
+            let changed = false;
+            const next = prev.map((c) => {
+              const info = byTarget.get(`chain:${c.id}`);
+              if (!info) return c;
+              if (
+                c.speedTest?.downMbps === info.downMbps &&
+                c.speedTest?.upMbps === info.upMbps &&
+                c.speedTest?.pingMs === info.pingMs
+              ) {
+                return c;
+              }
+              changed = true;
+              return { ...c, speedTest: info };
+            });
+            return changed ? next : prev;
+          });
+        }
+
+        if (ev.phase === "done" || ev.phase === "cancelled" || ev.phase === "error") {
+          setCancellingSpeedTest(false);
+        }
+      })
+      .then((fn) => {
+        if (!active) fn();
+        else unlistenSpeedProg = fn;
+      });
+    return () => {
+      active = false;
+      if (unlistenSpeedProg) unlistenSpeedProg();
     };
   }, [webAuthRequired]);
 
@@ -1787,6 +1933,217 @@ export default function App() {
     }
   };
 
+  const resolveSpeedTargetPreview = useCallback(
+    (targetId: string): { label: string; region: string | null; protocol: string | null } => {
+      if (targetId === "direct") {
+        return { label: dict.speedTest.directTargetTitle, region: null, protocol: "DIRECT" };
+      }
+      if (targetId === "active") {
+        if (mainGroup) {
+          return { label: mainGroup.name, region: mainGroup.region ?? null, protocol: "GROUP" };
+        }
+        if (mainChain) {
+          return { label: mainChain.name, region: null, protocol: "CHAIN" };
+        }
+        if (mainNode) {
+          return {
+            label: mainNode.remark,
+            region: mainNode.region ?? null,
+            protocol: mainNode.protocol.toUpperCase(),
+          };
+        }
+        return { label: dict.nav.mainNodeLabel, region: null, protocol: null };
+      }
+      if (targetId.startsWith("chain:")) {
+        const cid = targetId.slice(6);
+        const chain = chains.find((c) => c.id === cid);
+        return { label: chain?.name ?? cid, region: null, protocol: "CHAIN" };
+      }
+      if (targetId.startsWith("group:")) {
+        const gid = targetId.slice(6);
+        const grp = groups.find((g) => g.id === gid);
+        return { label: grp?.name ?? gid, region: grp?.region ?? null, protocol: "GROUP" };
+      }
+      const node = nodes.find((n) => n.id === targetId);
+      return {
+        label: node?.remark ?? targetId,
+        region: node?.region ?? null,
+        protocol: node ? node.protocol.toUpperCase() : null,
+      };
+    },
+    [chains, dict.nav.mainNodeLabel, dict.speedTest.directTargetTitle, groups, mainChain, mainGroup, mainNode, nodes],
+  );
+
+  const handleRunSpeedTest = async (
+    targetIds: string[],
+    options?: { preset?: SpeedTestPresetId; downloadOnly?: boolean },
+  ) => {
+    if (speedTestRunning) {
+      setSpeedTestModalOpen(true);
+      return;
+    }
+    const normalizedIds = targetIds.length > 0 ? targetIds : ["active"];
+    const effectivePreset: SpeedTestPresetId =
+      options?.preset ??
+      (settings.speedTestPreset === "fast" || settings.speedTestPreset === "deep"
+        ? settings.speedTestPreset
+        : "standard");
+    const effectiveProvider = settings.speedTestProvider || "auto";
+    const effectiveThreads = Math.max(1, Math.min(8, settings.speedTestThreads || 4));
+    const effectiveDownloadOnly =
+      Boolean(options?.downloadOnly) || effectiveProvider === "cachefly";
+    const now = Date.now();
+
+    const initialQueue: SpeedTestQueueItem[] = normalizedIds.map((id, idx) => {
+      const meta = resolveSpeedTargetPreview(id);
+      return {
+        targetId: id,
+        label: meta.label,
+        region: meta.region,
+        protocol: meta.protocol,
+        state: idx === 0 ? "running" : "pending",
+        downMbps: null,
+        upMbps: null,
+        peakDownMbps: null,
+        peakUpMbps: null,
+        pingMs: null,
+        jitterMs: null,
+        downBytes: 0,
+        upBytes: 0,
+        colo: null,
+        uploadSkipped: false,
+        error: null,
+      };
+    });
+    const first = initialQueue[0];
+
+    setSpeedTestRunning(true);
+    setCancellingSpeedTest(false);
+    setSpeedTestModalOpen(true);
+    setSpeedTestSession({
+      runId: "pending",
+      targetIds: normalizedIds,
+      startedAtClientMs: now,
+      phase: "prepare",
+      phaseStartedAtClientMs: now,
+      elapsedMs: 0,
+      stepDurationsMs: {},
+      queueIndex: 0,
+      queueTotal: initialQueue.length,
+      targetId: first.targetId,
+      targetLabel: first.label,
+      targetRegion: first.region ?? null,
+      targetProtocol: first.protocol ?? null,
+      provider: effectiveProvider,
+      colo: null,
+      preset: effectivePreset,
+      threads: effectiveThreads,
+      downloadOnly: effectiveDownloadOnly,
+      pingMs: null,
+      jitterMs: null,
+      liveDownMbps: null,
+      avgDownMbps: null,
+      peakDownMbps: null,
+      downBytes: 0,
+      liveUpMbps: null,
+      avgUpMbps: null,
+      peakUpMbps: null,
+      upBytes: 0,
+      uploadSkipped: false,
+      uploadSkipReason: null,
+      samples: [],
+      queue: initialQueue,
+      logs: [],
+      errorMessage: null,
+    });
+
+    try {
+      const res = await api.runSpeedTest(normalizedIds, {
+        provider: effectiveProvider,
+        preset: effectivePreset,
+        threads: effectiveThreads,
+        downloadOnly: options?.downloadOnly,
+      });
+
+      if (res.results.length > 0) {
+        const testedAt = Math.floor(Date.now() / 1000);
+        const persistedByTarget = new Map<string, SpeedTestInfo>();
+        for (const item of res.results) {
+          if (item.state === "done" && (item.downMbps != null || item.upMbps != null)) {
+            persistedByTarget.set(item.targetId, {
+              downMbps: item.downMbps ?? null,
+              upMbps: item.upMbps ?? null,
+              peakDownMbps: item.peakDownMbps ?? null,
+              peakUpMbps: item.peakUpMbps ?? null,
+              pingMs: item.pingMs ?? null,
+              jitterMs: item.jitterMs ?? null,
+              downBytes: item.downBytes,
+              upBytes: item.upBytes,
+              provider: item.provider ?? effectiveProvider,
+              colo: item.colo ?? null,
+              uploadSkipped: item.uploadSkipped,
+              testedAt,
+            });
+          }
+        }
+        if (persistedByTarget.size > 0) {
+          setNodes((prev) =>
+            prev.map((n) => {
+              const info = persistedByTarget.get(n.id);
+              return info ? { ...n, speedTest: info } : n;
+            }),
+          );
+          setChains((prev) =>
+            prev.map((c) => {
+              const info = persistedByTarget.get(`chain:${c.id}`);
+              return info ? { ...c, speedTest: info } : c;
+            }),
+          );
+        }
+      }
+
+      setSpeedTestSession((prev) => {
+        if (!prev) return prev;
+        if (prev.phase === "done" || prev.phase === "cancelled" || prev.phase === "error") {
+          return prev;
+        }
+        return {
+          ...prev,
+          runId: res.runId || prev.runId,
+          phase: res.cancelled ? "cancelled" : "done",
+          elapsedMs: res.elapsedMs || Date.now() - prev.startedAtClientMs,
+        };
+      });
+    } catch (err) {
+      const errMsg = String(err);
+      setSpeedTestSession((prev) => {
+        if (!prev) return prev;
+        const offsetMs = Math.max(0, Date.now() - prev.startedAtClientMs);
+        return {
+          ...prev,
+          phase: "error",
+          elapsedMs: offsetMs,
+          errorMessage: errMsg,
+          logs: [...prev.logs, { offsetMs, level: "error", message: errMsg }],
+        };
+      });
+    } finally {
+      setSpeedTestRunning(false);
+      setCancellingSpeedTest(false);
+    }
+  };
+
+  const handleCancelSpeedTest = async () => {
+    if (!speedTestRunning || cancellingSpeedTest) return;
+    setCancellingSpeedTest(true);
+    try {
+      await api.cancelSpeedTest();
+    } catch (err) {
+      setCancellingSpeedTest(false);
+      pushToast(String(err), "err");
+    }
+  };
+
   const handleApplyStrategy = async (strategyId: string) => {
     setApplyingStrategy(true);
     try {
@@ -2481,6 +2838,9 @@ export default function App() {
           mainGroupActiveLabel={mainGroupActiveLabel}
           mainNodeTesting={mainNodeTesting}
           onRetestMainNode={() => void handleProbeMainNode()}
+          onSpeedTestMain={() =>
+            void handleRunSpeedTest([settings.mainNodeId || "active"])
+          }
           onCheckExitIp={handleOpenExitIp}
           mixedPort={settings.mixedPort}
           coreInfo={coreInfo}
@@ -2534,6 +2894,7 @@ export default function App() {
               probingExitTargetId={probingExitTargetId}
               testingLatency={testingLatency}
               testingChainId={testingChainId}
+              speedTestRunning={speedTestRunning}
               testProgress={testProgress}
               testAvgMs={
                 testDelayStats.count > 0
@@ -2564,6 +2925,7 @@ export default function App() {
               }}
               onCopyText={handleCopyText}
               onRunRealDelayTest={(ids, cids) => void handleRunRealDelayTest(ids, cids)}
+              onRunSpeedTest={(targetIds) => void handleRunSpeedTest(targetIds)}
               onImportPayload={handleImportPayload}
               onImportSubscription={handleImportSubscription}
               onPreviewSubscriptionRefresh={handlePreviewSubscriptionRefresh}
@@ -2586,9 +2948,11 @@ export default function App() {
               mainNodeId={settings.mainNodeId}
               initialChainId={selectedChainEditId}
               testingChainId={testingChainId}
+              speedTestRunning={speedTestRunning}
               onSaveChain={handleSaveChain}
               onDeleteChain={handleDeleteChain}
               onTestChainDelay={handleTestChainDelay}
+              onSpeedTestChain={(cid) => void handleRunSpeedTest([`chain:${cid}`])}
               onSelectMainChain={(cid) => handleSelectMainNode(`chain:${cid}`)}
               onGoToNodes={() => setActiveTab("nodes")}
               onOpenCoreView={() => setActiveTab("core")}
@@ -2791,6 +3155,8 @@ export default function App() {
               testingExitApi={testingExitApi}
               exitApiPreview={exitApiPreview}
               exitApiError={exitApiError}
+              speedTestRunning={speedTestRunning}
+              onRunDirectSpeedTest={() => void handleRunSpeedTest(["direct"])}
               onChangeLocale={handleChangeLocale}
               onChangeTheme={handleChangeTheme}
               onUpdateSettings={(s) => void handleUpdateSettings(s)}
@@ -2820,6 +3186,19 @@ export default function App() {
         onClose={() => setExitIpReq(null)}
         onCopyText={handleCopyText}
         onOpenExternalUrl={(url) => void handleOpenExternalUrl(url)}
+      />
+
+      {/* Bandwidth Speed Test Modal */}
+      <SpeedTestModal
+        open={speedTestModalOpen}
+        session={speedTestSession}
+        cancelling={cancellingSpeedTest}
+        onClose={() => setSpeedTestModalOpen(false)}
+        onCancel={handleCancelSpeedTest}
+        onRerun={handleRunSpeedTest}
+        onTestDirect={(preset) => handleRunSpeedTest(["direct"], { preset })}
+        onCopyText={handleCopyText}
+        dict={dict}
       />
 
       {/* Floating Toasts */}

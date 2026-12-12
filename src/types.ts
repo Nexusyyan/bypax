@@ -69,6 +69,150 @@ export interface ExitIpInfo {
   checkedAt: number;
 }
 
+export interface SpeedTestInfo {
+  downMbps?: number | null;
+  upMbps?: number | null;
+  peakDownMbps?: number | null;
+  peakUpMbps?: number | null;
+  pingMs?: number | null;
+  jitterMs?: number | null;
+  downBytes: number;
+  upBytes: number;
+  provider: string;
+  colo?: string | null;
+  uploadSkipped?: boolean;
+  testedAt: number;
+}
+
+export type SpeedTestProviderId = "auto" | "cloudflare" | "cachefly" | "custom";
+export type SpeedTestPresetId = "fast" | "standard" | "deep";
+export type SpeedTestPhase =
+  | "prepare"
+  | "ping"
+  | "download"
+  | "upload"
+  | "done"
+  | "cancelled"
+  | "error";
+
+export interface SpeedTestStepDurations {
+  prepare?: number | null;
+  ping?: number | null;
+  download?: number | null;
+  upload?: number | null;
+}
+
+export interface SpeedTestSamplePoint {
+  offsetMs: number;
+  phase: "download" | "upload" | string;
+  mbps: number;
+}
+
+export interface SpeedTestQueueItem {
+  targetId: string;
+  label: string;
+  region?: string | null;
+  protocol?: string | null;
+  state: "pending" | "running" | "done" | "failed" | "cancelled" | string;
+  downMbps?: number | null;
+  upMbps?: number | null;
+  peakDownMbps?: number | null;
+  peakUpMbps?: number | null;
+  pingMs?: number | null;
+  jitterMs?: number | null;
+  downBytes: number;
+  upBytes: number;
+  provider?: string | null;
+  colo?: string | null;
+  uploadSkipped?: boolean;
+  uploadSkipReason?: string | null;
+  elapsedMs?: number | null;
+  error?: string | null;
+}
+
+export interface SpeedTestLogEntry {
+  offsetMs: number;
+  level: "info" | "ok" | "warn" | "error" | string;
+  message: string;
+}
+
+export interface SpeedTestProgressEvent {
+  runId: string;
+  phase: SpeedTestPhase | string;
+  elapsedMs: number;
+  stepDurationsMs: SpeedTestStepDurations;
+  targetId: string;
+  targetLabel: string;
+  targetRegion?: string | null;
+  targetProtocol?: string | null;
+  provider: string;
+  preset: string;
+  threads: number;
+  colo?: string | null;
+  pingMs?: number | null;
+  jitterMs?: number | null;
+  liveDownMbps?: number | null;
+  avgDownMbps?: number | null;
+  peakDownMbps?: number | null;
+  liveUpMbps?: number | null;
+  avgUpMbps?: number | null;
+  peakUpMbps?: number | null;
+  downBytes: number;
+  upBytes: number;
+  uploadSkipped: boolean;
+  uploadSkipReason?: string | null;
+  samples: SpeedTestSamplePoint[];
+  queueIndex: number;
+  queueTotal: number;
+  queue: SpeedTestQueueItem[];
+  latestLog?: SpeedTestLogEntry | null;
+  error?: string | null;
+}
+
+export interface SpeedTestSessionState {
+  runId: string;
+  targetIds: string[];
+  startedAtClientMs: number;
+  phase: SpeedTestPhase | string;
+  phaseStartedAtClientMs: number;
+  elapsedMs: number;
+  stepDurationsMs: SpeedTestStepDurations;
+  targetId: string;
+  targetLabel: string;
+  targetRegion?: string | null;
+  targetProtocol?: string | null;
+  provider: string;
+  preset: SpeedTestPresetId | string;
+  threads: number;
+  downloadOnly: boolean;
+  colo?: string | null;
+  pingMs?: number | null;
+  jitterMs?: number | null;
+  liveDownMbps?: number | null;
+  avgDownMbps?: number | null;
+  peakDownMbps?: number | null;
+  liveUpMbps?: number | null;
+  avgUpMbps?: number | null;
+  peakUpMbps?: number | null;
+  downBytes: number;
+  upBytes: number;
+  uploadSkipped: boolean;
+  uploadSkipReason?: string | null;
+  samples: SpeedTestSamplePoint[];
+  queueIndex: number;
+  queueTotal: number;
+  queue: SpeedTestQueueItem[];
+  logs: SpeedTestLogEntry[];
+  errorMessage?: string | null;
+}
+
+export interface SpeedTestRunResult {
+  runId: string;
+  cancelled: boolean;
+  elapsedMs: number;
+  results: SpeedTestQueueItem[];
+}
+
 export interface NodeIR {
   id: string;
   protocol: Protocol;
@@ -107,6 +251,7 @@ export interface NodeIR {
   detour?: string;
   realDelayMs?: number | null;
   exitIp?: ExitIpInfo | null;
+  speedTest?: SpeedTestInfo | null;
   rawUri?: string;
   managedBy?: string | null;
   createdAt: string;
@@ -140,6 +285,7 @@ export interface ProxyChain {
   enabled: boolean;
   realDelayMs?: number | null;
   exitIp?: ExitIpInfo | null;
+  speedTest?: SpeedTestInfo | null;
   description?: string | null;
   createdAt: string;
 }
@@ -840,6 +986,11 @@ export interface AppSettings {
   exitIpProvider: string;
   exitIpCustomUrl?: string | null;
   exitIpCustomAuth?: string | null;
+  speedTestProvider?: SpeedTestProviderId | string;
+  speedTestPreset?: SpeedTestPresetId | string;
+  speedTestThreads?: number;
+  speedTestDownloadUrl?: string | null;
+  speedTestUploadUrl?: string | null;
   lastTakeoverSysProxy?: boolean | null;
   lastTakeoverCaptureMode?: string | null;
   router?: RouterSettings;

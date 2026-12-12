@@ -33,6 +33,7 @@ import {
   Trash2,
   Waypoints,
   X,
+  Zap,
 } from "lucide-react";
 import { BrandLogo } from "../../components/BrandLogo";
 import { DraggableDialog } from "../../components/DraggableDialog";
@@ -192,6 +193,7 @@ interface NodesViewProps {
   probingExitTargetId: string | null;
   testingLatency: boolean;
   testingChainId: string | null;
+  speedTestRunning?: boolean;
   testProgress: LatencyProgressEvent | null;
   testAvgMs?: number | null;
   downloadingCore: boolean;
@@ -209,6 +211,7 @@ interface NodesViewProps {
   onOpenExitIpSettings: () => void;
   onCopyText: (text: string) => void;
   onRunRealDelayTest: (nodeIds: string[], chainIds?: string[]) => void;
+  onRunSpeedTest: (targetIds: string[]) => void;
   onImportPayload: (payload: string, groupName: string) => Promise<ImportSummary>;
   onImportSubscription: (
     name: string,
@@ -239,6 +242,15 @@ type VirtualRowItem =
 
 function compactRuleTag(title: string): string {
   return title.replace(/\s*\((?:Geosite|GeoIP)\)\s*$/i, "").trim();
+}
+
+function formatSpeedMini(mbps: number): string {
+  return mbps >= 10 ? `${Math.round(mbps)}M` : `${mbps.toFixed(1)}M`;
+}
+
+function formatSpeedTooltipValue(mbps: number | null | undefined): string {
+  if (mbps == null || !Number.isFinite(mbps)) return "--";
+  return `${mbps.toFixed(1)} Mbps (${(mbps / 8).toFixed(1)} MB/s)`;
 }
 
 function formatExitProviderLabel(provider: string, customLabel: string): string {
@@ -278,6 +290,7 @@ export function NodesView({
   probingExitTargetId,
   testingLatency,
   testingChainId,
+  speedTestRunning = false,
   testProgress,
   testAvgMs,
   downloadingCore,
@@ -295,6 +308,7 @@ export function NodesView({
   onOpenExitIpSettings,
   onCopyText,
   onRunRealDelayTest,
+  onRunSpeedTest,
   onImportPayload,
   onImportSubscription,
   onPreviewSubscriptionRefresh,
@@ -311,6 +325,8 @@ export function NodesView({
   const [sortMode, setSortMode] = useState<NodeSortMode>("default");
   const [sortDirection, setSortDirection] = useState<SortDirection>("asc");
   const [xrayBannerDismissed, setXrayBannerDismissed] = useState(false);
+  const [batchSpeedMode, setBatchSpeedMode] = useState(false);
+  const [selectedSpeedIds, setSelectedSpeedIds] = useState<string[]>([]);
 
   // Resizable & auto-fit table column widths state
   const [colWidths, setColWidths] = useState<NodesColumnWidths>(readStoredColumnWidths);
@@ -847,6 +863,20 @@ export function NodesView({
         .map((e) => e.chain.id),
     [visibleEntries],
   );
+
+  const visibleSpeedTargetIds = useMemo(
+    () =>
+      visibleEntries.map((e) => (e.kind === "chain" ? `chain:${e.chain.id}` : e.node.id)),
+    [visibleEntries],
+  );
+
+  const selectedSpeedSet = useMemo(() => new Set(selectedSpeedIds), [selectedSpeedIds]);
+
+  const toggleSpeedTarget = useCallback((id: string) => {
+    setSelectedSpeedIds((prev) =>
+      prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id],
+    );
+  }, []);
 
   const ruleUsageMap = useMemo(() => {
     const map = new Map<string, string[]>();
@@ -1703,6 +1733,28 @@ export function NodesView({
                 {sortLabel}
               </button>
 
+              {/* Batch Serial Speed Test Toggle */}
+              <button
+                type="button"
+                onClick={() => {
+                  setBatchSpeedMode((prev) => {
+                    if (prev) setSelectedSpeedIds([]);
+                    return !prev;
+                  });
+                }}
+                title={dict.nodes.batchSpeedModeBtn}
+                aria-label={dict.nodes.batchSpeedModeBtn}
+                aria-pressed={batchSpeedMode}
+                className={`ui-btn-secondary h-8 shrink-0 px-2 text-[11.5px] ${
+                  batchSpeedMode
+                    ? "border-[var(--accent-focus)] bg-[var(--accent-soft)] text-[var(--accent-focus)]"
+                    : "text-[var(--text-secondary)]"
+                }`}
+              >
+                <Zap className="h-3.5 w-3.5" strokeWidth={1.6} />
+                <span className="hidden lg:inline">{dict.nodes.batchSpeedModeBtn}</span>
+              </button>
+
               {/* Compact Auto-Fit Best Column Width + Reset Controls */}
               <button
                 type="button"
@@ -1728,6 +1780,67 @@ export function NodesView({
               )}
             </div>
           </div>
+
+          {/* Inline Batch Serial Speed Selection Bar */}
+          {batchSpeedMode && (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-[9px] border border-[var(--border-strong)] bg-[var(--bg-subtle)] px-3 py-1.5 text-[11.5px]">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="inline-flex items-center gap-1.5 font-medium text-[var(--text-primary)]">
+                  <Zap className="h-3.5 w-3.5 text-[var(--accent-focus)]" strokeWidth={1.6} />
+                  {dict.nodes.batchSpeedSelected.replace(
+                    "{count}",
+                    String(selectedSpeedIds.length),
+                  )}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setSelectedSpeedIds(visibleSpeedTargetIds)}
+                  disabled={visibleSpeedTargetIds.length === 0}
+                  className="ui-btn-ghost h-6 px-2 text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                >
+                  {dict.nodes.batchSpeedSelectAll}
+                </button>
+                {selectedSpeedIds.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setSelectedSpeedIds([])}
+                    className="ui-btn-ghost h-6 px-2 text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                  >
+                    {dict.nodes.batchSpeedClear}
+                  </button>
+                )}
+              </div>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={selectedSpeedIds.length === 0 || speedTestRunning}
+                  onClick={() => {
+                    const targets = [...selectedSpeedIds];
+                    setBatchSpeedMode(false);
+                    setSelectedSpeedIds([]);
+                    onRunSpeedTest(targets);
+                  }}
+                  className="ui-btn-primary h-7 px-2.5 text-[11.5px]"
+                >
+                  <Zap className="h-3 w-3" strokeWidth={1.7} />
+                  {dict.nodes.batchSpeedRunBtn.replace(
+                    "{count}",
+                    String(selectedSpeedIds.length),
+                  )}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setBatchSpeedMode(false);
+                    setSelectedSpeedIds([]);
+                  }}
+                  className="ui-btn-ghost h-7 px-2 text-[11.5px]"
+                >
+                  {dict.nodes.batchSpeedExit}
+                </button>
+              </div>
+            </div>
+          )}
 
           {/* Inline Custom Grouping Rule Input when Custom Mode Active */}
           {subGroupMode === "custom" && (
@@ -2291,15 +2404,25 @@ export function NodesView({
                     chainRemarkIso && chainVerifiedIso && chainRemarkIso !== chainVerifiedIso,
                   );
                   const isProbingChainExit = probingExitTargetId === targetId;
+                  const isSpeedSelected = batchSpeedMode && selectedSpeedSet.has(targetId);
+                  const chainSpeed = chain.speedTest;
 
                   return (
                     <div
                       key={targetId}
                       tabIndex={0}
-                      onDoubleClick={() => onSelectMainNode(targetId)}
+                      onClick={() => {
+                        if (batchSpeedMode) toggleSpeedTarget(targetId);
+                      }}
+                      onDoubleClick={() => {
+                        if (!batchSpeedMode) onSelectMainNode(targetId);
+                      }}
                       onContextMenu={(e) => openEntryContextMenu(e, entry)}
                       onKeyDown={(e) => {
-                        if (e.key === "Enter") onSelectMainNode(targetId);
+                        if (e.key === "Enter") {
+                          if (batchSpeedMode) toggleSpeedTarget(targetId);
+                          else onSelectMainNode(targetId);
+                        }
                       }}
                       style={{
                         position: "absolute",
@@ -2308,26 +2431,41 @@ export function NodesView({
                         width: "100%",
                         height: `${vRow.size}px`,
                         transform: `translateY(${vRow.start}px)`,
-                        backgroundColor: isMain
-                          ? "var(--accent-soft)"
-                          : isContextTarget
-                            ? "var(--bg-hover)"
-                            : undefined,
+                        backgroundColor:
+                          isSpeedSelected || isMain
+                            ? "var(--accent-soft)"
+                            : isContextTarget
+                              ? "var(--bg-hover)"
+                              : undefined,
                       }}
                       className={`group nodes-grid relative border-b border-[var(--border-hairline)] px-4 text-[12.5px] transition-colors cursor-pointer lg:px-5 ${
-                        isMain || isContextTarget ? "" : "hover:bg-[var(--bg-hover)]"
+                        isSpeedSelected || isMain || isContextTarget ? "" : "hover:bg-[var(--bg-hover)]"
                       }`}
                     >
                       <div className="flex min-w-0 flex-col justify-center overflow-hidden">
                         <div className="flex min-w-0 items-center gap-2">
-                          <span
-                            className="h-1.5 w-1.5 shrink-0 rounded-full"
-                            style={{
-                              backgroundColor: isMain
-                                ? "var(--accent-focus)"
-                                : "var(--border-strong)",
-                            }}
-                          />
+                          {batchSpeedMode ? (
+                            <span
+                              role="checkbox"
+                              aria-checked={isSpeedSelected}
+                              className={`flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded-[4px] border transition-colors ${
+                                isSpeedSelected
+                                  ? "border-[var(--accent-focus)] bg-[var(--accent-focus)] text-white"
+                                  : "border-[var(--border-strong)] bg-[var(--bg-surface)]"
+                              }`}
+                            >
+                              {isSpeedSelected && <Check className="h-2.5 w-2.5" strokeWidth={2.5} />}
+                            </span>
+                          ) : (
+                            <span
+                              className="h-1.5 w-1.5 shrink-0 rounded-full"
+                              style={{
+                                backgroundColor: isMain
+                                  ? "var(--accent-focus)"
+                                  : "var(--border-strong)",
+                              }}
+                            />
+                          )}
                           <Waypoints
                             className="h-3.5 w-3.5 shrink-0 text-[var(--accent-focus)]"
                             strokeWidth={1.6}
@@ -2556,12 +2694,29 @@ export function NodesView({
                             <span>{dict.chains.testing}</span>
                           </span>
                         ) : (
-                          <>
-                            <SignalBars ms={displayMs} />
-                            <span style={{ color: delayColorVar(displayMs) }}>
-                              {formatLatency(displayMs)}
+                          <div className="flex flex-col items-end justify-center leading-tight">
+                            <span className="inline-flex items-center gap-1.5">
+                              <SignalBars ms={displayMs} />
+                              <span style={{ color: delayColorVar(displayMs) }}>
+                                {formatLatency(displayMs)}
+                              </span>
                             </span>
-                          </>
+                            {chainSpeed?.downMbps != null && (
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  onRunSpeedTest([targetId]);
+                                }}
+                                title={dict.nodes.lastSpeedTooltip
+                                  .replace("{down}", formatSpeedTooltipValue(chainSpeed.downMbps))
+                                  .replace("{up}", formatSpeedTooltipValue(chainSpeed.upMbps))}
+                                className="font-mono text-[10px] leading-[13px] font-medium num-tabular text-[var(--accent-focus)] transition-opacity hover:opacity-80 cursor-pointer"
+                              >
+                                {`\u2193${formatSpeedMini(chainSpeed.downMbps)}`}
+                              </button>
+                            )}
+                          </div>
                         )}
 
                         <div className="nodes-col-actions-overlay row-actions absolute inset-y-0 right-0 items-center gap-1 bg-[var(--bg-surface)] pl-2">
@@ -2656,15 +2811,25 @@ export function NodesView({
                   remarkIso && verifiedIso && remarkIso !== verifiedIso,
                 );
                 const isProbingNodeExit = probingExitTargetId === n.id;
+                const isSpeedSelected = batchSpeedMode && selectedSpeedSet.has(n.id);
+                const nodeSpeed = n.speedTest;
 
                 return (
                   <div
                     key={n.id}
                     tabIndex={0}
-                    onDoubleClick={() => onSelectMainNode(n.id)}
+                    onClick={() => {
+                      if (batchSpeedMode) toggleSpeedTarget(n.id);
+                    }}
+                    onDoubleClick={() => {
+                      if (!batchSpeedMode) onSelectMainNode(n.id);
+                    }}
                     onContextMenu={(e) => openEntryContextMenu(e, entry)}
                     onKeyDown={(e) => {
-                      if (e.key === "Enter") onSelectMainNode(n.id);
+                      if (e.key === "Enter") {
+                        if (batchSpeedMode) toggleSpeedTarget(n.id);
+                        else onSelectMainNode(n.id);
+                      }
                     }}
                     style={{
                       position: "absolute",
@@ -2673,26 +2838,41 @@ export function NodesView({
                       width: "100%",
                       height: `${vRow.size}px`,
                       transform: `translateY(${vRow.start}px)`,
-                      backgroundColor: isMain
-                        ? "var(--accent-soft)"
-                        : isContextTarget
-                          ? "var(--bg-hover)"
-                          : undefined,
+                      backgroundColor:
+                        isSpeedSelected || isMain
+                          ? "var(--accent-soft)"
+                          : isContextTarget
+                            ? "var(--bg-hover)"
+                            : undefined,
                     }}
                     className={`group nodes-grid relative border-b border-[var(--border-hairline)] px-4 text-[12.5px] transition-colors cursor-pointer lg:px-5 ${
-                      isMain || isContextTarget ? "" : "hover:bg-[var(--bg-hover)]"
+                      isSpeedSelected || isMain || isContextTarget ? "" : "hover:bg-[var(--bg-hover)]"
                     }`}
                   >
                     <div className="flex min-w-0 flex-col justify-center overflow-hidden">
                       <div className="flex min-w-0 items-center gap-2">
-                        <span
-                          className="h-1.5 w-1.5 shrink-0 rounded-full"
-                          style={{
-                            backgroundColor: isMain
-                              ? "var(--accent-focus)"
-                              : "var(--border-strong)",
-                          }}
-                        />
+                        {batchSpeedMode ? (
+                          <span
+                            role="checkbox"
+                            aria-checked={isSpeedSelected}
+                            className={`flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded-[4px] border transition-colors ${
+                              isSpeedSelected
+                                ? "border-[var(--accent-focus)] bg-[var(--accent-focus)] text-white"
+                                : "border-[var(--border-strong)] bg-[var(--bg-surface)]"
+                            }`}
+                          >
+                            {isSpeedSelected && <Check className="h-2.5 w-2.5" strokeWidth={2.5} />}
+                          </span>
+                        ) : (
+                          <span
+                            className="h-1.5 w-1.5 shrink-0 rounded-full"
+                            style={{
+                              backgroundColor: isMain
+                                ? "var(--accent-focus)"
+                                : "var(--border-strong)",
+                            }}
+                          />
+                        )}
                         <div className="min-w-0 flex-1" title={n.remark}>
                           <NodeLabel
                             remark={n.remark}
@@ -2877,10 +3057,29 @@ export function NodesView({
                           : undefined
                       }
                     >
-                      <SignalBars ms={displayMs} />
-                      <span style={{ color: delayColorVar(displayMs) }}>
-                        {formatLatency(displayMs)}
-                      </span>
+                      <div className="flex flex-col items-end justify-center leading-tight">
+                        <span className="inline-flex items-center gap-1.5">
+                          <SignalBars ms={displayMs} />
+                          <span style={{ color: delayColorVar(displayMs) }}>
+                            {formatLatency(displayMs)}
+                          </span>
+                        </span>
+                        {nodeSpeed?.downMbps != null && (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onRunSpeedTest([n.id]);
+                            }}
+                            title={dict.nodes.lastSpeedTooltip
+                              .replace("{down}", formatSpeedTooltipValue(nodeSpeed.downMbps))
+                              .replace("{up}", formatSpeedTooltipValue(nodeSpeed.upMbps))}
+                            className="font-mono text-[10px] leading-[13px] font-medium num-tabular text-[var(--accent-focus)] transition-opacity hover:opacity-80 cursor-pointer"
+                          >
+                            {`\u2193${formatSpeedMini(nodeSpeed.downMbps)}`}
+                          </button>
+                        )}
+                      </div>
 
                       <div className="nodes-col-actions-overlay row-actions absolute inset-y-0 right-0 items-center gap-1 bg-[var(--bg-surface)] pl-2">
                         <button
@@ -3085,6 +3284,23 @@ export function NodesView({
                   <button
                     type="button"
                     role="menuitem"
+                    disabled={speedTestRunning}
+                    onClick={() => {
+                      onRunSpeedTest([targetId]);
+                      setContextMenu(null);
+                    }}
+                    className="flex w-full items-center gap-2 whitespace-nowrap rounded-[8px] px-2.5 py-1.5 text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)] disabled:opacity-50 cursor-pointer disabled:cursor-not-allowed"
+                  >
+                    <Zap
+                      className="h-3.5 w-3.5 shrink-0 text-[var(--accent-focus)]"
+                      strokeWidth={1.6}
+                    />
+                    <span>{dict.nodes.ctxSpeedTest}</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    role="menuitem"
                     disabled={probingExitTargetId === targetId}
                     onClick={() => {
                       void onProbeSingleExitIp(targetId);
@@ -3244,6 +3460,23 @@ export function NodesView({
                       strokeWidth={1.5}
                     />
                     <span>{dict.nodes.ctxRealDelay}</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    role="menuitem"
+                    disabled={speedTestRunning}
+                    onClick={() => {
+                      onRunSpeedTest([node.id]);
+                      setContextMenu(null);
+                    }}
+                    className="flex w-full items-center gap-2 whitespace-nowrap rounded-[8px] px-2.5 py-1.5 text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)] disabled:opacity-50 cursor-pointer disabled:cursor-not-allowed"
+                  >
+                    <Zap
+                      className="h-3.5 w-3.5 shrink-0 text-[var(--accent-focus)]"
+                      strokeWidth={1.6}
+                    />
+                    <span>{dict.nodes.ctxSpeedTest}</span>
                   </button>
 
                   <button

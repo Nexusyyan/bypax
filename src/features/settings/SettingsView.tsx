@@ -19,6 +19,7 @@ import {
   ShieldCheck,
   Terminal,
   X,
+  Zap,
 } from "lucide-react";
 import { api } from "../../api/client";
 import { BrandLogo } from "../../components/BrandLogo";
@@ -37,6 +38,7 @@ import type {
   PlatformKind,
   RouterSettings,
   RuntimeKind,
+  SpeedTestPresetId,
   ThemeMode,
 } from "../../types";
 import { formatBytes } from "../../utils/nodes";
@@ -60,6 +62,8 @@ interface SettingsViewProps {
   testingExitApi: boolean;
   exitApiPreview: ExitIpInfo | null;
   exitApiError: string | null;
+  speedTestRunning?: boolean;
+  onRunDirectSpeedTest?: () => void;
   onChangeLocale: (locale: Locale) => void;
   onChangeTheme: (theme: ThemeMode) => void;
   onUpdateSettings: (next: AppSettings) => void;
@@ -108,6 +112,8 @@ export function SettingsView({
   testingExitApi,
   exitApiPreview,
   exitApiError,
+  speedTestRunning = false,
+  onRunDirectSpeedTest,
   onChangeLocale,
   onChangeTheme,
   onUpdateSettings,
@@ -161,6 +167,8 @@ export function SettingsView({
   const [overrideDraft, setOverrideDraft] = useState(settings.customJsonOverride ?? "");
   const [exitCustomUrlDraft, setExitCustomUrlDraft] = useState(settings.exitIpCustomUrl ?? "");
   const [exitCustomAuthDraft, setExitCustomAuthDraft] = useState(settings.exitIpCustomAuth ?? "");
+  const [speedDownUrlDraft, setSpeedDownUrlDraft] = useState(settings.speedTestDownloadUrl ?? "");
+  const [speedUpUrlDraft, setSpeedUpUrlDraft] = useState(settings.speedTestUploadUrl ?? "");
   const [ifacesDraft, setIfacesDraft] = useState(routerCfg.listenInterfaces.join(", "));
   const [exportHostDraft, setExportHostDraft] = useState(routerCfg.exportHost);
   const [portUserDraft, setPortUserDraft] = useState(routerCfg.portAuthUsername ?? "");
@@ -181,6 +189,14 @@ export function SettingsView({
   useEffect(
     () => setExitCustomAuthDraft(settings.exitIpCustomAuth ?? ""),
     [settings.exitIpCustomAuth],
+  );
+  useEffect(
+    () => setSpeedDownUrlDraft(settings.speedTestDownloadUrl ?? ""),
+    [settings.speedTestDownloadUrl],
+  );
+  useEffect(
+    () => setSpeedUpUrlDraft(settings.speedTestUploadUrl ?? ""),
+    [settings.speedTestUploadUrl],
   );
 
   useEffect(() => {
@@ -953,6 +969,135 @@ export function SettingsView({
               >
                 <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" strokeWidth={1.6} />
                 <span className="min-w-0 break-words">{exitApiError}</span>
+              </div>
+            )}
+          </div>
+
+          {/* Bandwidth Speed Test Configuration */}
+          <div className="space-y-3 px-4 py-3.5">
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div className="min-w-0 flex-1">
+                <div className="text-[12.5px] font-medium text-[var(--text-primary)]">
+                  {dict.settings.speedTestTitle}
+                </div>
+                <div className="text-[11.5px] text-[var(--text-secondary)]">
+                  {dict.settings.speedTestDesc}
+                </div>
+              </div>
+              {onRunDirectSpeedTest && (
+                <button
+                  type="button"
+                  disabled={speedTestRunning}
+                  onClick={onRunDirectSpeedTest}
+                  className="ui-btn-secondary h-8 shrink-0 text-[12px]"
+                >
+                  <Zap className="h-3.5 w-3.5 text-[var(--accent-focus)]" strokeWidth={1.6} />
+                  {dict.settings.speedTestDirectBtn}
+                </button>
+              )}
+            </div>
+
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+              <div className="space-y-1">
+                <label className="block text-[11.5px] font-medium text-[var(--text-secondary)]">
+                  {dict.settings.speedTestProviderLabel}
+                </label>
+                <select
+                  value={settings.speedTestProvider || "auto"}
+                  onChange={(e) => commit({ speedTestProvider: e.target.value })}
+                  className="ui-select h-8 w-full px-2.5 text-[12px]"
+                >
+                  <option value="auto">{dict.settings.speedTestProviderAuto}</option>
+                  <option value="cloudflare">{dict.settings.speedTestProviderCf}</option>
+                  <option value="cachefly">{dict.settings.speedTestProviderCachefly}</option>
+                  <option value="custom">{dict.settings.speedTestProviderCustom}</option>
+                </select>
+              </div>
+
+              <div className="space-y-1">
+                <span className="block text-[11.5px] font-medium text-[var(--text-secondary)]">
+                  {dict.settings.speedTestPresetLabel}
+                </span>
+                <SegmentedControl
+                  value={
+                    (settings.speedTestPreset === "fast" ||
+                    settings.speedTestPreset === "deep"
+                      ? settings.speedTestPreset
+                      : "standard") as SpeedTestPresetId
+                  }
+                  options={[
+                    { value: "fast" as SpeedTestPresetId, label: dict.speedTest.presetFast },
+                    {
+                      value: "standard" as SpeedTestPresetId,
+                      label: dict.speedTest.presetStandard,
+                    },
+                    { value: "deep" as SpeedTestPresetId, label: dict.speedTest.presetDeep },
+                  ]}
+                  onChange={(val) => commit({ speedTestPreset: val })}
+                  ariaLabel={dict.settings.speedTestPresetLabel}
+                />
+              </div>
+
+              <div className="space-y-1">
+                <span className="block text-[11.5px] font-medium text-[var(--text-secondary)]">
+                  {dict.settings.speedTestThreadsLabel}
+                </span>
+                <SegmentedControl
+                  value={String(
+                    [1, 2, 4, 8].includes(settings.speedTestThreads ?? 4)
+                      ? settings.speedTestThreads ?? 4
+                      : 4,
+                  )}
+                  options={[
+                    { value: "1", label: "1" },
+                    { value: "2", label: "2" },
+                    { value: "4", label: "4" },
+                    { value: "8", label: "8" },
+                  ]}
+                  onChange={(val) => commit({ speedTestThreads: Number(val) })}
+                  ariaLabel={dict.settings.speedTestThreadsLabel}
+                />
+              </div>
+            </div>
+
+            {settings.speedTestProvider === "custom" && (
+              <div className="space-y-2.5 rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-3">
+                <div className="space-y-1">
+                  <label className="block text-[11.5px] font-medium text-[var(--text-primary)]">
+                    {dict.settings.speedTestCustomDownLabel}
+                  </label>
+                  <input
+                    type="url"
+                    value={speedDownUrlDraft}
+                    onChange={(e) => setSpeedDownUrlDraft(e.target.value)}
+                    onBlur={() => {
+                      const v = speedDownUrlDraft.trim() || null;
+                      if (v !== (settings.speedTestDownloadUrl ?? null)) {
+                        commit({ speedTestDownloadUrl: v });
+                      }
+                    }}
+                    placeholder={dict.settings.speedTestCustomDownPh}
+                    className="ui-input h-8 w-full px-3 font-mono text-[12px]"
+                  />
+                </div>
+                <div className="space-y-1">
+                  <label className="block text-[11.5px] font-medium text-[var(--text-secondary)]">
+                    {dict.settings.speedTestCustomUpLabel}
+                  </label>
+                  <input
+                    type="url"
+                    value={speedUpUrlDraft}
+                    onChange={(e) => setSpeedUpUrlDraft(e.target.value)}
+                    onBlur={() => {
+                      const v = speedUpUrlDraft.trim() || null;
+                      if (v !== (settings.speedTestUploadUrl ?? null)) {
+                        commit({ speedTestUploadUrl: v });
+                      }
+                    }}
+                    placeholder={dict.settings.speedTestCustomUpPh}
+                    className="ui-input h-8 w-full px-3 font-mono text-[12px]"
+                  />
+                </div>
               </div>
             )}
           </div>
