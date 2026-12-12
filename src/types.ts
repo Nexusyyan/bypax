@@ -360,9 +360,110 @@ export interface RuleSetStatus {
   fallbackMode: boolean;
 }
 
+export type RuleSetSyncPhase =
+  | "collect"
+  | "channel"
+  | "download"
+  | "verify"
+  | "reload"
+  | "done"
+  | "cancelled"
+  | "error";
+
+export type RuleSetSyncItemState =
+  | "pending"
+  | "downloading"
+  | "verifying"
+  | "updated"
+  | "fallback"
+  | "failed"
+  | "cancelled";
+
+export interface RuleSetSyncStepDurations {
+  collect?: number | null;
+  channel?: number | null;
+  download?: number | null;
+  verify?: number | null;
+  reload?: number | null;
+}
+
+export interface RuleSetSyncItemSnapshot {
+  tag: string;
+  state: RuleSetSyncItemState | string;
+  bytes: number;
+  previousBytes: number;
+  srsVersion?: number | null;
+  mirror?: string | null;
+  via?: string | null;
+  elapsedMs?: number | null;
+  attempts: number;
+  error?: string | null;
+}
+
+export interface RuleSetSyncLogEntry {
+  offsetMs: number;
+  level: "info" | "ok" | "warn" | "error" | string;
+  tag?: string | null;
+  message: string;
+}
+
+export interface RuleSetSyncProgressEvent {
+  runId: string;
+  phase: RuleSetSyncPhase | string;
+  elapsedMs: number;
+  stepDurationsMs: RuleSetSyncStepDurations;
+  total: number;
+  completed: number;
+  succeeded: number;
+  fallbackCount: number;
+  failedCount: number;
+  totalBytes: number;
+  currentTag?: string | null;
+  activeChannel: string;
+  activeMirror?: string | null;
+  cacheDir: string;
+  coreRunning: boolean;
+  reloaded?: boolean | null;
+  items: RuleSetSyncItemSnapshot[];
+  latestLog?: RuleSetSyncLogEntry | null;
+}
+
+export interface RuleSetSyncSessionState {
+  runId: string;
+  startedAtClientMs: number;
+  phase: RuleSetSyncPhase | string;
+  phaseStartedAtClientMs: number;
+  elapsedMs: number;
+  stepDurationsMs: RuleSetSyncStepDurations;
+  total: number;
+  completed: number;
+  succeeded: number;
+  fallbackCount: number;
+  failedCount: number;
+  totalBytes: number;
+  currentTag?: string | null;
+  activeChannel: string;
+  activeMirror?: string | null;
+  cacheDir: string;
+  coreRunning: boolean;
+  reloaded?: boolean | null;
+  items: RuleSetSyncItemSnapshot[];
+  logs: RuleSetSyncLogEntry[];
+  errorMessage?: string | null;
+}
+
 export interface SyncRuleSetsResult {
   statuses: RuleSetStatus[];
   compiled: CompileOutput;
+  runId?: string;
+  cancelled?: boolean;
+  total?: number;
+  succeeded?: number;
+  fallbackCount?: number;
+  failedCount?: number;
+  totalBytes?: number;
+  elapsedMs?: number;
+  reloaded?: boolean;
 }
 
 export interface ApplyStrategyResult {

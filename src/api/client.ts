@@ -53,6 +53,7 @@ import type {
   RouteTestResult,
   RulePresetSpec,
   RuleSetStatus,
+  RuleSetSyncProgressEvent,
   SelectNodeResult,
   ServiceActionKind,
   SetCaptureModeResult,
@@ -198,6 +199,7 @@ function ensureWebSse(): void {
   es.addEventListener("bypax-latency-progress", dispatch("bypax-latency-progress"));
   es.addEventListener("bypax-core-download-progress", dispatch("bypax-core-download-progress"));
   es.addEventListener("bypax-xray-download-progress", dispatch("bypax-xray-download-progress"));
+  es.addEventListener("bypax-ruleset-sync-progress", dispatch("bypax-ruleset-sync-progress"));
   sharedEventSource = es;
 }
 
@@ -662,7 +664,13 @@ export const api = {
 
   async syncRuleSets(tags: string[]): Promise<SyncRuleSetsResult> {
     return invokeRpc<SyncRuleSetsResult>("sync_rule_sets", { tags }, (mock) =>
-      mock.syncRuleSets(),
+      mock.syncRuleSets(tags),
+    );
+  },
+
+  async cancelRuleSetSync(): Promise<void> {
+    await invokeRpc<void>("cancel_rule_set_sync", undefined, (mock) =>
+      mock.cancelRuleSetSync(),
     );
   },
 
@@ -1017,6 +1025,23 @@ export const api = {
       );
     }
     return () => {};
+  },
+
+  async onRuleSetSyncProgress(
+    cb: (ev: RuleSetSyncProgressEvent) => void,
+  ): Promise<() => void> {
+    if (isTauriEnv()) {
+      return listen<RuleSetSyncProgressEvent>("bypax-ruleset-sync-progress", (e) =>
+        cb(e.payload),
+      );
+    }
+    if (isWebRuntime()) {
+      return subscribeWebSse("bypax-ruleset-sync-progress", (p) =>
+        cb(p as RuleSetSyncProgressEvent),
+      );
+    }
+    const mock = await loadMockBackend();
+    return mock.onRuleSetSyncProgress(cb);
   },
 
   async getTraySnapshot(): Promise<TraySnapshotPayload> {

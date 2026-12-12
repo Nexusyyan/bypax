@@ -110,6 +110,33 @@
     overscroll-behavior: contain;
   }
 
+  /* Native top-layer <dialog> modal (scoped to [open] so closed state stays hidden) */
+  dialog.ui-native-dialog {
+    padding: 0;
+    margin: auto;
+    color: var(--text-primary);
+    background: var(--bg-surface);
+    border: 1px solid var(--border-strong);
+    border-radius: var(--radius-modal);
+    box-shadow: var(--shadow-card-lg);
+    max-width: calc(100vw - 24px);
+    max-height: calc(100dvh - 32px);
+    overflow: hidden;
+  }
+  dialog.ui-native-dialog[open] {
+    display: flex;
+    flex-direction: column;
+  }
+  dialog.ui-native-dialog:modal {
+    overscroll-behavior: contain;
+  }
+  dialog.ui-native-dialog::backdrop {
+    background-color: var(--backdrop-scrim);
+    backdrop-filter: blur(2px);
+    overflow: hidden;
+    overscroll-behavior: contain;
+  }
+
   .visually-hidden {
     position: absolute;
     width: 1px;

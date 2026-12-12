@@ -196,6 +196,10 @@ export function CoreView({
 
   const corePhaseLabel = formatDownloadPhase(coreDownloadProgress?.phase);
   const xrayPhaseLabel = formatDownloadPhase(xrayDownloadProgress?.phase);
+  const showPrimaryDownloadBtn =
+    !coreInfo.installed || Boolean(coreUpdateReport?.updateAvailable) || downloadingCore;
+  const showXrayDownloadBtn =
+    !xrayInfo.installed || Boolean(xrayUpdateReport?.updateAvailable) || downloadingXray;
 
   return (
     <section className="flex min-h-0 flex-1 flex-col overflow-hidden">
@@ -209,7 +213,7 @@ export function CoreView({
         </span>
       </div>
 
-      {/* Primary Proxy Core Binary Banner (Strictly 2 Visible Labeled Buttons + Overflow Menu) */}
+      {/* Primary Proxy Core Binary Banner (State-Driven Actions + Overflow Menu) */}
       <div className="shrink-0 space-y-2.5 border-b border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-4 py-3 lg:px-5">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="min-w-0 flex-1 space-y-1">
@@ -274,46 +278,50 @@ export function CoreView({
           </div>
 
           <div className="flex shrink-0 items-center gap-1.5">
-            <button
-              type="button"
-              disabled={checkingCoreUpdate || downloadingCore}
-              onClick={() => void onCheckCoreUpdate()}
-              className="ui-btn-secondary h-8"
-            >
-              <RefreshCw
-                className={`h-3.5 w-3.5 text-[var(--text-secondary)] ${
-                  checkingCoreUpdate ? "animate-spin" : ""
-                }`}
-                strokeWidth={1.5}
-              />
-              {checkingCoreUpdate ? dict.core.checkingUpdate : dict.core.checkUpdate}
-            </button>
-            <button
-              type="button"
-              disabled={downloadingCore}
-              onClick={() => void onDownloadCore()}
-              className={
-                coreUpdateReport?.updateAvailable || !coreInfo.installed
-                  ? "ui-btn-primary h-8"
-                  : "ui-btn-secondary h-8"
-              }
-            >
-              <Download
-                className={`h-3.5 w-3.5 ${
+            {coreInfo.installed && (
+              <button
+                type="button"
+                disabled={checkingCoreUpdate || downloadingCore}
+                onClick={() => void onCheckCoreUpdate()}
+                className="ui-btn-secondary h-8"
+              >
+                <RefreshCw
+                  className={`h-3.5 w-3.5 text-[var(--text-secondary)] ${
+                    checkingCoreUpdate ? "animate-spin" : ""
+                  }`}
+                  strokeWidth={1.5}
+                />
+                {checkingCoreUpdate ? dict.core.checkingUpdate : dict.core.checkUpdate}
+              </button>
+            )}
+            {showPrimaryDownloadBtn && (
+              <button
+                type="button"
+                disabled={downloadingCore}
+                onClick={() => void onDownloadCore()}
+                className={
                   coreUpdateReport?.updateAvailable || !coreInfo.installed
-                    ? ""
-                    : "text-[var(--text-secondary)]"
-                }`}
-                strokeWidth={1.5}
-              />
-              {downloadingCore
-                ? coreDownloadProgress?.percent != null
-                  ? `${dict.core.downloading} ${coreDownloadProgress.percent}%`
-                  : dict.core.downloading
-                : coreUpdateReport?.updateAvailable
-                  ? dict.core.updateCoreTo.replace("{tag}", coreUpdateReport.latestTag)
-                  : dict.core.downloadOfficial}
-            </button>
+                    ? "ui-btn-primary h-8"
+                    : "ui-btn-secondary h-8"
+                }
+              >
+                <Download
+                  className={`h-3.5 w-3.5 ${
+                    coreUpdateReport?.updateAvailable || !coreInfo.installed
+                      ? ""
+                      : "text-[var(--text-secondary)]"
+                  }`}
+                  strokeWidth={1.5}
+                />
+                {downloadingCore
+                  ? coreDownloadProgress?.percent != null
+                    ? `${dict.core.downloading} ${coreDownloadProgress.percent}%`
+                    : dict.core.downloading
+                  : coreUpdateReport?.updateAvailable
+                    ? dict.core.updateCoreTo.replace("{tag}", coreUpdateReport.latestTag)
+                    : dict.core.downloadOfficial}
+              </button>
+            )}
 
             <div ref={primaryMenuRef} className="relative">
               <button
@@ -336,6 +344,25 @@ export function CoreView({
                   role="menu"
                   className="ui-popover absolute top-full right-0 z-40 mt-1.5 min-w-[208px] space-y-0.5 p-1.5 text-[12px]"
                 >
+                  {coreInfo.installed && (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      disabled={downloadingCore}
+                      onClick={() => {
+                        setPrimaryMenuOpen(false);
+                        void onDownloadCore();
+                      }}
+                      className="flex w-full items-center gap-2 whitespace-nowrap rounded-[8px] px-2.5 py-1.5 text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)] disabled:opacity-50 cursor-pointer"
+                    >
+                      <Download
+                        className="h-3.5 w-3.5 shrink-0 text-[var(--text-secondary)]"
+                        strokeWidth={1.5}
+                      />
+                      <span>{dict.core.redownloadOfficial}</span>
+                    </button>
+                  )}
+
                   <button
                     type="button"
                     role="menuitem"
@@ -554,46 +581,50 @@ export function CoreView({
           </div>
 
           <div className="flex shrink-0 items-center gap-1.5">
-            <button
-              type="button"
-              disabled={checkingXrayUpdate || downloadingXray}
-              onClick={() => void onCheckXrayUpdate()}
-              className="ui-btn-secondary h-8"
-            >
-              <RefreshCw
-                className={`h-3.5 w-3.5 text-[var(--text-secondary)] ${
-                  checkingXrayUpdate ? "animate-spin" : ""
-                }`}
-                strokeWidth={1.5}
-              />
-              {checkingXrayUpdate ? dict.core.checkingUpdate : dict.core.checkUpdate}
-            </button>
-            <button
-              type="button"
-              disabled={downloadingXray}
-              onClick={() => void onDownloadXray()}
-              className={
-                xrayUpdateReport?.updateAvailable || (compiled.xrayMissing && !xrayInfo.installed)
-                  ? "ui-btn-primary h-8"
-                  : "ui-btn-secondary h-8"
-              }
-            >
-              <Download
-                className={`h-3.5 w-3.5 ${
+            {xrayInfo.installed && (
+              <button
+                type="button"
+                disabled={checkingXrayUpdate || downloadingXray}
+                onClick={() => void onCheckXrayUpdate()}
+                className="ui-btn-secondary h-8"
+              >
+                <RefreshCw
+                  className={`h-3.5 w-3.5 text-[var(--text-secondary)] ${
+                    checkingXrayUpdate ? "animate-spin" : ""
+                  }`}
+                  strokeWidth={1.5}
+                />
+                {checkingXrayUpdate ? dict.core.checkingUpdate : dict.core.checkUpdate}
+              </button>
+            )}
+            {showXrayDownloadBtn && (
+              <button
+                type="button"
+                disabled={downloadingXray}
+                onClick={() => void onDownloadXray()}
+                className={
                   xrayUpdateReport?.updateAvailable || (compiled.xrayMissing && !xrayInfo.installed)
-                    ? ""
-                    : "text-[var(--text-secondary)]"
-                }`}
-                strokeWidth={1.5}
-              />
-              {downloadingXray
-                ? xrayDownloadProgress?.percent != null
-                  ? `${dict.core.downloading} ${xrayDownloadProgress.percent}%`
-                  : dict.core.downloading
-                : xrayUpdateReport?.updateAvailable
-                  ? dict.core.xrayUpdateTo.replace("{tag}", xrayUpdateReport.latestTag)
-                  : dict.core.xrayDownloadOfficial}
-            </button>
+                    ? "ui-btn-primary h-8"
+                    : "ui-btn-secondary h-8"
+                }
+              >
+                <Download
+                  className={`h-3.5 w-3.5 ${
+                    xrayUpdateReport?.updateAvailable || (compiled.xrayMissing && !xrayInfo.installed)
+                      ? ""
+                      : "text-[var(--text-secondary)]"
+                  }`}
+                  strokeWidth={1.5}
+                />
+                {downloadingXray
+                  ? xrayDownloadProgress?.percent != null
+                    ? `${dict.core.downloading} ${xrayDownloadProgress.percent}%`
+                    : dict.core.downloading
+                  : xrayUpdateReport?.updateAvailable
+                    ? dict.core.xrayUpdateTo.replace("{tag}", xrayUpdateReport.latestTag)
+                    : dict.core.xrayDownloadOfficial}
+              </button>
+            )}
 
             <div ref={xrayMenuRef} className="relative">
               <button
@@ -616,6 +647,25 @@ export function CoreView({
                   role="menu"
                   className="ui-popover absolute top-full right-0 z-40 mt-1.5 min-w-[200px] space-y-0.5 p-1.5 text-[12px]"
                 >
+                  {xrayInfo.installed && (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      disabled={downloadingXray}
+                      onClick={() => {
+                        setXrayMenuOpen(false);
+                        void onDownloadXray();
+                      }}
+                      className="flex w-full items-center gap-2 whitespace-nowrap rounded-[8px] px-2.5 py-1.5 text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)] disabled:opacity-50 cursor-pointer"
+                    >
+                      <Download
+                        className="h-3.5 w-3.5 shrink-0 text-[var(--text-secondary)]"
+                        strokeWidth={1.5}
+                      />
+                      <span>{dict.core.xrayRedownloadOfficial}</span>
+                    </button>
+                  )}
+
                   <button
                     type="button"
                     role="menuitem"

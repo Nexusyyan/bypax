@@ -59,6 +59,9 @@ import type {
   RouteTestResult,
   RulePresetSpec,
   RuleSetStatus,
+  RuleSetSyncItemSnapshot,
+  RuleSetSyncProgressEvent,
+  RuleSetSyncStepDurations,
   TrayMainTargetDto,
   TraySnapshotPayload,
   RuntimeKind,
@@ -167,6 +170,295 @@ interface MockStore {
   logs: LogEntry[];
   appUpdateState: AppUpdateState;
   uacCancelOnce: boolean;
+}
+
+const mockRuleSetSyncListeners = new Set<(ev: RuleSetSyncProgressEvent) => void>();
+const mockRuleSetSyncCancelFlag = { cancelled: false };
+
+function emitMockRuleSetSync(ev: RuleSetSyncProgressEvent): void {
+  mockRuleSetSyncListeners.forEach((fn) => fn(ev));
+}
+
+function sleepMock(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function formatMockBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+async function runMockRuleSetSync(requestedTags: string[]): Promise<SyncRuleSetsResult> {
+  mockRuleSetSyncCancelFlag.cancelled = false;
+  const runId = `rs-mock-${Date.now()}`;
+  const startedAt = Date.now();
+  const elapsed = () => Math.max(0, Date.now() - startedAt);
+
+  const tagSet = new Set<string>();
+  if (requestedTags.length > 0) {
+    for (const t of requestedTags) {
+      const clean = t.trim();
+      if (clean) tagSet.add(clean);
+    }
+  } else {
+    for (const r of store.rules) {
+      if (r.enabled && r.ruleSet?.trim()) tagSet.add(r.ruleSet.trim());
+    }
+    for (const dr of store.settings.dnsCustomRules) {
+      if (dr.enabled && dr.ruleSet?.trim()) tagSet.add(dr.ruleSet.trim());
+    }
+    if (tagSet.has("geosite-cn")) tagSet.add("geoip-cn");
+    if (tagSet.size === 0) {
+      for (const rs of store.ruleSets) tagSet.add(rs.tag);
+    }
+  }
+  const targetTags = Array.from(tagSet).sort();
+  const existingMap = new Map(store.ruleSets.map((rs) => [rs.tag, rs]));
+  const items: RuleSetSyncItemSnapshot[] = targetTags.map((tag) => {
+    const existing = existingMap.get(tag);
+    const prevBytes = existing?.cachedLocally ? existing.bytes : 0;
+    return {
+      tag,
+      state: "pending",
+      bytes: prevBytes,
+      previousBytes: prevBytes,
+      srsVersion: null,
+      mirror: null,
+      via: null,
+      elapsedMs: null,
+      attempts: 0,
+      error: null,
+    };
+  });
+
+  const stepDurations: RuleSetSyncStepDurations = {};
+  const coreRunning = store.coreInfo.running;
+  const proxyPort = coreRunning ? store.settings.mixedPort : null;
+  const activeChannel = proxyPort ? `proxy:${proxyPort} -> direct` : "direct";
+  const cacheDir = `${store.coreInfo.dataDir}/rule-sets`;
+
+  let completed = 0;
+  let succeeded = 0;
+  let fallbackCount = 0;
+  let failedCount = 0;
+  let totalBytes = 0;
+  let activeMirror: string | null = null;
+  let currentTag: string | null = null;
+
+  const emit = (
+    phase: string,
+    level: string,
+    message: string,
+    tag?: string,
+    reloaded: boolean | null = null,
+  ) => {
+    const nowOffset = elapsed();
+    emitMockRuleSetSync({
+      runId,
+      phase,
+      elapsedMs: nowOffset,
+      stepDurationsMs: { ...stepDurations },
+      total: items.length,
+      completed,
+      succeeded,
+      fallbackCount,
+      failedCount,
+      totalBytes,
+      currentTag,
+      activeChannel,
+      activeMirror,
+      cacheDir,
+      coreRunning,
+      reloaded,
+      items: items.map((it) => ({ ...it })),
+      latestLog: {
+        offsetMs: nowOffset,
+        level,
+        tag: tag ?? null,
+        message,
+      },
+    });
+  };
+
+  const cachedCount = items.filter((i) => i.previousBytes > 0).length;
+  stepDurations.collect = 12;
+  emit(
+    "collect",
+    "info",
+    `Resolved ${items.length} target rule-set${items.length === 1 ? "" : "s"} (${cachedCount} cached locally, ${items.length - cachedCount} missing).`,
+  );
+  await sleepMock(180);
+
+  if (mockRuleSetSyncCancelFlag.cancelled) {
+    items.forEach((it) => {
+      if (it.state === "pending") it.state = "cancelled";
+    });
+    emit("cancelled", "warn", `Sync cancelled by user after ${(elapsed() / 1000).toFixed(2)}s (0/${items.length} completed).`);
+    return {
+      statuses: store.ruleSets.map((r) => ({ ...r })),
+      compiled: buildCompiled(),
+      runId,
+      cancelled: true,
+      total: items.length,
+      succeeded: 0,
+      fallbackCount: 0,
+      failedCount: 0,
+      totalBytes: 0,
+      elapsedMs: elapsed(),
+      reloaded: false,
+    };
+  }
+
+  stepDurations.channel = 24;
+  emit(
+    "channel",
+    "info",
+    proxyPort
+      ? `Prepared dual channel: local proxy 127.0.0.1:${proxyPort} with direct CDN mirror fallback.`
+      : "Prepared direct mirror channel (jsDelivr / MetaCubeX / GitHub Raw / ghfast).",
+  );
+  await sleepMock(180);
+
+  const dlStart = Date.now();
+  const baseSizes: Record<string, number> = {
+    "geosite-cn": 348240,
+    "geoip-cn": 128410,
+    "geosite-category-ads-all": 612900,
+    "geosite-category-ai-!cn": 42180,
+    "geosite-netflix": 26480,
+    "geosite-youtube": 31920,
+    "geosite-telegram": 14820,
+    "geoip-telegram": 6240,
+    "geosite-private": 19520,
+  };
+
+  for (let i = 0; i < items.length; i += 1) {
+    if (mockRuleSetSyncCancelFlag.cancelled) {
+      currentTag = null;
+      items.forEach((it) => {
+        if (it.state === "pending" || it.state === "downloading" || it.state === "verifying") {
+          it.state = "cancelled";
+        }
+      });
+      emit(
+        "cancelled",
+        "warn",
+        `Sync cancelled by user after ${(elapsed() / 1000).toFixed(2)}s (${completed}/${items.length} completed; existing cache preserved).`,
+      );
+      return {
+        statuses: store.ruleSets.map((r) => ({ ...r })),
+        compiled: buildCompiled(),
+        runId,
+        cancelled: true,
+        total: items.length,
+        succeeded,
+        fallbackCount,
+        failedCount,
+        totalBytes,
+        elapsedMs: elapsed(),
+        reloaded: false,
+      };
+    }
+
+    const item = items[i];
+    const tag = item.tag;
+    currentTag = tag;
+    item.state = "downloading";
+    item.attempts = 1;
+    const isServiceGeoIp = tag.startsWith("geoip-") && tag !== "geoip-cn";
+    const mirror = isServiceGeoIp ? "jsDelivr (MetaCubeX)" : "jsDelivr (SagerNet)";
+    const via = proxyPort ? `proxy:${proxyPort}` : "direct";
+    activeMirror = mirror;
+
+    emit("download", "info", `[${i + 1}/${items.length}] Syncing ${tag} (5 candidate mirrors)...`, tag);
+    await sleepMock(180);
+
+    if (isServiceGeoIp) {
+      item.attempts = 2;
+      emit(
+        "download",
+        "warn",
+        `[${i + 1}/${items.length}] ${tag} via jsDelivr (SagerNet) (${via}) failed: HTTP 404 Not Found; trying MetaCubeX mirror`,
+        tag,
+      );
+      await sleepMock(140);
+    }
+
+    item.state = "verifying";
+    await sleepMock(80);
+
+    const bytes = baseSizes[tag] ?? (item.previousBytes > 0 ? item.previousBytes : 48200 + i * 9120);
+    const itemMs = isServiceGeoIp ? 310 : 195 + (i % 3) * 35;
+    item.state = "updated";
+    item.bytes = bytes;
+    item.srsVersion = 3;
+    item.mirror = mirror;
+    item.via = via;
+    item.elapsedMs = itemMs;
+    completed += 1;
+    succeeded += 1;
+    totalBytes += bytes;
+
+    const existingIdx = store.ruleSets.findIndex((r) => r.tag === tag);
+    const nextStatus: RuleSetStatus = {
+      tag,
+      cachedLocally: true,
+      bytes,
+      fallbackMode: false,
+    };
+    if (existingIdx >= 0) store.ruleSets[existingIdx] = nextStatus;
+    else store.ruleSets.push(nextStatus);
+
+    emit(
+      "download",
+      "ok",
+      `[${i + 1}/${items.length}] ${tag} <- ${mirror} (${via}) ${formatMockBytes(bytes)} in ${itemMs} ms (SRS v3 verified)`,
+      tag,
+    );
+  }
+
+  stepDurations.download = Date.now() - dlStart;
+  currentTag = null;
+  stepDurations.verify = 18;
+  emit(
+    "verify",
+    "ok",
+    `Verified ${items.length}/${items.length} binary .srs files on disk (${formatMockBytes(totalBytes)} downloaded this run).`,
+  );
+  await sleepMock(160);
+
+  emit(
+    "reload",
+    "info",
+    coreRunning
+      ? "Reloading active proxy core with updated rule-sets..."
+      : "Proxy core is idle; skipping hot reload (cached rule-sets apply on next start).",
+  );
+  await sleepMock(coreRunning ? 210 : 80);
+
+  stepDurations.reload = coreRunning ? 210 : 0;
+  emit(
+    "done",
+    "ok",
+    `Sync complete: ${succeeded}/${items.length} rule-sets updated (${formatMockBytes(totalBytes)}) in ${(elapsed() / 1000).toFixed(2)}s${coreRunning ? " (core reloaded)" : ""}`,
+    undefined,
+    coreRunning,
+  );
+
+  return {
+    statuses: store.ruleSets.map((r) => ({ ...r })),
+    compiled: buildCompiled(),
+    runId,
+    cancelled: false,
+    total: items.length,
+    succeeded,
+    fallbackCount,
+    failedCount,
+    totalBytes,
+    elapsedMs: elapsed(),
+    reloaded: coreRunning,
+  };
 }
 
 const PRESET_CATALOG: Array<{
@@ -4364,9 +4656,20 @@ export const mockBackend = {
     };
   },
 
-  syncRuleSets(): SyncRuleSetsResult {
+  syncRuleSets(tags: string[] = []): Promise<SyncRuleSetsResult> {
     ensureInit();
-    return { statuses: store.ruleSets.map((r) => ({ ...r })), compiled: buildCompiled() };
+    return runMockRuleSetSync(tags);
+  },
+
+  cancelRuleSetSync(): void {
+    mockRuleSetSyncCancelFlag.cancelled = true;
+  },
+
+  onRuleSetSyncProgress(cb: (ev: RuleSetSyncProgressEvent) => void): () => void {
+    mockRuleSetSyncListeners.add(cb);
+    return () => {
+      mockRuleSetSyncListeners.delete(cb);
+    };
   },
 
   testRouteTarget(input: string): RouteTestResult {

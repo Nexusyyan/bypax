@@ -77,6 +77,8 @@ import type {
   RouteRegressionRunReport,
   RulePresetSpec,
   RuleSetStatus,
+  RuleSetSyncProgressEvent,
+  RuleSetSyncSessionState,
   RuntimeKind,
   ServiceActionKind,
   SimpleRoutingRule,
@@ -356,6 +358,12 @@ export default function App() {
     count: 0,
   });
   const [syncingRuleSets, setSyncingRuleSets] = useState(false);
+  const [ruleSetSyncModalOpen, setRuleSetSyncModalOpen] = useState(false);
+  const [ruleSetSyncSession, setRuleSetSyncSession] =
+    useState<RuleSetSyncSessionState | null>(null);
+  const [cancellingRuleSetSync, setCancellingRuleSetSync] = useState(false);
+  const ruleSetSyncModalOpenRef = useRef(false);
+  ruleSetSyncModalOpenRef.current = ruleSetSyncModalOpen;
   const [applyingStrategy, setApplyingStrategy] = useState(false);
   const [coreBusy, setCoreBusy] = useState(false);
   const [downloadingCore, setDownloadingCore] = useState(false);
@@ -627,6 +635,57 @@ export default function App() {
       if (unlistenXrayProg) unlistenXrayProg();
     };
   }, [pushToast, reloadBootstrap, webAuthRequired]);
+
+  // Listen to rule-set sync streaming progress events (Desktop Tauri, Router SSE, and Mock Preview).
+  useEffect(() => {
+    if (webAuthRequired) return;
+    let active = true;
+    let unlistenRuleSetProg: (() => void) | undefined;
+    void api
+      .onRuleSetSyncProgress((ev: RuleSetSyncProgressEvent) => {
+        const now = Date.now();
+        setRuleSetSyncSession((prev) => {
+          const sameRun = prev && (prev.runId === ev.runId || prev.runId === "pending");
+          const prevLogs = sameRun ? prev.logs : [];
+          const nextLogs = ev.latestLog ? [...prevLogs, ev.latestLog] : prevLogs;
+          const phaseChanged = !sameRun || prev.phase !== ev.phase;
+          return {
+            runId: ev.runId,
+            startedAtClientMs: sameRun ? prev.startedAtClientMs : now - ev.elapsedMs,
+            phase: ev.phase,
+            phaseStartedAtClientMs: phaseChanged ? now : prev.phaseStartedAtClientMs,
+            elapsedMs: ev.elapsedMs,
+            stepDurationsMs: ev.stepDurationsMs ?? {},
+            total: ev.total,
+            completed: ev.completed,
+            succeeded: ev.succeeded,
+            fallbackCount: ev.fallbackCount,
+            failedCount: ev.failedCount,
+            totalBytes: ev.totalBytes,
+            currentTag: ev.currentTag ?? null,
+            activeChannel: ev.activeChannel,
+            activeMirror: ev.activeMirror ?? null,
+            cacheDir: ev.cacheDir,
+            coreRunning: ev.coreRunning,
+            reloaded: ev.reloaded ?? null,
+            items: ev.items,
+            logs: nextLogs,
+            errorMessage: null,
+          };
+        });
+        if (ev.phase === "done" || ev.phase === "cancelled" || ev.phase === "error") {
+          setCancellingRuleSetSync(false);
+        }
+      })
+      .then((fn) => {
+        if (!active) fn();
+        else unlistenRuleSetProg = fn;
+      });
+    return () => {
+      active = false;
+      if (unlistenRuleSetProg) unlistenRuleSetProg();
+    };
+  }, [webAuthRequired]);
 
   // Listen to incremental latency test progress events.
   useEffect(() => {
@@ -1614,16 +1673,117 @@ export default function App() {
   };
 
   const handleSyncRuleSets = async (tags: string[]) => {
+    if (syncingRuleSets) {
+      setRuleSetSyncModalOpen(true);
+      return;
+    }
+    const now = Date.now();
     setSyncingRuleSets(true);
+    setCancellingRuleSetSync(false);
+    setRuleSetSyncModalOpen(true);
+    setRuleSetSyncSession({
+      runId: "pending",
+      startedAtClientMs: now,
+      phase: "collect",
+      phaseStartedAtClientMs: now,
+      elapsedMs: 0,
+      stepDurationsMs: {},
+      total: tags.length,
+      completed: 0,
+      succeeded: 0,
+      fallbackCount: 0,
+      failedCount: 0,
+      totalBytes: 0,
+      currentTag: null,
+      activeChannel: coreInfo.running ? `proxy:${settings.mixedPort} -> direct` : "direct",
+      activeMirror: null,
+      cacheDir: coreInfo.dataDir ? `${coreInfo.dataDir}/rule-sets` : "",
+      coreRunning: coreInfo.running,
+      reloaded: null,
+      items: [],
+      logs: [],
+      errorMessage: null,
+    });
     try {
       const res = await api.syncRuleSets(tags);
       setRuleSets(res.statuses);
       setCompiled(res.compiled);
-      pushToast(dict.toast.ruleSetsSynced);
+      setRuleSetSyncSession((prev) => {
+        if (!prev) return prev;
+        if (prev.phase === "done" || prev.phase === "cancelled") {
+          return prev;
+        }
+        return {
+          ...prev,
+          runId: res.runId ?? prev.runId,
+          phase: res.cancelled ? "cancelled" : "done",
+          elapsedMs: res.elapsedMs ?? Date.now() - prev.startedAtClientMs,
+          total: res.total ?? prev.total,
+          completed: res.total ?? prev.completed,
+          succeeded: res.succeeded ?? prev.succeeded,
+          fallbackCount: res.fallbackCount ?? prev.fallbackCount,
+          failedCount: res.failedCount ?? prev.failedCount,
+          totalBytes: res.totalBytes ?? prev.totalBytes,
+          reloaded: res.reloaded ?? prev.reloaded,
+        };
+      });
+      if (!ruleSetSyncModalOpenRef.current && !res.cancelled) {
+        pushToast(dict.toast.ruleSetsSynced);
+      }
     } catch (err) {
-      pushToast(String(err), "err");
+      const errMsg = String(err);
+      setRuleSetSyncSession((prev) => {
+        const base = prev ?? {
+          runId: "error",
+          startedAtClientMs: now,
+          phase: "error",
+          phaseStartedAtClientMs: now,
+          elapsedMs: Date.now() - now,
+          stepDurationsMs: {},
+          total: 0,
+          completed: 0,
+          succeeded: 0,
+          fallbackCount: 0,
+          failedCount: 0,
+          totalBytes: 0,
+          currentTag: null,
+          activeChannel: "direct",
+          activeMirror: null,
+          cacheDir: "",
+          coreRunning: coreInfo.running,
+          reloaded: false,
+          items: [],
+          logs: [],
+        };
+        const offsetMs = Math.max(0, Date.now() - base.startedAtClientMs);
+        return {
+          ...base,
+          phase: "error",
+          elapsedMs: offsetMs,
+          errorMessage: errMsg,
+          logs: [
+            ...base.logs,
+            { offsetMs, level: "error", tag: null, message: errMsg },
+          ],
+        };
+      });
+      if (!ruleSetSyncModalOpenRef.current) {
+        pushToast(errMsg, "err");
+      }
     } finally {
       setSyncingRuleSets(false);
+      setCancellingRuleSetSync(false);
+    }
+  };
+
+  const handleCancelRuleSetSync = async () => {
+    if (!syncingRuleSets || cancellingRuleSetSync) return;
+    setCancellingRuleSetSync(true);
+    try {
+      await api.cancelRuleSetSync();
+    } catch (err) {
+      setCancellingRuleSetSync(false);
+      pushToast(String(err), "err");
     }
   };
 
@@ -2502,6 +2662,9 @@ export default function App() {
               mixedPort={settings.mixedPort}
               initialTestHost={routingTestHost}
               syncingRuleSets={syncingRuleSets}
+              ruleSetSyncModalOpen={ruleSetSyncModalOpen}
+              ruleSetSyncSession={ruleSetSyncSession}
+              cancellingRuleSetSync={cancellingRuleSetSync}
               applyingStrategy={applyingStrategy}
               onSaveRule={(r) => void handleSaveRule(r)}
               onBatchSaveRules={(batch) => void handleBatchSaveRules(batch)}
@@ -2512,6 +2675,8 @@ export default function App() {
               onProbeGroupNow={handleProbeGroupNow}
               onSelectMainNode={(id) => void handleSelectMainNode(id)}
               onSyncRuleSets={handleSyncRuleSets}
+              onCloseRuleSetSyncModal={() => setRuleSetSyncModalOpen(false)}
+              onCancelRuleSetSync={handleCancelRuleSetSync}
               onApplyStrategy={handleApplyStrategy}
               onTestRoute={handleTestRoute}
               onSaveRegressionCase={handleSaveRegressionCase}

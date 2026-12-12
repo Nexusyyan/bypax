@@ -1148,4 +1148,36 @@ describe("Bypax frontend utilities, brand hygiene & i18n parity", () => {
     expect(installed.installed).toBe(true);
     expect(mockBackend.getBootstrapState().compiled.xrayMissing).toBe(false);
   });
+
+  it("streams 5-phase rule-set sync progress and supports cooperative cancel", async () => {
+    const events: Array<{ phase: string; completed: number; total: number }> = [];
+    const unsub = mockBackend.onRuleSetSyncProgress((ev) => {
+      events.push({ phase: ev.phase, completed: ev.completed, total: ev.total });
+    });
+    const res = await mockBackend.syncRuleSets(["geosite-cn", "geoip-telegram"]);
+    unsub();
+
+    expect(res.cancelled).toBe(false);
+    expect(res.succeeded).toBe(2);
+    expect(res.total).toBe(2);
+    const phases = events.map((e) => e.phase);
+    expect(phases).toContain("collect");
+    expect(phases).toContain("channel");
+    expect(phases).toContain("download");
+    expect(phases).toContain("verify");
+    expect(phases).toContain("reload");
+    expect(phases[phases.length - 1]).toBe("done");
+
+    const cancelPhases: string[] = [];
+    const unsubCancel = mockBackend.onRuleSetSyncProgress((ev) => {
+      cancelPhases.push(ev.phase);
+      if (ev.phase === "collect") {
+        mockBackend.cancelRuleSetSync();
+      }
+    });
+    const cancelledRes = await mockBackend.syncRuleSets(["geosite-cn", "geoip-cn"]);
+    unsubCancel();
+    expect(cancelledRes.cancelled).toBe(true);
+    expect(cancelPhases[cancelPhases.length - 1]).toBe("cancelled");
+  });
 });

@@ -35,6 +35,7 @@ import type {
   RouteTestResult,
   RulePresetSpec,
   RuleSetStatus,
+  RuleSetSyncSessionState,
   SimpleRoutingRule,
 } from "../../types";
 import {
@@ -50,6 +51,7 @@ import {
   type RouteRegressionDraftSeed,
 } from "./RouteRegressionPanel";
 import { RoutingFlowCanvas } from "./RoutingFlowCanvas";
+import { RuleSetSyncModal } from "./RuleSetSyncModal";
 
 const ROUTING_VIEW_STORAGE_KEY = "bypax-routing-view";
 
@@ -87,6 +89,9 @@ interface RoutingViewProps {
   mixedPort: number;
   initialTestHost?: string | null;
   syncingRuleSets: boolean;
+  ruleSetSyncModalOpen: boolean;
+  ruleSetSyncSession: RuleSetSyncSessionState | null;
+  cancellingRuleSetSync: boolean;
   applyingStrategy: boolean;
   onSaveRule: (rule: SimpleRoutingRule) => void;
   onBatchSaveRules: (rules: SimpleRoutingRule[]) => void;
@@ -97,6 +102,8 @@ interface RoutingViewProps {
   onProbeGroupNow?: (groupId: string) => Promise<void>;
   onSelectMainNode?: (id: string) => void;
   onSyncRuleSets: (tags: string[]) => Promise<void>;
+  onCloseRuleSetSyncModal: () => void;
+  onCancelRuleSetSync: () => Promise<void>;
   onApplyStrategy: (strategyId: string) => Promise<void>;
   onTestRoute: (input: string, processName?: string) => Promise<RouteTestResult | null>;
   onSaveRegressionCase: (testCase: RouteRegressionCase) => Promise<void>;
@@ -130,6 +137,9 @@ export function RoutingView({
   mixedPort,
   initialTestHost,
   syncingRuleSets,
+  ruleSetSyncModalOpen,
+  ruleSetSyncSession,
+  cancellingRuleSetSync,
   applyingStrategy,
   onSaveRule,
   onBatchSaveRules,
@@ -140,6 +150,8 @@ export function RoutingView({
   onProbeGroupNow,
   onSelectMainNode,
   onSyncRuleSets,
+  onCloseRuleSetSyncModal,
+  onCancelRuleSetSync,
   onApplyStrategy,
   onTestRoute,
   onSaveRegressionCase,
@@ -673,7 +685,6 @@ export function RoutingView({
           </button>
           <button
             type="button"
-            disabled={syncingRuleSets}
             onClick={() => void onSyncRuleSets([])}
             className="ui-btn-secondary h-8"
           >
@@ -684,7 +695,11 @@ export function RoutingView({
               strokeWidth={1.5}
             />
             {syncingRuleSets
-              ? dict.routing.syncingRuleSets
+              ? ruleSetSyncSession && ruleSetSyncSession.total > 0
+                ? dict.routing.syncingRuleSetsCount
+                    .replace("{done}", String(ruleSetSyncSession.completed))
+                    .replace("{total}", String(ruleSetSyncSession.total))
+                : dict.routing.syncingRuleSets
               : dict.routing.syncRuleSetsBtn}
           </button>
           <button
@@ -1368,6 +1383,19 @@ export function RoutingView({
         </div>
       </div>
       )}
+
+      {/* Detailed Rule-Set Sync Progress Modal */}
+      <RuleSetSyncModal
+        open={ruleSetSyncModalOpen}
+        session={ruleSetSyncSession}
+        cancelling={cancellingRuleSetSync}
+        onClose={onCloseRuleSetSyncModal}
+        onCancel={onCancelRuleSetSync}
+        onRetryFailed={(failedTags) => onSyncRuleSets(failedTags)}
+        onResyncAll={() => onSyncRuleSets([])}
+        onCopyText={onCopyText}
+        dict={dict}
+      />
 
       {/* Geosite Preset Library Modal */}
       {showPresetModal && (
