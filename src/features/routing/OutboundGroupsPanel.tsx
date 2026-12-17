@@ -1,10 +1,13 @@
-import { useEffect, useMemo, useState } from "react";
+import { useMemo, useState } from "react";
 import {
   Activity,
   AlertTriangle,
   ArrowDown,
+  ArrowDownWideNarrow,
   ArrowUp,
+  ArrowUpToLine,
   Check,
+  GripVertical,
   Layers,
   Pencil,
   Plus,
@@ -17,6 +20,7 @@ import {
   Waypoints,
   X,
 } from "lucide-react";
+import { DraggableDialog } from "../../components/DraggableDialog";
 import { RegionFlag, parseFlagText } from "../../components/RegionFlag";
 import type { Dict } from "../../i18n";
 import type {
@@ -34,6 +38,7 @@ import {
   PROTO_BADGES,
   type NodesListEntry,
 } from "../../utils/nodes";
+import { reorderList, usePointerReorder } from "../../utils/usePointerReorder";
 
 interface OutboundGroupsPanelProps {
   dict: Dict;
@@ -147,6 +152,7 @@ export function OutboundGroupsPanel({
   const [saving, setSaving] = useState(false);
   const [probingGroupId, setProbingGroupId] = useState<string | null>(null);
   const [switchingKey, setSwitchingKey] = useState<string | null>(null);
+  const [reorderAnnouncement, setReorderAnnouncement] = useState("");
 
   const nodeMap = useMemo(() => new Map(nodes.map((n) => [n.id, n])), [nodes]);
   const chainMap = useMemo(() => new Map(chains.map((c) => [c.id, c])), [chains]);
@@ -193,15 +199,6 @@ export function OutboundGroupsPanel({
     }
     return counts;
   }, [rules]);
-
-  useEffect(() => {
-    if (!modalOpen) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setModalOpen(false);
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [modalOpen]);
 
   const openCreateModal = (seedMachine?: (typeof machineBuckets)[number]) => {
     setEditingId(null);
@@ -265,11 +262,12 @@ export function OutboundGroupsPanel({
     setMembersDraft((prev) => {
       const target = index + delta;
       if (target < 0 || target >= prev.length) return prev;
-      const next = prev.slice();
-      const [item] = next.splice(index, 1);
-      next.splice(target, 0, item);
-      return next;
+      return reorderList(prev, index, target);
     });
+  };
+
+  const moveMemberToIndex = (fromIndex: number, toIndex: number) => {
+    setMembersDraft((prev) => reorderList(prev, fromIndex, toIndex));
   };
 
   const handleSave = async () => {
@@ -336,6 +334,9 @@ export function OutboundGroupsPanel({
         proto: c ? `${c.hops.length}H` : "CHAIN",
         region: null as string | null,
         delay: c?.realDelayMs ?? null,
+        endpoint: null as string | null,
+        exitIp: c?.exitIp ?? null,
+        speedTest: c?.speedTest ?? null,
         isChain: true,
       };
     }
@@ -346,6 +347,9 @@ export function OutboundGroupsPanel({
         proto: "NODE",
         region: null as string | null,
         delay: null as number | null,
+        endpoint: null as string | null,
+        exitIp: null,
+        speedTest: null,
         isChain: false,
       };
     }
@@ -355,9 +359,105 @@ export function OutboundGroupsPanel({
       proto: PROTO_BADGES[n.protocol] ?? n.protocol.toUpperCase(),
       region: parsed.isoCode ?? (n.region !== "OTHER" ? n.region : null),
       delay: n.realDelayMs ?? null,
+      endpoint: `${n.server}:${n.port}`,
+      exitIp: n.exitIp ?? null,
+      speedTest: n.speedTest ?? null,
       isChain: false,
     };
   };
+
+  const resolveMemberLatency = (
+    rawMember: string,
+    live: LiveGroupStatus | null,
+    isActiveMember: boolean,
+  ) => {
+    const mTag = memberToOutboundTag(rawMember);
+    const info = describeMember(rawMember);
+    const unhealthySet = new Set(live?.unhealthyMembers ?? []);
+    const isUnhealthy = coreRunning && unhealthySet.has(mTag);
+    const liveDelay = coreRunning
+      ? live?.memberDelays?.[mTag] ?? (isActiveMember ? live?.delayMs ?? null : null)
+      : null;
+
+    let effectiveDelay: number | null;
+    let sourceLabel: string;
+    if (isUnhealthy) {
+      effectiveDelay = -1;
+      sourceLabel = dict.routing.groupLatencyTimeout;
+    } else if (liveDelay != null && liveDelay > 0) {
+      effectiveDelay = liveDelay;
+      sourceLabel = `${formatLatency(liveDelay)} (${dict.routing.groupLatencyLive})`;
+    } else if (info.delay != null && info.delay > 0) {
+      effectiveDelay = info.delay;
+      sourceLabel = `${formatLatency(info.delay)} (${dict.routing.groupLatencyCached})`;
+    } else if (info.delay != null && info.delay < 0) {
+      effectiveDelay = -1;
+      sourceLabel = dict.routing.groupLatencyTimeout;
+    } else {
+      effectiveDelay = null;
+      sourceLabel = dict.routing.groupLatencyUntested;
+    }
+
+    const tooltipParts = [`${info.label} (${info.proto})`, sourceLabel];
+    if (info.exitIp?.countryCode) {
+      const loc = info.exitIp.city
+        ? `${info.exitIp.countryCode} ${info.exitIp.city}`
+        : info.exitIp.countryCode;
+      tooltipParts.push(
+        info.exitIp.ip ? `Exit: ${loc} (${info.exitIp.ip})` : `Exit: ${loc}`,
+      );
+    }
+    if (info.speedTest?.downMbps != null && info.speedTest.downMbps > 0) {
+      tooltipParts.push(`DL ${Math.round(info.speedTest.downMbps)} Mbps`);
+    }
+    if (info.endpoint) {
+      tooltipParts.push(info.endpoint);
+    }
+
+    return {
+      mTag,
+      info,
+      isUnhealthy,
+      effectiveDelay,
+      tooltip: tooltipParts.join(" \u00b7 "),
+    };
+  };
+
+  const editingLiveState = editingId ? stateMap.get(editingId) ?? null : null;
+
+  const sortDraftMembersByLatency = () => {
+    setMembersDraft((prev) => {
+      const rank = (rawMember: string): number => {
+        const res = resolveMemberLatency(rawMember, editingLiveState, false);
+        if (res.effectiveDelay != null && res.effectiveDelay > 0) {
+          return res.effectiveDelay;
+        }
+        if (res.effectiveDelay === null) return 999_998;
+        return 999_999;
+      };
+      return prev
+        .map((id, idx) => ({ id, idx, score: rank(id) }))
+        .sort((a, b) => a.score - b.score || a.idx - b.idx)
+        .map((x) => x.id);
+    });
+  };
+
+  const memberRankMap = useMemo(() => {
+    const map = new Map<string, number>();
+    membersDraft.forEach((id, idx) => map.set(id, idx + 1));
+    return map;
+  }, [membersDraft]);
+
+  const memberReorder = usePointerReorder({
+    count: membersDraft.length,
+    disabled: !modalOpen || membersDraft.length <= 1,
+    onReorder: moveMemberToIndex,
+    onAnnouncement: setReorderAnnouncement,
+    getItemLabel: (idx) => {
+      const mid = membersDraft[idx];
+      return mid ? describeMember(mid).label : `#${idx + 1}`;
+    },
+  });
 
   const kindLabel = (kind: OutboundGroupKind): string => {
     switch (kind) {
@@ -490,7 +590,6 @@ export function OutboundGroupsPanel({
               live?.activeMember === autoTag
                 ? live.autoWinner ?? live.activeMember
                 : live?.activeMember ?? null;
-            const unhealthySet = new Set(live?.unhealthyMembers ?? []);
             const isMain = mainNodeId === `group:${group.id}`;
             const refCount = ruleRefCountMap.get(group.id) ?? 0;
             const isProbing = probingGroupId === group.id;
@@ -500,6 +599,28 @@ export function OutboundGroupsPanel({
                 group.kind === "selector" ||
                 group.kind === "auto_selector");
             const activeDesc = activeTag ? describeMember(activeTag) : null;
+            const resolvedMembers = group.members.map((rawMember) => {
+              const mTag = memberToOutboundTag(rawMember);
+              const isActiveMember =
+                coreRunning &&
+                (live?.activeMember === mTag ||
+                  (live?.activeMember === autoTag && live?.autoWinner === mTag));
+              return {
+                rawMember,
+                isActiveMember,
+                ...resolveMemberLatency(rawMember, live, isActiveMember),
+              };
+            });
+            const healthyCount = resolvedMembers.filter(
+              (m) => m.effectiveDelay != null && m.effectiveDelay > 0,
+            ).length;
+            const measuredCount = resolvedMembers.filter(
+              (m) => m.effectiveDelay != null,
+            ).length;
+            const bestDelay = resolvedMembers.reduce<number | null>((best, m) => {
+              if (m.effectiveDelay == null || m.effectiveDelay <= 0) return best;
+              return best === null ? m.effectiveDelay : Math.min(best, m.effectiveDelay);
+            }, null);
 
             return (
               <div
@@ -582,7 +703,7 @@ export function OutboundGroupsPanel({
 
                   {/* Quick Actions */}
                   <div className="flex shrink-0 items-center gap-0.5">
-                    {coreRunning && (
+                    {group.members.length > 0 && (
                       <button
                         type="button"
                         disabled={isProbing}
@@ -666,14 +787,10 @@ export function OutboundGroupsPanel({
                       {dict.routing.groupAutoOption}
                     </button>
                   )}
-                  {group.members.map((rawMember, idx) => {
-                    const mTag = memberToOutboundTag(rawMember);
-                    const info = describeMember(rawMember);
-                    const isActiveMember =
-                      coreRunning &&
-                      (live?.activeMember === mTag ||
-                        (live?.activeMember === autoTag && live?.autoWinner === mTag));
-                    const isUnhealthy = unhealthySet.has(mTag);
+                  {resolvedMembers.map((entry, idx) => {
+                    const { rawMember, mTag, info, isActiveMember, isUnhealthy, effectiveDelay, tooltip } =
+                      entry;
+                    const isFailed = isUnhealthy || (effectiveDelay != null && effectiveDelay < 0);
                     const key = `${group.id}:${mTag}`;
                     return (
                       <button
@@ -689,7 +806,7 @@ export function OutboundGroupsPanel({
                             setSwitchingKey(null);
                           }
                         }}
-                        title={`${info.label} (${info.proto})`}
+                        title={tooltip}
                         className={`inline-flex max-w-full items-center gap-1 rounded-[6px] border px-1.5 py-0.5 text-[11px] transition-colors ${
                           canSelectMember ? "cursor-pointer" : "cursor-default"
                         } ${
@@ -708,16 +825,28 @@ export function OutboundGroupsPanel({
                         <span
                           className="h-1.5 w-1.5 shrink-0 rounded-full"
                           style={{
-                            backgroundColor: isUnhealthy
+                            backgroundColor: isFailed
                               ? "var(--danger-dot)"
                               : isActiveMember
                                 ? "var(--success-dot)"
-                                : "var(--text-tertiary)",
+                                : effectiveDelay != null && effectiveDelay > 0
+                                  ? delayColorVar(effectiveDelay)
+                                  : "var(--text-tertiary)",
                           }}
                         />
-                        <span className="max-w-[140px] truncate">{info.label}</span>
-                        <span className="shrink-0 font-mono text-[10px] opacity-75">
+                        <span className="max-w-[180px] truncate">{info.label}</span>
+                        <span className="shrink-0 font-mono text-[10px] opacity-70">
                           {info.proto}
+                        </span>
+                        <span
+                          className="shrink-0 border-l border-[var(--border-hairline)] pl-1 font-mono text-[10.5px] font-medium num-tabular"
+                          style={{
+                            color: isUnhealthy
+                              ? "var(--danger-text-on-bg)"
+                              : delayColorVar(effectiveDelay),
+                          }}
+                        >
+                          {formatLatency(effectiveDelay)}
                         </span>
                       </button>
                     );
@@ -746,12 +875,31 @@ export function OutboundGroupsPanel({
                       </span>
                     )}
                   </div>
-                  <span className="font-mono text-[10.5px] num-tabular">
-                    {dict.gateway.groupMembersCount.replace(
-                      "{count}",
-                      String(group.members.length),
+                  <div className="flex items-center gap-2 font-mono text-[10.5px] num-tabular">
+                    {measuredCount > 0 && (
+                      <span className="inline-flex items-center gap-1">
+                        <span>
+                          {dict.routing.groupHealthSummary
+                            .replace("{healthy}", String(healthyCount))
+                            .replace("{total}", String(group.members.length))}
+                        </span>
+                        {bestDelay != null && (
+                          <span
+                            className="font-medium"
+                            style={{ color: delayColorVar(bestDelay) }}
+                          >
+                            {"\u00b7"} {formatLatency(bestDelay)}
+                          </span>
+                        )}
+                      </span>
                     )}
-                  </span>
+                    <span>
+                      {dict.gateway.groupMembersCount.replace(
+                        "{count}",
+                        String(group.members.length),
+                      )}
+                    </span>
+                  </div>
                 </div>
               </div>
             );
@@ -760,403 +908,22 @@ export function OutboundGroupsPanel({
       )}
 
       {/* Create / Edit Outbound Policy Group Modal */}
-      {modalOpen && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center p-4"
-          style={{ backgroundColor: "var(--backdrop-scrim)" }}
-          onClick={() => setModalOpen(false)}
-        >
-          <div
-            role="dialog"
-            aria-modal="true"
-            aria-label={
-              editingId
-                ? dict.routing.groupModalEditTitle
-                : dict.routing.groupModalAddTitle
-            }
-            className="ui-modal flex max-h-[86vh] w-full max-w-[600px] flex-col overflow-hidden"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="flex items-center justify-between border-b border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-5 py-3.5">
-              <h3 className="text-[14px] font-semibold text-[var(--text-primary)]">
-                {editingId
-                  ? dict.routing.groupModalEditTitle
-                  : dict.routing.groupModalAddTitle}
-              </h3>
-              <button
-                type="button"
-                onClick={() => setModalOpen(false)}
-                className="ui-btn-ghost h-7 w-7 p-0"
-              >
-                <X className="h-4 w-4" strokeWidth={1.6} />
-              </button>
-            </div>
-
-            <div className="min-h-0 flex-1 space-y-4 overflow-y-auto p-5 text-[12px]">
-              {/* Group Name */}
-              <div className="space-y-1">
-                <label className="block font-medium text-[var(--text-primary)]">
-                  {dict.routing.groupFieldName}
-                </label>
-                <input
-                  type="text"
-                  value={nameDraft}
-                  onChange={(e) => {
-                    setNameDraft(e.target.value);
-                    setFormError(null);
-                  }}
-                  placeholder={dict.routing.groupFieldNamePh}
-                  className="ui-input h-8.5 w-full px-3"
-                />
-              </div>
-
-              {/* Strategy Picker (2x2 clean cards) */}
-              <div className="space-y-1.5">
-                <label className="block font-medium text-[var(--text-primary)]">
-                  {dict.routing.groupFieldKind}
-                </label>
-                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                  {strategyCards.map((card) => {
-                    const selected = kindDraft === card.kind;
-                    return (
-                      <button
-                        key={card.kind}
-                        type="button"
-                        onClick={() => {
-                          setKindDraft(card.kind);
-                          if (card.kind === "fallback" && !FALLBACK_INTERVALS.includes(intervalDraft)) {
-                            setIntervalDraft("30s");
-                          } else if (
-                            (card.kind === "urltest" || card.kind === "auto_selector") &&
-                            !URLTEST_INTERVALS.includes(intervalDraft)
-                          ) {
-                            setIntervalDraft("3m");
-                          }
-                        }}
-                        className={`flex flex-col items-start gap-1 rounded-[10px] border p-2.5 text-left transition-colors cursor-pointer ${
-                          selected
-                            ? "border-[var(--accent-primary)] bg-[var(--bg-selected)]"
-                            : "border-[var(--border-hairline)] bg-[var(--bg-subtle)] hover:border-[var(--border-strong)]"
-                        }`}
-                      >
-                        <div className="flex w-full items-center justify-between gap-2">
-                          <span className="font-semibold text-[var(--text-primary)]">
-                            {card.title}
-                          </span>
-                          {selected && (
-                            <Check
-                              className="h-3.5 w-3.5 shrink-0 text-[var(--accent-focus)]"
-                              strokeWidth={2}
-                            />
-                          )}
-                        </div>
-                        <span className="text-[11px] leading-snug text-[var(--text-secondary)]">
-                          {card.desc}
-                        </span>
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-
-              {/* Probe / Failback Controls */}
-              {kindDraft !== "selector" && (
-                <div className="rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-3 space-y-2.5">
-                  <div className="flex flex-wrap items-center justify-between gap-3">
-                    <div className="space-y-1">
-                      <label className="block text-[11.5px] font-medium text-[var(--text-primary)]">
-                        {dict.routing.groupFieldInterval}
-                      </label>
-                      <div className="flex flex-wrap gap-1">
-                        {(kindDraft === "fallback" ? FALLBACK_INTERVALS : URLTEST_INTERVALS).map(
-                          (iv) => (
-                            <button
-                              key={iv}
-                              type="button"
-                              onClick={() => setIntervalDraft(iv)}
-                              className={`rounded-[6px] px-2.5 py-1 font-mono text-[11px] font-medium transition-colors cursor-pointer ${
-                                intervalDraft === iv
-                                  ? "bg-[var(--accent-primary)] text-[var(--accent-primary-fg)]"
-                                  : "border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-                              }`}
-                            >
-                              {iv}
-                            </button>
-                          ),
-                        )}
-                      </div>
-                    </div>
-
-                    {(kindDraft === "urltest" || kindDraft === "auto_selector") && (
-                      <div className="space-y-1">
-                        <label className="block text-[11.5px] font-medium text-[var(--text-primary)]">
-                          {dict.routing.groupFieldTolerance}
-                        </label>
-                        <input
-                          type="text"
-                          inputMode="numeric"
-                          value={toleranceDraft}
-                          onChange={(e) =>
-                            setToleranceDraft(e.target.value.replace(/[^0-9]/g, "").slice(0, 4))
-                          }
-                          className="ui-input h-7.5 w-24 bg-[var(--bg-surface)] px-2.5 font-mono text-[11.5px] num-tabular"
-                        />
-                      </div>
-                    )}
-                  </div>
-
-                  {kindDraft === "fallback" && (
-                    <div className="flex items-center justify-between gap-3 border-t border-[var(--border-hairline)] pt-2.5">
-                      <div className="min-w-0">
-                        <div className="text-[12px] font-medium text-[var(--text-primary)]">
-                          {dict.routing.groupFieldAutoFailback}
-                        </div>
-                        <div className="text-[11px] text-[var(--text-secondary)]">
-                          {dict.routing.groupFieldAutoFailbackDesc}
-                        </div>
-                      </div>
-                      <button
-                        type="button"
-                        role="switch"
-                        aria-checked={autoFailbackDraft}
-                        aria-label={dict.routing.groupFieldAutoFailback}
-                        onClick={() => setAutoFailbackDraft((v) => !v)}
-                        className="ui-switch shrink-0"
-                      >
-                        <span className="ui-switch-knob" />
-                      </button>
-                    </div>
-                  )}
-                </div>
-              )}
-
-              {/* Quick Fill by Machine */}
-              {machineBuckets.length > 0 && (
-                <div className="space-y-1.5">
-                  <div className="flex items-center gap-1.5 text-[11.5px] font-medium text-[var(--text-secondary)]">
-                    <Server className="h-3.5 w-3.5" strokeWidth={1.6} />
-                    <span>{dict.routing.groupQuickMachineLabel}</span>
-                  </div>
-                  <div className="flex flex-wrap gap-1.5">
-                    {machineBuckets.map((bucket) => (
-                      <button
-                        key={bucket.key}
-                        type="button"
-                        onClick={() => applyMachineQuickFill(bucket)}
-                        className="inline-flex items-center gap-1.5 rounded-[8px] border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--text-primary)] transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)] cursor-pointer"
-                      >
-                        {bucket.region && bucket.region !== "OTHER" && (
-                          <RegionFlag code={bucket.region} size="xs" />
-                        )}
-                        <span>{bucket.label}</span>
-                        <span className="font-mono text-[10.5px] text-[var(--text-secondary)] num-tabular">
-                          {bucket.nodes.length}
-                        </span>
-                      </button>
-                    ))}
-                  </div>
-                </div>
-              )}
-
-              {/* Ordered Selected Members */}
-              <div className="space-y-1.5">
-                <div className="flex items-center justify-between">
-                  <span className="font-medium text-[var(--text-primary)]">
-                    {dict.routing.groupSelectedMembers.replace(
-                      "{count}",
-                      String(membersDraft.length),
-                    )}
-                  </span>
-                  {membersDraft.length > 0 && (
-                    <button
-                      type="button"
-                      onClick={() => setMembersDraft([])}
-                      className="text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
-                    >
-                      {dict.nodes.assignClearAll}
-                    </button>
-                  )}
-                </div>
-                {membersDraft.length === 0 ? (
-                  <div className="rounded-[10px] border border-dashed border-[var(--border-strong)] bg-[var(--bg-subtle)] px-3 py-3 text-center text-[11.5px] text-[var(--text-secondary)]">
-                    {dict.routing.groupSelectedEmpty}
-                  </div>
-                ) : (
-                  <div className="max-h-44 divide-y divide-[var(--border-hairline)] overflow-y-auto rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-subtle)]">
-                    {membersDraft.map((mid, idx) => {
-                      const info = describeMember(mid);
-                      return (
-                        <div
-                          key={`${mid}-${idx}`}
-                          className="flex items-center justify-between gap-2 px-2.5 py-1.5"
-                        >
-                          <div className="flex min-w-0 items-center gap-2">
-                            <span
-                              className={`inline-flex h-5 min-w-[26px] shrink-0 items-center justify-center rounded-[5px] px-1 font-mono text-[10.5px] font-semibold num-tabular ${
-                                kindDraft === "fallback" && idx === 0
-                                  ? "bg-[var(--accent-primary)] text-[var(--accent-primary-fg)]"
-                                  : "border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)]"
-                              }`}
-                            >
-                              #{idx + 1}
-                            </span>
-                            {kindDraft === "fallback" && (
-                              <span className="shrink-0 text-[10.5px] font-medium text-[var(--text-secondary)]">
-                                {idx === 0
-                                  ? dict.routing.groupBadgePrimary
-                                  : dict.routing.groupBadgeBackup}
-                              </span>
-                            )}
-                            {info.isChain ? (
-                              <Waypoints
-                                className="h-3.5 w-3.5 shrink-0 text-[var(--accent-focus)]"
-                                strokeWidth={1.6}
-                              />
-                            ) : info.region ? (
-                              <RegionFlag code={info.region} size="xs" />
-                            ) : null}
-                            <span className="truncate font-medium text-[var(--text-primary)]">
-                              {info.label}
-                            </span>
-                            <span className="shrink-0 rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1 py-0.5 font-mono text-[10px] text-[var(--text-secondary)]">
-                              {info.proto}
-                            </span>
-                          </div>
-                          <div className="flex shrink-0 items-center gap-0.5">
-                            <button
-                              type="button"
-                              disabled={idx === 0}
-                              onClick={() => moveMember(idx, -1)}
-                              aria-label={dict.routing.regressionMoveUp}
-                              className="ui-btn-ghost h-6 w-6 p-0 disabled:opacity-30"
-                            >
-                              <ArrowUp className="h-3 w-3" strokeWidth={1.6} />
-                            </button>
-                            <button
-                              type="button"
-                              disabled={idx === membersDraft.length - 1}
-                              onClick={() => moveMember(idx, 1)}
-                              aria-label={dict.routing.regressionMoveDown}
-                              className="ui-btn-ghost h-6 w-6 p-0 disabled:opacity-30"
-                            >
-                              <ArrowDown className="h-3 w-3" strokeWidth={1.6} />
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => toggleMember(mid)}
-                              aria-label={dict.nodes.actDelete}
-                              className="ui-btn-danger-ghost h-6 w-6 p-0"
-                            >
-                              <X className="h-3 w-3" strokeWidth={1.6} />
-                            </button>
-                          </div>
-                        </div>
-                      );
-                    })}
-                  </div>
-                )}
-              </div>
-
-              {/* Searchable Node & Chain Picker */}
-              <div className="space-y-1.5">
-                <label className="block font-medium text-[var(--text-primary)]">
-                  {dict.routing.groupPickerLabel}
-                </label>
-                <div className="relative">
-                  <Search
-                    className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-[var(--text-tertiary)]"
-                    strokeWidth={1.6}
-                  />
-                  <input
-                    type="text"
-                    value={pickerQuery}
-                    onChange={(e) => setPickerQuery(e.target.value)}
-                    placeholder={dict.routing.groupPickerSearchPh}
-                    className="ui-input h-8 w-full pr-3 pl-8 text-[11.5px]"
-                  />
-                </div>
-                <div className="max-h-48 divide-y divide-[var(--border-hairline)] overflow-y-auto rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-subtle)]">
-                  {filteredPickerChains.map((c) => {
-                    const key = `chain:${c.id}`;
-                    const checked = membersDraft.includes(key);
-                    return (
-                      <label
-                        key={key}
-                        className="flex items-center justify-between gap-2 px-3 py-1.5 hover:bg-[var(--bg-hover)] cursor-pointer"
-                      >
-                        <span className="flex min-w-0 items-center gap-2">
-                          <input
-                            type="checkbox"
-                            checked={checked}
-                            onChange={() => toggleMember(key)}
-                            className="h-3.5 w-3.5 accent-[var(--accent-focus)]"
-                          />
-                          <Waypoints
-                            className="h-3.5 w-3.5 shrink-0 text-[var(--accent-focus)]"
-                            strokeWidth={1.6}
-                          />
-                          <span className="truncate text-[12px] text-[var(--text-primary)]">
-                            {c.name}
-                          </span>
-                        </span>
-                        <span className="shrink-0 font-mono text-[10.5px] text-[var(--text-secondary)] num-tabular">
-                          {c.hops.length}H
-                          {c.realDelayMs != null && c.realDelayMs > 0
-                            ? ` \u00b7 ${c.realDelayMs} ms`
-                            : ""}
-                        </span>
-                      </label>
-                    );
-                  })}
-                  {filteredPickerNodes.map((n) => {
-                    const checked = membersDraft.includes(n.id);
-                    const parsed = parseFlagText(n.remark, n.region);
-                    return (
-                      <label
-                        key={n.id}
-                        className="flex items-center justify-between gap-2 px-3 py-1.5 hover:bg-[var(--bg-hover)] cursor-pointer"
-                      >
-                        <span className="flex min-w-0 items-center gap-2">
-                          <input
-                            type="checkbox"
-                            checked={checked}
-                            onChange={() => toggleMember(n.id)}
-                            className="h-3.5 w-3.5 accent-[var(--accent-focus)]"
-                          />
-                          {parsed.isoCode && <RegionFlag code={parsed.isoCode} size="xs" />}
-                          <span className="truncate text-[12px] text-[var(--text-primary)]">
-                            {parsed.cleanText}
-                          </span>
-                        </span>
-                        <span className="shrink-0 font-mono text-[10.5px] text-[var(--text-secondary)] num-tabular">
-                          {PROTO_BADGES[n.protocol]}
-                          {n.realDelayMs != null && n.realDelayMs > 0
-                            ? ` \u00b7 ${n.realDelayMs} ms`
-                            : ""}
-                        </span>
-                      </label>
-                    );
-                  })}
-                </div>
-              </div>
-
-              {formError && (
-                <div
-                  role="alert"
-                  className="flex items-center gap-2 rounded-[8px] border px-3 py-2 text-[11.5px]"
-                  style={{
-                    borderColor: "var(--danger-border)",
-                    backgroundColor: "var(--danger-bg)",
-                    color: "var(--danger-text-on-bg)",
-                  }}
-                >
-                  <AlertTriangle className="h-3.5 w-3.5 shrink-0" strokeWidth={1.7} />
-                  <span>{formError}</span>
-                </div>
-              )}
-            </div>
-
-            <div className="flex items-center justify-end gap-2 border-t border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-5 py-3">
+      <DraggableDialog
+        open={modalOpen}
+        onClose={() => setModalOpen(false)}
+        title={editingId ? dict.routing.groupModalEditTitle : dict.routing.groupModalAddTitle}
+        closeLabel={dict.nodes.cancel}
+        dragHandleLabel={dict.nodes.dragWindowHint}
+        resetPositionLabel={dict.nodes.resetWindowPos}
+        widthClass="w-[min(940px,calc(100vw-32px))]"
+        heightClass="h-[min(88dvh,800px)]"
+        bodyClassName="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto md:overflow-hidden p-4 text-[12px]"
+        footer={
+          <>
+            <span className="font-mono text-[11.5px] text-[var(--text-secondary)] num-tabular">
+              {dict.gateway.groupMembersCount.replace("{count}", String(membersDraft.length))}
+            </span>
+            <div className="flex items-center gap-2">
               <button
                 type="button"
                 onClick={() => setModalOpen(false)}
@@ -1173,9 +940,504 @@ export function OutboundGroupsPanel({
                 {editingId ? dict.routing.btnSave : dict.routing.btnAdd}
               </button>
             </div>
+          </>
+        }
+      >
+        <div className="visually-hidden" role="status" aria-live="polite" aria-atomic="true">
+          {reorderAnnouncement}
+        </div>
+
+        {/* Compact Top Configuration Strip */}
+        <div className="shrink-0 space-y-2.5">
+          <div className="grid grid-cols-1 gap-2.5 md:grid-cols-12">
+            {/* Group Name */}
+            <div className="space-y-1 md:col-span-4">
+              <label className="block text-[11.5px] font-medium text-[var(--text-primary)]">
+                {dict.routing.groupFieldName}
+              </label>
+              <input
+                type="text"
+                value={nameDraft}
+                onChange={(e) => {
+                  setNameDraft(e.target.value);
+                  setFormError(null);
+                }}
+                placeholder={dict.routing.groupFieldNamePh}
+                className="ui-input h-8.5 w-full px-3"
+              />
+            </div>
+
+            {/* Strategy Picker (compact 4-option row + inline active description) */}
+            <div className="space-y-1 md:col-span-8">
+              <label className="block text-[11.5px] font-medium text-[var(--text-primary)]">
+                {dict.routing.groupFieldKind}
+              </label>
+              <div className="grid grid-cols-2 gap-1 sm:grid-cols-4">
+                {strategyCards.map((card) => {
+                  const selected = kindDraft === card.kind;
+                  return (
+                    <button
+                      key={card.kind}
+                      type="button"
+                      title={card.desc}
+                      onClick={() => {
+                        setKindDraft(card.kind);
+                        if (
+                          card.kind === "fallback" &&
+                          !FALLBACK_INTERVALS.includes(intervalDraft)
+                        ) {
+                          setIntervalDraft("30s");
+                        } else if (
+                          (card.kind === "urltest" || card.kind === "auto_selector") &&
+                          !URLTEST_INTERVALS.includes(intervalDraft)
+                        ) {
+                          setIntervalDraft("3m");
+                        }
+                      }}
+                      className={`flex h-8.5 items-center justify-center gap-1 rounded-[8px] border px-2 text-[11.5px] font-medium transition-colors cursor-pointer ${
+                        selected
+                          ? "border-[var(--accent-primary)] bg-[var(--accent-primary)] text-[var(--accent-primary-fg)]"
+                          : "border-[var(--border-hairline)] bg-[var(--bg-subtle)] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
+                      }`}
+                    >
+                      <span className="truncate">{card.title}</span>
+                    </button>
+                  );
+                })}
+              </div>
+              <p className="text-[11px] leading-snug text-[var(--text-secondary)]">
+                {strategyCards.find((c) => c.kind === kindDraft)?.desc}
+              </p>
+            </div>
+          </div>
+
+          {/* Inline Probe / Failback Controls */}
+          {kindDraft !== "selector" && (
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-3 py-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-[11.5px] font-medium text-[var(--text-primary)]">
+                  {dict.routing.groupFieldInterval}
+                </span>
+                <div className="flex items-center gap-1">
+                  {(kindDraft === "fallback" ? FALLBACK_INTERVALS : URLTEST_INTERVALS).map((iv) => (
+                    <button
+                      key={iv}
+                      type="button"
+                      onClick={() => setIntervalDraft(iv)}
+                      className={`rounded-[6px] px-2 py-0.5 font-mono text-[11px] font-medium transition-colors cursor-pointer ${
+                        intervalDraft === iv
+                          ? "bg-[var(--accent-primary)] text-[var(--accent-primary-fg)]"
+                          : "border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                      }`}
+                    >
+                      {iv}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {(kindDraft === "urltest" || kindDraft === "auto_selector") && (
+                <div className="flex items-center gap-2">
+                  <label className="text-[11.5px] font-medium text-[var(--text-primary)]">
+                    {dict.routing.groupFieldTolerance}
+                  </label>
+                  <input
+                    type="text"
+                    inputMode="numeric"
+                    value={toleranceDraft}
+                    onChange={(e) =>
+                      setToleranceDraft(e.target.value.replace(/[^0-9]/g, "").slice(0, 4))
+                    }
+                    className="ui-input h-7 w-20 bg-[var(--bg-surface)] px-2 font-mono text-[11.5px] num-tabular"
+                  />
+                </div>
+              )}
+
+              {kindDraft === "fallback" && (
+                <div className="flex items-center gap-2.5">
+                  <span
+                    className="text-[11.5px] font-medium text-[var(--text-primary)]"
+                    title={dict.routing.groupFieldAutoFailbackDesc}
+                  >
+                    {dict.routing.groupFieldAutoFailback}
+                  </span>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={autoFailbackDraft}
+                    aria-label={dict.routing.groupFieldAutoFailback}
+                    onClick={() => setAutoFailbackDraft((v) => !v)}
+                    className="ui-switch shrink-0"
+                  >
+                    <span className="ui-switch-knob" />
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Compact Single-Row Scrollable Quick Fill by Machine */}
+          {machineBuckets.length > 0 && (
+            <div className="flex items-center gap-2">
+              <div className="flex shrink-0 items-center gap-1 text-[11px] font-medium text-[var(--text-secondary)]">
+                <Server className="h-3.5 w-3.5" strokeWidth={1.6} />
+                <span>{dict.routing.groupQuickMachineLabel}</span>
+              </div>
+              <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-x-auto pb-0.5">
+                {machineBuckets.map((bucket) => (
+                  <button
+                    key={bucket.key}
+                    type="button"
+                    onClick={() => applyMachineQuickFill(bucket)}
+                    className="inline-flex shrink-0 items-center gap-1.5 rounded-[7px] border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2 py-1 text-[11px] font-medium text-[var(--text-primary)] transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)] cursor-pointer"
+                  >
+                    {bucket.region && bucket.region !== "OTHER" && (
+                      <RegionFlag code={bucket.region} size="xs" />
+                    )}
+                    <span>{bucket.label}</span>
+                    <span className="font-mono text-[10.5px] text-[var(--text-secondary)] num-tabular">
+                      {bucket.nodes.length}
+                    </span>
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
+
+        {/* Full-Height 2-Column Member Workbench */}
+        <div className="grid min-h-0 flex-1 grid-cols-1 gap-3 md:grid-cols-2">
+          {/* Left Column: Ordered Selected Members with Drag-and-Drop Reordering */}
+          <div className="flex min-h-[240px] flex-col gap-1.5 md:min-h-0">
+            <div className="flex shrink-0 items-center justify-between gap-2">
+              <div className="flex min-w-0 items-center gap-2">
+                <span className="font-medium text-[var(--text-primary)] num-tabular">
+                  {dict.routing.groupSelectedMembers.replace(
+                    "{count}",
+                    String(membersDraft.length),
+                  )}
+                </span>
+                {membersDraft.length > 1 && (
+                  <span className="hidden text-[11px] text-[var(--text-secondary)] sm:inline">
+                    {dict.routing.groupDragHint}
+                  </span>
+                )}
+              </div>
+              {membersDraft.length > 0 && (
+                <div className="flex shrink-0 items-center gap-2">
+                  {membersDraft.length > 1 && (
+                    <button
+                      type="button"
+                      onClick={sortDraftMembersByLatency}
+                      className="inline-flex items-center gap-1 text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
+                    >
+                      <ArrowDownWideNarrow className="h-3 w-3" strokeWidth={1.6} />
+                      <span>{dict.routing.groupSortByLatency}</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setMembersDraft([])}
+                    className="text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
+                  >
+                    {dict.nodes.assignClearAll}
+                  </button>
+                </div>
+              )}
+            </div>
+
+            {membersDraft.length === 0 ? (
+              <div className="flex min-h-0 flex-1 items-center justify-center rounded-[10px] border border-dashed border-[var(--border-strong)] bg-[var(--bg-subtle)] px-4 py-6 text-center text-[11.5px] text-[var(--text-secondary)]">
+                {dict.routing.groupSelectedEmpty}
+              </div>
+            ) : (
+              <div
+                ref={memberReorder.listRef}
+                className="relative min-h-0 flex-1 divide-y divide-[var(--border-hairline)] overflow-y-auto overscroll-contain rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-subtle)] [scrollbar-gutter:stable]"
+              >
+                {memberReorder.markerTop !== null && (
+                  <div
+                    className="ui-drop-marker"
+                    style={{ top: `${memberReorder.markerTop}px` }}
+                  />
+                )}
+                {membersDraft.map((mid, idx) => {
+                  const res = resolveMemberLatency(mid, editingLiveState, false);
+                  const { info, effectiveDelay, isUnhealthy, tooltip } = res;
+                  const itemProps = memberReorder.getItemProps(idx);
+                  const handleProps = memberReorder.getHandleProps(idx);
+                  return (
+                    <div
+                      key={mid}
+                      {...itemProps}
+                      title={tooltip}
+                      className="ui-reorder-item flex items-center justify-between gap-1.5 px-2 py-1.5 transition-colors hover:bg-[var(--bg-hover)]"
+                    >
+                      <div className="flex min-w-0 items-center gap-1.5">
+                        <button
+                          type="button"
+                          aria-label={`${info.label} - ${dict.routing.groupDragHint}`}
+                          title={dict.routing.groupDragHint}
+                          data-dragging={memberReorder.dragIndex === idx ? "true" : "false"}
+                          onKeyDown={(e) => {
+                            if (e.altKey && e.key === "ArrowUp") {
+                              e.preventDefault();
+                              moveMember(idx, -1);
+                            } else if (e.altKey && e.key === "ArrowDown") {
+                              e.preventDefault();
+                              moveMember(idx, 1);
+                            } else if (e.altKey && e.key === "Home") {
+                              e.preventDefault();
+                              moveMemberToIndex(idx, 0);
+                            } else if (e.altKey && e.key === "End") {
+                              e.preventDefault();
+                              moveMemberToIndex(idx, membersDraft.length - 1);
+                            }
+                          }}
+                          {...handleProps}
+                          className="ui-reorder-handle flex h-6 w-5 shrink-0 items-center justify-center rounded-[5px] text-[var(--text-tertiary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                        >
+                          <GripVertical className="h-3.5 w-3.5" strokeWidth={1.6} />
+                        </button>
+                        <span
+                          className={`inline-flex h-5 min-w-[24px] shrink-0 items-center justify-center rounded-[5px] px-1 font-mono text-[10.5px] font-semibold num-tabular ${
+                            kindDraft === "fallback" && idx === 0
+                              ? "bg-[var(--accent-primary)] text-[var(--accent-primary-fg)]"
+                              : "border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)]"
+                          }`}
+                        >
+                          #{idx + 1}
+                        </span>
+                        {kindDraft === "fallback" && (
+                          <span className="shrink-0 text-[10.5px] font-medium text-[var(--text-secondary)]">
+                            {idx === 0
+                              ? dict.routing.groupBadgePrimary
+                              : dict.routing.groupBadgeBackup}
+                          </span>
+                        )}
+                        {info.isChain ? (
+                          <Waypoints
+                            className="h-3.5 w-3.5 shrink-0 text-[var(--accent-focus)]"
+                            strokeWidth={1.6}
+                          />
+                        ) : info.region ? (
+                          <RegionFlag code={info.region} size="xs" />
+                        ) : null}
+                        <span className="truncate font-medium text-[var(--text-primary)]">
+                          {info.label}
+                        </span>
+                        <span className="shrink-0 rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1 py-0.5 font-mono text-[10px] text-[var(--text-secondary)]">
+                          {info.proto}
+                        </span>
+                      </div>
+
+                      <div className="flex shrink-0 items-center gap-1">
+                        <span
+                          className="min-w-[44px] text-right font-mono text-[10.5px] font-medium num-tabular"
+                          style={{
+                            color: isUnhealthy
+                              ? "var(--danger-text-on-bg)"
+                              : delayColorVar(effectiveDelay),
+                          }}
+                        >
+                          {formatLatency(effectiveDelay)}
+                        </span>
+                        <div className="flex items-center gap-0.5">
+                          <button
+                            type="button"
+                            disabled={idx === 0}
+                            onClick={() => moveMemberToIndex(idx, 0)}
+                            aria-label={dict.routing.groupPinTop}
+                            title={dict.routing.groupPinTop}
+                            className="ui-btn-ghost h-6 w-6 p-0 disabled:opacity-30"
+                          >
+                            <ArrowUpToLine className="h-3 w-3" strokeWidth={1.6} />
+                          </button>
+                          <button
+                            type="button"
+                            disabled={idx === 0}
+                            onClick={() => moveMember(idx, -1)}
+                            aria-label={dict.routing.regressionMoveUp}
+                            title={dict.routing.regressionMoveUp}
+                            className="ui-btn-ghost h-6 w-6 p-0 disabled:opacity-30"
+                          >
+                            <ArrowUp className="h-3 w-3" strokeWidth={1.6} />
+                          </button>
+                          <button
+                            type="button"
+                            disabled={idx === membersDraft.length - 1}
+                            onClick={() => moveMember(idx, 1)}
+                            aria-label={dict.routing.regressionMoveDown}
+                            title={dict.routing.regressionMoveDown}
+                            className="ui-btn-ghost h-6 w-6 p-0 disabled:opacity-30"
+                          >
+                            <ArrowDown className="h-3 w-3" strokeWidth={1.6} />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => toggleMember(mid)}
+                            aria-label={dict.nodes.actDelete}
+                            title={dict.nodes.actDelete}
+                            className="ui-btn-danger-ghost h-6 w-6 p-0"
+                          >
+                            <X className="h-3 w-3" strokeWidth={1.6} />
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+
+          {/* Right Column: Full-Height Searchable Node & Chain Picker */}
+          <div className="flex min-h-[240px] flex-col gap-1.5 md:min-h-0">
+            <div className="flex shrink-0 items-center justify-between gap-2">
+              <label className="font-medium text-[var(--text-primary)]">
+                {dict.routing.groupPickerLabel}
+              </label>
+              <span className="font-mono text-[10.5px] text-[var(--text-secondary)] num-tabular">
+                {filteredPickerChains.length + filteredPickerNodes.length} /{" "}
+                {chains.length + nodes.length}
+              </span>
+            </div>
+            <div className="relative shrink-0">
+              <Search
+                className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-[var(--text-tertiary)]"
+                strokeWidth={1.6}
+              />
+              <input
+                type="text"
+                value={pickerQuery}
+                onChange={(e) => setPickerQuery(e.target.value)}
+                placeholder={dict.routing.groupPickerSearchPh}
+                className="ui-input h-8 w-full pr-7 pl-8 text-[11.5px]"
+              />
+              {pickerQuery && (
+                <button
+                  type="button"
+                  onClick={() => setPickerQuery("")}
+                  aria-label={dict.nodes.assignClearAll}
+                  className="absolute top-1/2 right-1.5 flex h-5 w-5 -translate-y-1/2 items-center justify-center rounded-[5px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] cursor-pointer"
+                >
+                  <X className="h-3 w-3" strokeWidth={1.7} />
+                </button>
+              )}
+            </div>
+            <div className="min-h-0 flex-1 divide-y divide-[var(--border-hairline)] overflow-y-auto overscroll-contain rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-subtle)] [scrollbar-gutter:stable]">
+              {filteredPickerChains.length === 0 && filteredPickerNodes.length === 0 ? (
+                <div className="px-3 py-8 text-center text-[11.5px] text-[var(--text-secondary)]">
+                  {dict.nodes.noMatchTitle}
+                </div>
+              ) : (
+                <>
+                  {filteredPickerChains.map((c) => {
+                    const key = `chain:${c.id}`;
+                    const rank = memberRankMap.get(key);
+                    const checked = rank !== undefined;
+                    return (
+                      <label
+                        key={key}
+                        className={`flex items-center justify-between gap-2 px-3 py-1.5 transition-colors cursor-pointer ${
+                          checked ? "bg-[var(--accent-soft)]" : "hover:bg-[var(--bg-hover)]"
+                        }`}
+                      >
+                        <span className="flex min-w-0 items-center gap-2">
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={() => toggleMember(key)}
+                            className="h-3.5 w-3.5 shrink-0 accent-[var(--accent-focus)]"
+                          />
+                          <Waypoints
+                            className="h-3.5 w-3.5 shrink-0 text-[var(--accent-focus)]"
+                            strokeWidth={1.6}
+                          />
+                          <span className="truncate text-[12px] text-[var(--text-primary)]">
+                            {c.name}
+                          </span>
+                          {rank !== undefined && (
+                            <span className="shrink-0 rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1 font-mono text-[10px] font-medium text-[var(--accent-focus)] num-tabular">
+                              #{rank}
+                            </span>
+                          )}
+                        </span>
+                        <span className="flex shrink-0 items-center gap-1.5 font-mono text-[10.5px] num-tabular">
+                          <span className="text-[var(--text-secondary)]">{c.hops.length}H</span>
+                          <span style={{ color: delayColorVar(c.realDelayMs) }}>
+                            {formatLatency(c.realDelayMs)}
+                          </span>
+                        </span>
+                      </label>
+                    );
+                  })}
+                  {filteredPickerNodes.map((n) => {
+                    const rank = memberRankMap.get(n.id);
+                    const checked = rank !== undefined;
+                    const parsed = parseFlagText(n.remark, n.region);
+                    return (
+                      <label
+                        key={n.id}
+                        className={`flex items-center justify-between gap-2 px-3 py-1.5 transition-colors cursor-pointer ${
+                          checked ? "bg-[var(--accent-soft)]" : "hover:bg-[var(--bg-hover)]"
+                        }`}
+                      >
+                        <span className="flex min-w-0 items-center gap-2">
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={() => toggleMember(n.id)}
+                            className="h-3.5 w-3.5 shrink-0 accent-[var(--accent-focus)]"
+                          />
+                          {parsed.isoCode && <RegionFlag code={parsed.isoCode} size="xs" />}
+                          <span
+                            className="truncate text-[12px] text-[var(--text-primary)]"
+                            title={parsed.cleanText}
+                          >
+                            {parsed.cleanText}
+                          </span>
+                          {rank !== undefined && (
+                            <span className="shrink-0 rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1 font-mono text-[10px] font-medium text-[var(--accent-focus)] num-tabular">
+                              #{rank}
+                            </span>
+                          )}
+                        </span>
+                        <span className="flex shrink-0 items-center gap-1.5 font-mono text-[10.5px] num-tabular">
+                          <span className="text-[var(--text-secondary)]">
+                            {PROTO_BADGES[n.protocol]}
+                          </span>
+                          <span
+                            className="min-w-[44px] text-right font-medium"
+                            style={{ color: delayColorVar(n.realDelayMs) }}
+                          >
+                            {formatLatency(n.realDelayMs)}
+                          </span>
+                        </span>
+                      </label>
+                    );
+                  })}
+                </>
+              )}
+            </div>
           </div>
         </div>
-      )}
+
+        {formError && (
+          <div
+            role="alert"
+            className="flex shrink-0 items-center gap-2 rounded-[8px] border px-3 py-2 text-[11.5px]"
+            style={{
+              borderColor: "var(--danger-border)",
+              backgroundColor: "var(--danger-bg)",
+              color: "var(--danger-text-on-bg)",
+            }}
+          >
+            <AlertTriangle className="h-3.5 w-3.5 shrink-0" strokeWidth={1.7} />
+            <span>{formError}</span>
+          </div>
+        )}
+      </DraggableDialog>
     </div>
   );
 }

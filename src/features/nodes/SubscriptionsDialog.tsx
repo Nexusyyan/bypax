@@ -210,7 +210,9 @@ export function SubscriptionsDialog({
       dragHandleLabel={dict.nodes.dragWindowHint}
       resetPositionLabel={dict.nodes.resetWindowPos}
       storageKey="bypax-subs-dialog-pos-v1"
-      widthClass="w-[min(600px,calc(100vw-24px))]"
+      widthClass="w-[min(640px,calc(100vw-24px))]"
+      heightClass="max-h-[min(86dvh,760px)]"
+      bodyClassName="flex min-h-0 flex-1 flex-col overflow-hidden"
       headerActions={
         <button
           type="button"
@@ -351,7 +353,7 @@ export function SubscriptionsDialog({
       )}
 
       {/* Subscriptions List */}
-      <div className="max-h-[60vh] divide-y divide-[var(--border-hairline)] overflow-y-auto">
+      <div className="min-h-0 flex-1 divide-y divide-[var(--border-hairline)] overflow-y-auto overscroll-contain [scrollbar-gutter:stable]">
         {subscriptions.length === 0 ? (
           <div className="p-8 text-center text-[12.5px] text-[var(--text-secondary)]">
             {dict.nodes.subsEmpty}

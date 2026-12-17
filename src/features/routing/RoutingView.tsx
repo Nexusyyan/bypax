@@ -8,6 +8,7 @@ import {
   ChevronRight,
   Copy,
   Database,
+  GripVertical,
   Layers,
   Pencil,
   Play,
@@ -45,6 +46,7 @@ import {
   formatLatency,
   resolveTargetExit,
 } from "../../utils/nodes";
+import { reorderList, usePointerReorder } from "../../utils/usePointerReorder";
 import { OutboundGroupsPanel } from "./OutboundGroupsPanel";
 import {
   RouteRegressionPanel,
@@ -187,6 +189,29 @@ export function RoutingView({
   const [testResult, setTestResult] = useState<RouteTestResult | null>(null);
   const [testingRoute, setTestingRoute] = useState(false);
   const [caseDraftSeed, setCaseDraftSeed] = useState<RouteRegressionDraftSeed | null>(null);
+  const [ruleReorderAnnouncement, setRuleReorderAnnouncement] = useState("");
+
+  const reorderRoutingRules = (fromIdx: number, toIdx: number) => {
+    const reordered = reorderList(rules, fromIdx, toIdx);
+    const normalized = reordered.map((item, idx) => ({
+      ...item,
+      priority: (idx + 1) * 10,
+    }));
+    onBatchSaveRules(normalized);
+  };
+
+  const ruleReorder = usePointerReorder({
+    count: rules.length,
+    disabled: rules.length <= 1,
+    onReorder: reorderRoutingRules,
+    onAnnouncement: setRuleReorderAnnouncement,
+    getItemLabel: (idx) => {
+      const r = rules[idx];
+      if (!r) return `#${idx + 1}`;
+      const presetMap = dict.routing.presetTitles as Record<string, string>;
+      return presetMap[r.id] ?? (locale === "en" ? r.titleEn : r.title);
+    },
+  });
 
   const [portsOpen, setPortsOpen] = useState(false);
   const [showPresetModal, setShowPresetModal] = useState(false);
@@ -1011,22 +1036,27 @@ export function RoutingView({
             <div className="col-span-2 text-center">{dict.routing.colState}</div>
           </div>
 
-          <div className="divide-y divide-[var(--border-hairline)]">
+          <div className="visually-hidden" role="status" aria-live="polite" aria-atomic="true">
+            {ruleReorderAnnouncement}
+          </div>
+
+          <div ref={ruleReorder.listRef} className="relative divide-y divide-[var(--border-hairline)]">
+            {ruleReorder.markerTop !== null && (
+              <div
+                className="ui-drop-marker"
+                style={{ top: `${ruleReorder.markerTop}px` }}
+              />
+            )}
             {rules.map((r, ruleIdx) => {
               const title = presets[r.id] ?? (locale === "en" ? r.titleEn : r.title);
               const isHit = activeMatchedRuleId === r.id;
               const swapRulePriority = (delta: -1 | 1) => {
                 const targetIdx = ruleIdx + delta;
                 if (targetIdx < 0 || targetIdx >= rules.length) return;
-                const reordered = [...rules];
-                const [moved] = reordered.splice(ruleIdx, 1);
-                reordered.splice(targetIdx, 0, moved);
-                const normalized = reordered.map((item, idx) => ({
-                  ...item,
-                  priority: (idx + 1) * 10,
-                }));
-                onBatchSaveRules(normalized);
+                reorderRoutingRules(ruleIdx, targetIdx);
               };
+              const itemProps = ruleReorder.getItemProps(ruleIdx);
+              const handleProps = ruleReorder.getHandleProps(ruleIdx);
               const resolved = resolveTargetExit(
                 r.target,
                 nodes,
@@ -1051,44 +1081,72 @@ export function RoutingView({
               return (
                 <div
                   key={r.id}
-                  className={`grid grid-cols-12 items-center gap-3 px-4 py-3 transition-shadow ${
+                  {...itemProps}
+                  className={`ui-reorder-item group grid grid-cols-12 items-center gap-3 px-4 py-3 transition-shadow ${
                     r.enabled ? "" : "opacity-50"
                   } ${isHit ? "hit-ring" : ""}`}
                 >
-                  <div className="col-span-5 min-w-0">
-                    <div className="flex items-center gap-1.5">
-                      <span
-                        className="min-w-0 truncate text-[12.5px] font-medium text-[var(--text-primary)]"
-                        title={title}
-                      >
-                        {title}
-                      </span>
-                      {r.ruleSet && (
-                        <span
-                          className="inline-flex shrink-0 items-center gap-1 rounded-[5px] border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-1.5 py-0.5 font-mono text-[11.5px] text-[var(--text-secondary)]"
-                          title={r.ruleSet}
-                        >
-                          <span
-                            className="h-1.5 w-1.5 rounded-full"
-                            style={{
-                              backgroundColor: rsStatus?.cachedLocally
-                                ? "var(--success-dot)"
-                                : "var(--text-tertiary)",
-                            }}
-                          />
-                          <span>
-                            {rsStatus?.cachedLocally
-                              ? `${r.ruleSet} (${formatBytes(rsStatus.bytes)})`
-                              : dict.routing.ruleSetFallback}
-                          </span>
-                        </span>
-                      )}
-                    </div>
-                    <div
-                      className="mt-0.5 truncate text-[11.5px] text-[var(--text-secondary)]"
-                      title={r.description}
+                  <div className="col-span-5 flex min-w-0 items-center gap-2">
+                    <button
+                      type="button"
+                      aria-label={`${title} - ${dict.routing.ruleDragReorder}`}
+                      title={dict.routing.ruleDragReorder}
+                      data-dragging={ruleReorder.dragIndex === ruleIdx ? "true" : "false"}
+                      onKeyDown={(e) => {
+                        if (e.altKey && e.key === "ArrowUp") {
+                          e.preventDefault();
+                          swapRulePriority(-1);
+                        } else if (e.altKey && e.key === "ArrowDown") {
+                          e.preventDefault();
+                          swapRulePriority(1);
+                        } else if (e.altKey && e.key === "Home") {
+                          e.preventDefault();
+                          reorderRoutingRules(ruleIdx, 0);
+                        } else if (e.altKey && e.key === "End") {
+                          e.preventDefault();
+                          reorderRoutingRules(ruleIdx, rules.length - 1);
+                        }
+                      }}
+                      {...handleProps}
+                      className="ui-reorder-handle flex h-7 w-5 shrink-0 items-center justify-center rounded-[5px] text-[var(--text-tertiary)] opacity-60 transition-opacity hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] group-hover:opacity-100 focus-visible:opacity-100"
                     >
-                      {r.description}
+                      <GripVertical className="h-3.5 w-3.5" strokeWidth={1.6} />
+                    </button>
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-1.5">
+                        <span
+                          className="min-w-0 truncate text-[12.5px] font-medium text-[var(--text-primary)]"
+                          title={title}
+                        >
+                          {title}
+                        </span>
+                        {r.ruleSet && (
+                          <span
+                            className="inline-flex shrink-0 items-center gap-1 rounded-[5px] border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-1.5 py-0.5 font-mono text-[11.5px] text-[var(--text-secondary)]"
+                            title={r.ruleSet}
+                          >
+                            <span
+                              className="h-1.5 w-1.5 rounded-full"
+                              style={{
+                                backgroundColor: rsStatus?.cachedLocally
+                                  ? "var(--success-dot)"
+                                  : "var(--text-tertiary)",
+                              }}
+                            />
+                            <span>
+                              {rsStatus?.cachedLocally
+                                ? `${r.ruleSet} (${formatBytes(rsStatus.bytes)})`
+                                : dict.routing.ruleSetFallback}
+                            </span>
+                          </span>
+                        )}
+                      </div>
+                      <div
+                        className="mt-0.5 truncate text-[11.5px] text-[var(--text-secondary)]"
+                        title={r.description}
+                      >
+                        {r.description}
+                      </div>
                     </div>
                   </div>
 
@@ -1403,7 +1461,7 @@ export function RoutingView({
           className="fixed inset-0 z-50 flex items-center justify-center p-4"
           style={{ backgroundColor: "var(--backdrop-scrim)" }}
         >
-          <div className="ui-modal flex max-h-[82vh] w-full max-w-2xl flex-col overflow-hidden">
+          <div className="ui-modal flex h-[min(86dvh,760px)] w-full max-w-[780px] flex-col overflow-hidden">
             <div className="flex items-center justify-between border-b border-[var(--border-hairline)] px-5 py-3.5">
               <h3 className="text-[14px] font-semibold text-[var(--text-primary)]">
                 {dict.routing.presetLibTitle}
@@ -1516,8 +1574,8 @@ export function RoutingView({
           className="fixed inset-0 z-50 flex items-center justify-center p-4"
           style={{ backgroundColor: "var(--backdrop-scrim)" }}
         >
-          <div className="ui-modal w-full max-w-lg overflow-hidden">
-            <div className="flex items-center justify-between border-b border-[var(--border-hairline)] px-5 py-3.5">
+          <div className="ui-modal flex max-h-[88dvh] w-full max-w-[580px] flex-col overflow-hidden">
+            <div className="flex shrink-0 items-center justify-between border-b border-[var(--border-hairline)] px-5 py-3.5">
               <h3 className="text-[14px] font-semibold text-[var(--text-primary)]">
                 {editingRuleId ? dict.routing.editRuleTitle : dict.routing.addRuleTitle}
               </h3>
@@ -1529,7 +1587,7 @@ export function RoutingView({
                 <X className="h-4 w-4" strokeWidth={1.5} />
               </button>
             </div>
-            <div className="max-h-[75vh] space-y-3 overflow-auto p-5 text-[12px]">
+            <div className="min-h-0 flex-1 space-y-3 overflow-y-auto overscroll-contain p-5 text-[12px]">
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
                 <div className="space-y-1 sm:col-span-2">
                   <label className="block font-medium text-[var(--text-primary)]">

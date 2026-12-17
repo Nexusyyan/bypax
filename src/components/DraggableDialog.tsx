@@ -12,6 +12,8 @@ interface DraggableDialogProps {
   /** When true, renders as a floating non-blocking panel so the user can inspect the view behind it. */
   nonModal?: boolean;
   widthClass?: string;
+  heightClass?: string;
+  bodyClassName?: string;
   storageKey?: string;
   headerActions?: ReactNode;
   footer?: ReactNode;
@@ -72,6 +74,8 @@ export function DraggableDialog({
   resetPositionLabel,
   nonModal = false,
   widthClass = "w-[min(560px,calc(100vw-24px))]",
+  heightClass = "",
+  bodyClassName,
   storageKey,
   headerActions,
   footer,
@@ -92,13 +96,7 @@ export function DraggableDialog({
   } | null>(null);
 
   const centerPanel = useCallback(() => {
-    const el = panelRef.current;
-    if (!el) return;
-    const rect = el.getBoundingClientRect();
-    const cx = Math.round((window.innerWidth - rect.width) / 2);
-    const cy = Math.round(Math.max(24, (window.innerHeight - rect.height) / 2));
-    const clamped = clampToViewport(cx, cy, rect.width, rect.height);
-    setPos(clamped);
+    setPos(null);
     setHasMoved(false);
     writePersistedPos(storageKey, null);
   }, [storageKey]);
@@ -118,9 +116,9 @@ export function DraggableDialog({
       setPos(clampToViewport(persisted.x, persisted.y, rect.width, rect.height));
       setHasMoved(true);
     } else {
-      const cx = Math.round((window.innerWidth - rect.width) / 2);
-      const cy = Math.round(Math.max(24, (window.innerHeight - rect.height) / 2));
-      setPos(clampToViewport(cx, cy, rect.width, rect.height));
+      // Leave `pos` null so CSS centering stays locked to the viewport across window resizes
+      // until the user explicitly drags the dialog.
+      setPos(null);
       setHasMoved(false);
     }
   }, [open, storageKey]);
@@ -243,7 +241,7 @@ export function DraggableDialog({
       aria-modal={!nonModal}
       aria-labelledby={titleId}
       style={panelStyle}
-      className={`ui-modal fixed z-50 flex max-h-[calc(100vh-24px)] flex-col overflow-hidden ${widthClass}`}
+      className={`ui-modal fixed z-50 flex max-h-[calc(100dvh-24px)] flex-col overflow-hidden ${widthClass} ${heightClass}`}
     >
       <div className="visually-hidden" role="status" aria-live="polite" aria-atomic="true">
         {announcement}
@@ -315,7 +313,9 @@ export function DraggableDialog({
         </div>
       </div>
 
-      <div className="min-h-0 flex-1 overflow-y-auto">{children}</div>
+      <div className={bodyClassName ?? "min-h-0 flex-1 overflow-y-auto overscroll-contain"}>
+        {children}
+      </div>
 
       {footer && (
         <div className="flex shrink-0 items-center justify-between gap-2 border-t border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-4 py-3">

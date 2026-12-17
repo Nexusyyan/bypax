@@ -168,7 +168,7 @@ export function ProcessPickerModal({
         role="dialog"
         aria-modal="true"
         aria-label={dict.apps.pickerTitle}
-        className="ui-modal flex max-h-[82vh] w-full max-w-[640px] flex-col overflow-hidden"
+        className="ui-modal flex h-[min(84dvh,720px)] w-full max-w-[700px] flex-col overflow-hidden"
       >
         {/* Header */}
         <div className="flex shrink-0 items-center justify-between border-b border-[var(--border-hairline)] px-5 py-3.5">

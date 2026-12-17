@@ -1763,7 +1763,9 @@ function RoutingFlowInner({
         closeLabel={dict.nodes.cancel}
         dragHandleLabel={dict.nodes.dragWindowHint}
         resetPositionLabel={dict.nodes.resetWindowPos}
-        widthClass="w-[min(520px,calc(100vw-24px))]"
+        widthClass="w-[min(640px,calc(100vw-32px))]"
+        heightClass="h-[min(84dvh,720px)]"
+        bodyClassName="flex min-h-0 flex-1 flex-col gap-3 overflow-hidden p-4"
         footer={
           <>
             <span className="font-mono text-[11.5px] text-[var(--text-secondary)] num-tabular">
@@ -1794,8 +1796,8 @@ function RoutingFlowInner({
         }
       >
         {activeBatchExit && (
-          <div className="space-y-3 p-4">
-            <div className="flex items-center justify-between gap-2 rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-3 py-2">
+          <>
+            <div className="flex shrink-0 items-center justify-between gap-2 rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-3 py-2">
               <div className="flex min-w-0 items-center gap-2">
                 {activeBatchExit.regionCode ? (
                   <NodeLabel
@@ -1810,14 +1812,24 @@ function RoutingFlowInner({
                   </span>
                 )}
               </div>
-              {activeBatchExit.protocolBadge && (
-                <span className="rounded-[5px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono text-[10.5px] text-[var(--text-secondary)]">
-                  {activeBatchExit.protocolBadge}
-                </span>
-              )}
+              <div className="flex shrink-0 items-center gap-2">
+                {activeBatchExit.latencyMs != null && (
+                  <span
+                    className="font-mono text-[11px] font-medium num-tabular"
+                    style={{ color: delayColorVar(activeBatchExit.latencyMs) }}
+                  >
+                    {formatLatency(activeBatchExit.latencyMs)}
+                  </span>
+                )}
+                {activeBatchExit.protocolBadge && (
+                  <span className="rounded-[5px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono text-[10.5px] text-[var(--text-secondary)]">
+                    {activeBatchExit.protocolBadge}
+                  </span>
+                )}
+              </div>
             </div>
 
-            <div className="flex items-center gap-2">
+            <div className="flex shrink-0 items-center gap-2">
               <div className="relative flex-1">
                 <Search
                   className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-[var(--text-tertiary)]"
@@ -1828,8 +1840,18 @@ function RoutingFlowInner({
                   value={batchSearch}
                   onChange={(e) => setBatchSearch(e.target.value)}
                   placeholder={dict.nodes.assignSearchPh}
-                  className="ui-input h-8 w-full pr-3 pl-8 text-[12px]"
+                  className="ui-input h-8 w-full pr-7 pl-8 text-[12px]"
                 />
+                {batchSearch && (
+                  <button
+                    type="button"
+                    onClick={() => setBatchSearch("")}
+                    aria-label={dict.nodes.assignClearAll}
+                    className="absolute top-1/2 right-1.5 flex h-5 w-5 -translate-y-1/2 items-center justify-center rounded-[5px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] cursor-pointer"
+                  >
+                    <X className="h-3 w-3" strokeWidth={1.7} />
+                  </button>
+                )}
               </div>
               <button
                 type="button"
@@ -1855,11 +1877,18 @@ function RoutingFlowInner({
               </button>
             </div>
 
-            <div className="max-h-72 divide-y divide-[var(--border-hairline)] overflow-y-auto rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-surface)]">
+            <div className="min-h-0 flex-1 divide-y divide-[var(--border-hairline)] overflow-y-auto overscroll-contain rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] [scrollbar-gutter:stable]">
               {batchFilteredRules.map((r) => {
                 const checked = batchSelectedRuleIds.has(r.id);
                 const title = presets[r.id] ?? (locale === "en" ? r.titleEn : r.title);
-                const curRes = resolveTargetExit(r.target, nodes, mainNodeId, targetLabels, chains);
+                const curRes = resolveTargetExit(
+                  r.target,
+                  nodes,
+                  mainNodeId,
+                  targetLabels,
+                  chains,
+                  outboundGroups,
+                );
                 const curLabel =
                   r.target === "main"
                     ? dict.routing.optMain
@@ -1900,14 +1929,17 @@ function RoutingFlowInner({
                         </div>
                       </div>
                     </div>
-                    <span className="max-w-[130px] shrink-0 truncate rounded-[6px] border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-1.5 py-0.5 text-[11px] text-[var(--text-secondary)]">
+                    <span
+                      className="max-w-[140px] shrink-0 truncate rounded-[6px] border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-1.5 py-0.5 text-[11px] text-[var(--text-secondary)]"
+                      title={curLabel}
+                    >
                       {curLabel}
                     </span>
                   </label>
                 );
               })}
             </div>
-          </div>
+          </>
         )}
       </DraggableDialog>
     </div>

@@ -54,6 +54,7 @@ import {
   formatLatency,
   resolveActiveRecoveryFault,
 } from "../../utils/nodes";
+import { reorderList, usePointerReorder } from "../../utils/usePointerReorder";
 import {
   RouteRegressionPanel,
   type RouteRegressionDraftSeed,
@@ -203,7 +204,7 @@ export function AppsView({
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [domainInput, setDomainInput] = useState("");
   const [validationErr, setValidationErr] = useState<string | null>(null);
-  const [draggedId, setDraggedId] = useState<string | null>(null);
+  const [ruleReorderAnnouncement, setRuleReorderAnnouncement] = useState("");
   const [compactMenuRuleId, setCompactMenuRuleId] = useState<string | null>(null);
 
   const [pickerOpen, setPickerOpen] = useState(false);
@@ -591,11 +592,30 @@ export function AppsView({
   const moveRule = async (index: number, delta: -1 | 1) => {
     const targetIdx = index + delta;
     if (targetIdx < 0 || targetIdx >= sortedRules.length) return;
-    const ids = sortedRules.map((r) => r.id);
-    const [moved] = ids.splice(index, 1);
-    ids.splice(targetIdx, 0, moved);
+    const ids = reorderList(
+      sortedRules.map((r) => r.id),
+      index,
+      targetIdx,
+    );
     await onReorderRules(ids);
   };
+
+  const reorderAppRuleToIndex = (fromIdx: number, toIdx: number) => {
+    const ids = reorderList(
+      sortedRules.map((r) => r.id),
+      fromIdx,
+      toIdx,
+    );
+    void onReorderRules(ids);
+  };
+
+  const appRuleReorder = usePointerReorder({
+    count: sortedRules.length,
+    disabled: sortedRules.length <= 1,
+    onReorder: reorderAppRuleToIndex,
+    onAnnouncement: setRuleReorderAnnouncement,
+    getItemLabel: (idx) => sortedRules[idx]?.name ?? `#${idx + 1}`,
+  });
 
   const shadowedRuleWarning = useMemo(() => {
     if (!draft) return null;
@@ -1488,7 +1508,19 @@ export function AppsView({
                   </div>
 
                   {/* Rows */}
-                  <div className="divide-y divide-[var(--border-hairline)]">
+                  <div className="visually-hidden" role="status" aria-live="polite" aria-atomic="true">
+                    {ruleReorderAnnouncement}
+                  </div>
+                  <div
+                    ref={appRuleReorder.listRef}
+                    className="relative divide-y divide-[var(--border-hairline)]"
+                  >
+                    {appRuleReorder.markerTop !== null && (
+                      <div
+                        className="ui-drop-marker"
+                        style={{ top: `${appRuleReorder.markerTop}px` }}
+                      />
+                    )}
                     {sortedRules.map((rule, idx) => {
                       const isEditing = editingId === rule.id;
                       const isHighlighted = highlightedRuleId === rule.id;
@@ -1498,51 +1530,51 @@ export function AppsView({
                         isMac,
                         2,
                       );
+                      const itemProps = appRuleReorder.getItemProps(idx);
+                      const handleProps = appRuleReorder.getHandleProps(idx);
 
                       return (
                         <div
                           key={rule.id}
+                          {...itemProps}
                           ref={(el) => {
                             if (el) ruleRowRefs.current.set(rule.id, el);
                             else ruleRowRefs.current.delete(rule.id);
                           }}
+                          className="ui-reorder-item"
                         >
                           <div
-                            draggable
-                            tabIndex={0}
-                            onDragStart={() => setDraggedId(rule.id)}
-                            onDragOver={(e) => e.preventDefault()}
-                            onDrop={() => {
-                              if (!draggedId || draggedId === rule.id) return;
-                              const ids = sortedRules.map((r) => r.id);
-                              const from = ids.indexOf(draggedId);
-                              const to = ids.indexOf(rule.id);
-                              if (from >= 0 && to >= 0) {
-                                ids.splice(from, 1);
-                                ids.splice(to, 0, draggedId);
-                                void onReorderRules(ids);
-                              }
-                              setDraggedId(null);
-                            }}
-                            onKeyDown={(e) => {
-                              if (e.altKey && e.key === "ArrowUp") {
-                                e.preventDefault();
-                                void moveRule(idx, -1);
-                              } else if (e.altKey && e.key === "ArrowDown") {
-                                e.preventDefault();
-                                void moveRule(idx, 1);
-                              }
-                            }}
                             className={`group apps-rules-grid min-h-[52px] px-4 py-2 text-[12.5px] transition-colors hover:bg-[var(--bg-hover)] ${
                               isHighlighted ? "apps-rule-highlight" : ""
                             }`}
                           >
                             {/* Order / Drag */}
                             <div className="flex items-center gap-1 font-mono text-[11.5px] num-tabular text-[var(--text-secondary)]">
-                              <GripVertical
-                                className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)] opacity-50 group-hover:opacity-100 cursor-grab"
-                                strokeWidth={1.5}
-                              />
+                              <button
+                                type="button"
+                                aria-label={`${rule.name} - ${dict.routing.ruleDragReorder}`}
+                                title={dict.routing.ruleDragReorder}
+                                data-dragging={appRuleReorder.dragIndex === idx ? "true" : "false"}
+                                onKeyDown={(e) => {
+                                  if (e.altKey && e.key === "ArrowUp") {
+                                    e.preventDefault();
+                                    void moveRule(idx, -1);
+                                  } else if (e.altKey && e.key === "ArrowDown") {
+                                    e.preventDefault();
+                                    void moveRule(idx, 1);
+                                  } else if (e.altKey && e.key === "Home") {
+                                    e.preventDefault();
+                                    reorderAppRuleToIndex(idx, 0);
+                                  } else if (e.altKey && e.key === "End") {
+                                    e.preventDefault();
+                                    reorderAppRuleToIndex(idx, sortedRules.length - 1);
+                                  }
+                                }}
+                                {...handleProps}
+                                className="ui-reorder-handle flex h-6 w-5 shrink-0 items-center justify-center rounded-[5px] text-[var(--text-tertiary)] opacity-60 transition-opacity hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] group-hover:opacity-100 focus-visible:opacity-100"
+                              >
+                                <GripVertical className="h-3.5 w-3.5" strokeWidth={1.5} />
+                              </button>
                               <span>#{idx + 1}</span>
                             </div>
 

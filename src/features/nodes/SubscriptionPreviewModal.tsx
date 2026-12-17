@@ -91,7 +91,9 @@ export function SubscriptionPreviewModal({
       dragHandleLabel={dict.nodes.dragWindowHint}
       resetPositionLabel={dict.nodes.resetWindowPos}
       storageKey="bypax-sub-preview-pos-v1"
-      widthClass="w-[min(760px,calc(100vw-24px))]"
+      widthClass="w-[min(800px,calc(100vw-24px))]"
+      heightClass="h-[min(86dvh,780px)]"
+      bodyClassName="flex min-h-0 flex-1 flex-col overflow-hidden"
       headerActions={
         <button
           type="button"
@@ -109,7 +111,7 @@ export function SubscriptionPreviewModal({
       }
     >
       {/* Summary Chips Bar */}
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-4 py-2.5 text-[11.5px]">
+      <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-4 py-2.5 text-[11.5px]">
         <div className="flex flex-wrap items-center gap-1.5">
           <span
             className="inline-flex items-center rounded-[6px] border px-2 py-0.5 font-mono font-medium num-tabular"
@@ -154,7 +156,7 @@ export function SubscriptionPreviewModal({
       </div>
 
       {/* Scrollable Body */}
-      <div className="max-h-[58vh] space-y-3 overflow-y-auto px-4 py-3.5 text-[12px]">
+      <div className="min-h-0 flex-1 space-y-3 overflow-y-auto overscroll-contain px-4 py-3.5 text-[12px] [scrollbar-gutter:stable]">
         {/* Stale Preview Error Banner */}
         {staleError && (
           <div
@@ -468,7 +470,7 @@ export function SubscriptionPreviewModal({
       </div>
 
       {/* Footer */}
-      <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-4 py-3 text-[11.5px]">
+      <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-t border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-4 py-3 text-[11.5px]">
         <span className="text-[var(--text-secondary)]">{dict.nodes.subPreviewUndoNote}</span>
         <div className="flex items-center gap-2">
           <button

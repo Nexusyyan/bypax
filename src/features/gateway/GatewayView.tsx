@@ -1,9 +1,13 @@
 import { useMemo, useState } from "react";
 import {
+  ArrowDown,
+  ArrowUp,
+  ArrowUpToLine,
   Check,
   Cloud,
   Copy,
   Globe,
+  GripVertical,
   Layers,
   Link2,
   Lock,
@@ -40,6 +44,7 @@ import {
   PROTO_BADGES,
   delayColorVar,
 } from "../../utils/nodes";
+import { reorderList, usePointerReorder } from "../../utils/usePointerReorder";
 
 interface GatewayViewProps {
   dict: Dict;
@@ -179,6 +184,18 @@ export function GatewayView({
   const [groupRegionDraft, setGroupRegionDraft] = useState("");
   const [groupMembersDraft, setGroupMembersDraft] = useState<string[]>([]);
   const [groupMemberQuery, setGroupMemberQuery] = useState("");
+  const [gwReorderAnnouncement, setGwReorderAnnouncement] = useState("");
+
+  const gwMemberReorder = usePointerReorder({
+    count: groupMembersDraft.length,
+    disabled: !groupModalOpen || groupMembersDraft.length <= 1,
+    onReorder: (from, to) => setGroupMembersDraft((prev) => reorderList(prev, from, to)),
+    onAnnouncement: setGwReorderAnnouncement,
+    getItemLabel: (idx) => {
+      const mid = groupMembersDraft[idx];
+      return (mid && nodes.find((n) => n.id === mid)?.remark) || `#${idx + 1}`;
+    },
+  });
 
   const router = defaultRouterSettings(settings);
   const nodeById = useMemo(() => new Map(nodes.map((n) => [n.id, n])), [nodes]);
@@ -1234,7 +1251,23 @@ export function GatewayView({
                         ? dict.gateway.groupKindAutoSelector
                         : g.kind === "urltest"
                           ? dict.gateway.groupKindUrltest
-                          : dict.gateway.groupKindSelector;
+                          : g.kind === "fallback"
+                            ? dict.gateway.groupKindFallback
+                            : dict.gateway.groupKindSelector;
+                    const live = liveByGroupId.get(g.id) ?? null;
+                    const activeTag = live
+                      ? live.activeMember?.startsWith("auto-") && live.autoWinner
+                        ? live.autoWinner
+                        : live.activeMember ?? null
+                      : null;
+                    const activeNode = activeTag ? nodeById.get(activeTag) ?? null : null;
+                    const bestDelay = g.members.reduce<number | null>((best, mid) => {
+                      const d = live?.memberDelays?.[mid] ?? nodeById.get(mid)?.realDelayMs ?? null;
+                      if (d == null || d <= 0) return best;
+                      return best === null ? d : Math.min(best, d);
+                    }, null);
+                    const displayDelay =
+                      live?.delayMs != null && live.delayMs > 0 ? live.delayMs : bestDelay;
                     return (
                       <div
                         key={g.id}
@@ -1255,6 +1288,22 @@ export function GatewayView({
                                   String(g.members.length),
                                 )}
                               </span>
+                              {activeNode && (
+                                <>
+                                  <span>{"\u00b7"}</span>
+                                  <span className="max-w-[160px] truncate text-[var(--text-primary)]">
+                                    {activeNode.remark}
+                                  </span>
+                                </>
+                              )}
+                              {displayDelay != null && (
+                                <span
+                                  className="font-mono font-medium num-tabular"
+                                  style={{ color: delayColorVar(displayDelay) }}
+                                >
+                                  {formatLatency(displayDelay)}
+                                </span>
+                              )}
                             </div>
                           </div>
                         </div>
@@ -1521,10 +1570,13 @@ export function GatewayView({
           onClick={() => setGroupModalOpen(false)}
         >
           <div
-            className="ui-modal flex max-h-[90vh] w-full max-w-[500px] flex-col overflow-hidden"
+            className="ui-modal flex h-[min(84dvh,720px)] w-full max-w-[820px] flex-col overflow-hidden"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="flex items-center justify-between border-b border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-4 py-3">
+            <div className="visually-hidden" role="status" aria-live="polite" aria-atomic="true">
+              {gwReorderAnnouncement}
+            </div>
+            <div className="flex shrink-0 items-center justify-between border-b border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-4 py-3">
               <h2 className="text-[13.5px] font-semibold text-[var(--text-primary)]">
                 {editingGroupId
                   ? dict.gateway.modalGroupEditTitle
@@ -1539,141 +1591,308 @@ export function GatewayView({
               </button>
             </div>
 
-            <div className="space-y-3 overflow-y-auto p-4 text-[12px]">
-              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-                <div className="space-y-1">
-                  <label className="block font-medium text-[var(--text-primary)]">
-                    {dict.gateway.fieldGroupName}
-                  </label>
-                  <input
-                    type="text"
-                    value={groupNameDraft}
-                    onChange={(e) => setGroupNameDraft(e.target.value)}
-                    placeholder={dict.gateway.fieldGroupNamePh}
-                    className="ui-input h-8 w-full px-2.5"
-                  />
+            <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto md:overflow-hidden p-4 text-[12px]">
+              <div className="shrink-0 space-y-2.5">
+                <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                  <div className="space-y-1">
+                    <label className="block font-medium text-[var(--text-primary)]">
+                      {dict.gateway.fieldGroupName}
+                    </label>
+                    <input
+                      type="text"
+                      value={groupNameDraft}
+                      onChange={(e) => setGroupNameDraft(e.target.value)}
+                      placeholder={dict.gateway.fieldGroupNamePh}
+                      className="ui-input h-8 w-full px-2.5"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label className="block font-medium text-[var(--text-primary)]">
+                      {dict.gateway.fieldGroupKind}
+                    </label>
+                    <select
+                      value={groupKindDraft}
+                      onChange={(e) => setGroupKindDraft(e.target.value as OutboundGroupKind)}
+                      className="ui-input h-8 w-full px-2"
+                    >
+                      <option value="auto_selector">{dict.gateway.groupKindAutoSelector}</option>
+                      <option value="fallback">{dict.gateway.groupKindFallback}</option>
+                      <option value="selector">{dict.gateway.groupKindSelector}</option>
+                      <option value="urltest">{dict.gateway.groupKindUrltest}</option>
+                    </select>
+                  </div>
                 </div>
-                <div className="space-y-1">
-                  <label className="block font-medium text-[var(--text-primary)]">
-                    {dict.gateway.fieldGroupKind}
-                  </label>
-                  <select
-                    value={groupKindDraft}
-                    onChange={(e) => setGroupKindDraft(e.target.value as OutboundGroupKind)}
-                    className="ui-input h-8 w-full px-2"
-                  >
-                    <option value="auto_selector">{dict.gateway.groupKindAutoSelector}</option>
-                    <option value="fallback">{dict.gateway.groupKindFallback}</option>
-                    <option value="selector">{dict.gateway.groupKindSelector}</option>
-                    <option value="urltest">{dict.gateway.groupKindUrltest}</option>
-                  </select>
+
+                <div className="grid grid-cols-3 gap-2.5">
+                  <div className="space-y-1">
+                    <label className="block font-medium text-[var(--text-primary)]">
+                      {dict.gateway.fieldMachineId}
+                    </label>
+                    <input
+                      type="text"
+                      value={groupMachineDraft}
+                      onChange={(e) => setGroupMachineDraft(e.target.value)}
+                      placeholder={dict.gateway.fieldMachineIdPh}
+                      className="ui-input h-8 w-full px-2.5 font-mono"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label className="block font-medium text-[var(--text-primary)]">
+                      {dict.gateway.fieldLane}
+                    </label>
+                    <select
+                      value={groupLaneDraft}
+                      onChange={(e) =>
+                        setGroupLaneDraft(e.target.value as "direct" | "cdn" | "standalone")
+                      }
+                      className="ui-input h-8 w-full px-2"
+                    >
+                      <option value="direct">{dict.gateway.laneDirect}</option>
+                      <option value="cdn">{dict.gateway.laneCdn}</option>
+                      <option value="standalone">{dict.gateway.laneStandalone}</option>
+                    </select>
+                  </div>
+                  <div className="space-y-1">
+                    <label className="block font-medium text-[var(--text-primary)]">
+                      {dict.gateway.fieldRegion}
+                    </label>
+                    <input
+                      type="text"
+                      value={groupRegionDraft}
+                      onChange={(e) => setGroupRegionDraft(e.target.value.toUpperCase().slice(0, 4))}
+                      placeholder={dict.gateway.fieldRegionPh}
+                      className="ui-input h-8 w-full px-2.5 font-mono uppercase"
+                    />
+                  </div>
                 </div>
               </div>
 
-              <div className="grid grid-cols-3 gap-2.5">
-                <div className="space-y-1">
-                  <label className="block font-medium text-[var(--text-primary)]">
-                    {dict.gateway.fieldMachineId}
-                  </label>
-                  <input
-                    type="text"
-                    value={groupMachineDraft}
-                    onChange={(e) => setGroupMachineDraft(e.target.value)}
-                    placeholder={dict.gateway.fieldMachineIdPh}
-                    className="ui-input h-8 w-full px-2.5 font-mono"
-                  />
-                </div>
-                <div className="space-y-1">
-                  <label className="block font-medium text-[var(--text-primary)]">
-                    {dict.gateway.fieldLane}
-                  </label>
-                  <select
-                    value={groupLaneDraft}
-                    onChange={(e) =>
-                      setGroupLaneDraft(e.target.value as "direct" | "cdn" | "standalone")
-                    }
-                    className="ui-input h-8 w-full px-2"
-                  >
-                    <option value="direct">{dict.gateway.laneDirect}</option>
-                    <option value="cdn">{dict.gateway.laneCdn}</option>
-                    <option value="standalone">{dict.gateway.laneStandalone}</option>
-                  </select>
-                </div>
-                <div className="space-y-1">
-                  <label className="block font-medium text-[var(--text-primary)]">
-                    {dict.gateway.fieldRegion}
-                  </label>
-                  <input
-                    type="text"
-                    value={groupRegionDraft}
-                    onChange={(e) => setGroupRegionDraft(e.target.value.toUpperCase().slice(0, 4))}
-                    placeholder={dict.gateway.fieldRegionPh}
-                    className="ui-input h-8 w-full px-2.5 font-mono uppercase"
-                  />
-                </div>
-              </div>
-
-              <div className="space-y-1.5">
-                <div className="flex items-center justify-between">
-                  <label className="font-medium text-[var(--text-primary)]">
-                    {dict.gateway.fieldMembers} ({groupMembersDraft.length})
-                  </label>
-                </div>
-                <div className="relative">
-                  <Search
-                    className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-[var(--text-tertiary)]"
-                    strokeWidth={1.6}
-                  />
-                  <input
-                    type="text"
-                    value={groupMemberQuery}
-                    onChange={(e) => setGroupMemberQuery(e.target.value)}
-                    placeholder={dict.gateway.fieldMembersSearchPh}
-                    className="ui-input h-8 w-full pr-2.5 pl-8 text-[11.5px]"
-                  />
-                </div>
-                <div className="max-h-48 divide-y divide-[var(--border-hairline)] overflow-y-auto rounded-[8px] border border-[var(--border-hairline)] bg-[var(--bg-subtle)]">
-                  {filteredModalNodes.map((n) => {
-                    const checked = groupMembersDraft.includes(n.id);
-                    return (
-                      <label
-                        key={n.id}
-                        className="flex items-center justify-between gap-2 px-3 py-1.5 hover:bg-[var(--bg-hover)] cursor-pointer"
+              <div className="grid min-h-0 flex-1 grid-cols-1 gap-3 md:grid-cols-2">
+                {/* Left: Ordered Selected Members with Drag-and-Drop */}
+                <div className="flex min-h-[200px] flex-col gap-1.5 md:min-h-0">
+                  <div className="flex shrink-0 items-center justify-between gap-2">
+                    <span className="font-medium text-[var(--text-primary)] num-tabular">
+                      {dict.routing.groupSelectedMembers.replace(
+                        "{count}",
+                        String(groupMembersDraft.length),
+                      )}
+                    </span>
+                    {groupMembersDraft.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setGroupMembersDraft([])}
+                        className="text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
                       >
-                        <span className="flex min-w-0 items-center gap-2">
-                          <input
-                            type="checkbox"
-                            checked={checked}
-                            onChange={() =>
-                              setGroupMembersDraft((prev) =>
-                                prev.includes(n.id)
-                                  ? prev.filter((x) => x !== n.id)
-                                  : [...prev, n.id],
-                              )
-                            }
-                            className="h-3.5 w-3.5 accent-[var(--accent-focus)]"
-                          />
-                          {n.region && n.region !== "OTHER" && (
-                            <RegionFlag code={n.region} size="xs" />
-                          )}
-                          <span className="truncate text-[12px] text-[var(--text-primary)]">
-                            {n.remark}
+                        {dict.nodes.assignClearAll}
+                      </button>
+                    )}
+                  </div>
+                  {groupMembersDraft.length === 0 ? (
+                    <div className="flex min-h-0 flex-1 items-center justify-center rounded-[10px] border border-dashed border-[var(--border-strong)] bg-[var(--bg-subtle)] px-3 py-6 text-center text-[11.5px] text-[var(--text-secondary)]">
+                      {dict.routing.groupSelectedEmpty}
+                    </div>
+                  ) : (
+                    <div
+                      ref={gwMemberReorder.listRef}
+                      className="relative min-h-0 flex-1 divide-y divide-[var(--border-hairline)] overflow-y-auto overscroll-contain rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-subtle)] [scrollbar-gutter:stable]"
+                    >
+                      {gwMemberReorder.markerTop !== null && (
+                        <div
+                          className="ui-drop-marker"
+                          style={{ top: `${gwMemberReorder.markerTop}px` }}
+                        />
+                      )}
+                      {groupMembersDraft.map((mid, idx) => {
+                        const node = nodeById.get(mid);
+                        const liveDelay = editingGroupId
+                          ? liveByGroupId.get(editingGroupId)?.memberDelays?.[mid] ?? null
+                          : null;
+                        const delay = liveDelay ?? node?.realDelayMs ?? null;
+                        const itemProps = gwMemberReorder.getItemProps(idx);
+                        const handleProps = gwMemberReorder.getHandleProps(idx);
+                        return (
+                          <div
+                            key={mid}
+                            {...itemProps}
+                            className="ui-reorder-item flex items-center justify-between gap-1.5 px-2 py-1.5 hover:bg-[var(--bg-hover)]"
+                          >
+                            <div className="flex min-w-0 items-center gap-1.5">
+                              <button
+                                type="button"
+                                aria-label={`${node?.remark ?? mid} - ${dict.routing.groupDragHint}`}
+                                title={dict.routing.groupDragHint}
+                                data-dragging={gwMemberReorder.dragIndex === idx ? "true" : "false"}
+                                onKeyDown={(e) => {
+                                  if (e.altKey && e.key === "ArrowUp" && idx > 0) {
+                                    e.preventDefault();
+                                    setGroupMembersDraft((prev) => reorderList(prev, idx, idx - 1));
+                                  } else if (
+                                    e.altKey &&
+                                    e.key === "ArrowDown" &&
+                                    idx < groupMembersDraft.length - 1
+                                  ) {
+                                    e.preventDefault();
+                                    setGroupMembersDraft((prev) => reorderList(prev, idx, idx + 1));
+                                  }
+                                }}
+                                {...handleProps}
+                                className="ui-reorder-handle flex h-6 w-5 shrink-0 items-center justify-center rounded-[5px] text-[var(--text-tertiary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                              >
+                                <GripVertical className="h-3.5 w-3.5" strokeWidth={1.6} />
+                              </button>
+                              <span className="inline-flex h-5 min-w-[24px] shrink-0 items-center justify-center rounded-[5px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1 font-mono text-[10px] font-medium text-[var(--text-secondary)] num-tabular">
+                                #{idx + 1}
+                              </span>
+                              {node?.region && node.region !== "OTHER" && (
+                                <RegionFlag code={node.region} size="xs" />
+                              )}
+                              <span className="truncate font-medium text-[var(--text-primary)]">
+                                {node?.remark ?? mid}
+                              </span>
+                            </div>
+                            <div className="flex shrink-0 items-center gap-1">
+                              <span
+                                className="min-w-[42px] text-right font-mono text-[10.5px] font-medium num-tabular"
+                                style={{ color: delayColorVar(delay) }}
+                              >
+                                {formatLatency(delay)}
+                              </span>
+                              <button
+                                type="button"
+                                disabled={idx === 0}
+                                onClick={() =>
+                                  setGroupMembersDraft((prev) => reorderList(prev, idx, 0))
+                                }
+                                title={dict.routing.groupPinTop}
+                                className="ui-btn-ghost h-6 w-6 p-0 disabled:opacity-30"
+                              >
+                                <ArrowUpToLine className="h-3 w-3" strokeWidth={1.6} />
+                              </button>
+                              <button
+                                type="button"
+                                disabled={idx === 0}
+                                onClick={() =>
+                                  setGroupMembersDraft((prev) => reorderList(prev, idx, idx - 1))
+                                }
+                                title={dict.routing.regressionMoveUp}
+                                className="ui-btn-ghost h-6 w-6 p-0 disabled:opacity-30"
+                              >
+                                <ArrowUp className="h-3 w-3" strokeWidth={1.6} />
+                              </button>
+                              <button
+                                type="button"
+                                disabled={idx === groupMembersDraft.length - 1}
+                                onClick={() =>
+                                  setGroupMembersDraft((prev) => reorderList(prev, idx, idx + 1))
+                                }
+                                title={dict.routing.regressionMoveDown}
+                                className="ui-btn-ghost h-6 w-6 p-0 disabled:opacity-30"
+                              >
+                                <ArrowDown className="h-3 w-3" strokeWidth={1.6} />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setGroupMembersDraft((prev) => prev.filter((x) => x !== mid))
+                                }
+                                className="ui-btn-danger-ghost h-6 w-6 p-0"
+                              >
+                                <X className="h-3 w-3" strokeWidth={1.6} />
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+
+                {/* Right: Searchable Node Picker */}
+                <div className="flex min-h-[200px] flex-col gap-1.5 md:min-h-0">
+                  <div className="flex shrink-0 items-center justify-between">
+                    <label className="font-medium text-[var(--text-primary)]">
+                      {dict.gateway.fieldMembers} ({filteredModalNodes.length}/{nodes.length})
+                    </label>
+                  </div>
+                  <div className="relative shrink-0">
+                    <Search
+                      className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-[var(--text-tertiary)]"
+                      strokeWidth={1.6}
+                    />
+                    <input
+                      type="text"
+                      value={groupMemberQuery}
+                      onChange={(e) => setGroupMemberQuery(e.target.value)}
+                      placeholder={dict.gateway.fieldMembersSearchPh}
+                      className="ui-input h-8 w-full pr-7 pl-8 text-[11.5px]"
+                    />
+                    {groupMemberQuery && (
+                      <button
+                        type="button"
+                        onClick={() => setGroupMemberQuery("")}
+                        aria-label={dict.nodes.assignClearAll}
+                        className="absolute top-1/2 right-1.5 flex h-5 w-5 -translate-y-1/2 items-center justify-center rounded-[5px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] cursor-pointer"
+                      >
+                        <X className="h-3 w-3" strokeWidth={1.7} />
+                      </button>
+                    )}
+                  </div>
+                  <div className="min-h-0 flex-1 divide-y divide-[var(--border-hairline)] overflow-y-auto overscroll-contain rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-subtle)] [scrollbar-gutter:stable]">
+                    {filteredModalNodes.map((n) => {
+                      const rankIdx = groupMembersDraft.indexOf(n.id);
+                      const checked = rankIdx >= 0;
+                      return (
+                        <label
+                          key={n.id}
+                          className={`flex items-center justify-between gap-2 px-3 py-1.5 transition-colors cursor-pointer ${
+                            checked ? "bg-[var(--accent-soft)]" : "hover:bg-[var(--bg-hover)]"
+                          }`}
+                        >
+                          <span className="flex min-w-0 items-center gap-2">
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={() =>
+                                setGroupMembersDraft((prev) =>
+                                  prev.includes(n.id)
+                                    ? prev.filter((x) => x !== n.id)
+                                    : [...prev, n.id],
+                                )
+                              }
+                              className="h-3.5 w-3.5 shrink-0 accent-[var(--accent-focus)]"
+                            />
+                            {n.region && n.region !== "OTHER" && (
+                              <RegionFlag code={n.region} size="xs" />
+                            )}
+                            <span className="truncate text-[12px] text-[var(--text-primary)]">
+                              {n.remark}
+                            </span>
+                            {checked && (
+                              <span className="shrink-0 rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1 font-mono text-[10px] font-medium text-[var(--accent-focus)] num-tabular">
+                                #{rankIdx + 1}
+                              </span>
+                            )}
                           </span>
-                        </span>
-                        <span className="shrink-0 font-mono text-[10.5px] text-[var(--text-secondary)]">
-                          {PROTO_BADGES[n.protocol]}
-                          {n.realDelayMs != null && n.realDelayMs > 0
-                            ? ` \u00b7 ${n.realDelayMs}ms`
-                            : ""}
-                        </span>
-                      </label>
-                    );
-                  })}
+                          <span className="flex shrink-0 items-center gap-1.5 font-mono text-[10.5px] num-tabular">
+                            <span className="text-[var(--text-secondary)]">
+                              {PROTO_BADGES[n.protocol]}
+                            </span>
+                            <span
+                              className="min-w-[42px] text-right font-medium"
+                              style={{ color: delayColorVar(n.realDelayMs) }}
+                            >
+                              {formatLatency(n.realDelayMs)}
+                            </span>
+                          </span>
+                        </label>
+                      );
+                    })}
+                  </div>
                 </div>
               </div>
             </div>
 
-            <div className="flex items-center justify-end gap-2 border-t border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-4 py-2.5">
+            <div className="flex shrink-0 items-center justify-end gap-2 border-t border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-4 py-2.5">
               <button
                 type="button"
                 onClick={() => setGroupModalOpen(false)}

@@ -1,5 +1,15 @@
 import { useEffect, useMemo, useState } from "react";
-import { Check, Globe, Layers, Network, Search, Shield, Waypoints } from "lucide-react";
+import {
+  AppWindow,
+  Check,
+  Globe,
+  Layers,
+  Network,
+  Search,
+  Shield,
+  Waypoints,
+  X,
+} from "lucide-react";
 import { DraggableDialog } from "../../components/DraggableDialog";
 import { NodeLabel } from "../../components/RegionFlag";
 import type { Dict } from "../../i18n";
@@ -12,7 +22,12 @@ import type {
   ProxyChain,
   SimpleRoutingRule,
 } from "../../types";
-import { PROTO_BADGES, resolveTargetExit } from "../../utils/nodes";
+import {
+  delayColorVar,
+  formatLatency,
+  PROTO_BADGES,
+  resolveTargetExit,
+} from "../../utils/nodes";
 
 interface NodeRoutingAssignModalProps {
   open: boolean;
@@ -280,6 +295,10 @@ export function NodeRoutingAssignModal({
 
   if (!target) return null;
 
+  const hasSecondaryPane = appRules.length > 0 || extraPorts.length > 0;
+  const targetDelayMs =
+    target.kind === "chain" ? target.chain.realDelayMs ?? null : target.node.realDelayMs ?? null;
+
   return (
     <DraggableDialog
       open={open}
@@ -289,7 +308,13 @@ export function NodeRoutingAssignModal({
       closeLabel={dict.nodes.cancel}
       dragHandleLabel={dict.nodes.dragWindowHint}
       resetPositionLabel={dict.nodes.resetWindowPos}
-      widthClass="w-[min(580px,calc(100vw-24px))]"
+      widthClass={
+        hasSecondaryPane
+          ? "w-[min(860px,calc(100vw-32px))]"
+          : "w-[min(620px,calc(100vw-32px))]"
+      }
+      heightClass="h-[min(86dvh,780px)]"
+      bodyClassName="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto md:overflow-hidden p-4"
       footer={
         <>
           <span className="font-mono text-[11.5px] text-[var(--text-secondary)] num-tabular">
@@ -314,9 +339,10 @@ export function NodeRoutingAssignModal({
         </>
       }
     >
-      <div className="space-y-4 p-4">
+      {/* Top fixed context & filter bar */}
+      <div className="shrink-0 space-y-2.5">
         {/* Target Banner */}
-        <div className="flex items-center justify-between gap-3 rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-3 py-2.5">
+        <div className="flex items-center justify-between gap-3 rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-3 py-2">
           <div className="flex min-w-0 items-center gap-2">
             {target.kind === "chain" ? (
               <>
@@ -337,92 +363,113 @@ export function NodeRoutingAssignModal({
               />
             )}
           </div>
-          <span className="shrink-0 rounded-[6px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 py-0.5 font-mono text-[11px] font-medium text-[var(--text-secondary)]">
-            {target.kind === "chain"
-              ? `${target.chain.hops.length}H`
-              : PROTO_BADGES[target.node.protocol]}
-          </span>
-        </div>
-
-        {/* Global Exits */}
-        <div className="space-y-1.5">
-          <div className="text-[11.5px] font-medium text-[var(--text-secondary)]">
-            {dict.nodes.assignSectionGlobal}
-          </div>
-          <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-            <label
-              className={`flex items-center justify-between gap-2 rounded-[10px] border px-3 py-2 text-[12px] transition-colors cursor-pointer ${
-                assignMain
-                  ? "border-[var(--accent-focus)] bg-[var(--accent-soft)]"
-                  : "border-[var(--border-hairline)] bg-[var(--bg-surface)] hover:bg-[var(--bg-hover)]"
-              }`}
-            >
-              <span className="flex min-w-0 items-center gap-2">
-                <input
-                  type="checkbox"
-                  checked={assignMain}
-                  disabled={initialState.isMain}
-                  onChange={(e) => setAssignMain(e.target.checked)}
-                  className="h-3.5 w-3.5 shrink-0 accent-[var(--accent-primary)]"
-                />
-                <Shield className="h-3.5 w-3.5 shrink-0 text-[var(--accent-focus)]" strokeWidth={1.6} />
-                <span className="truncate font-medium text-[var(--text-primary)]">
-                  {dict.nodes.assignMainExit}
-                </span>
+          <div className="flex shrink-0 items-center gap-2">
+            {targetDelayMs != null && (
+              <span
+                className="font-mono text-[11.5px] font-medium num-tabular"
+                style={{ color: delayColorVar(targetDelayMs) }}
+              >
+                {formatLatency(targetDelayMs)}
               </span>
-              {initialState.isMain && (
-                <span className="shrink-0 text-[11px] text-[var(--text-secondary)]">
-                  {dict.nodes.actActive}
-                </span>
-              )}
-            </label>
-
-            <label
-              className={`flex items-center justify-between gap-2 rounded-[10px] border px-3 py-2 text-[12px] transition-colors cursor-pointer ${
-                assignDns
-                  ? "border-[var(--accent-focus)] bg-[var(--accent-soft)]"
-                  : "border-[var(--border-hairline)] bg-[var(--bg-surface)] hover:bg-[var(--bg-hover)]"
-              }`}
-            >
-              <span className="flex min-w-0 items-center gap-2">
-                <input
-                  type="checkbox"
-                  checked={assignDns}
-                  onChange={(e) => setAssignDns(e.target.checked)}
-                  className="h-3.5 w-3.5 shrink-0 accent-[var(--accent-primary)]"
-                />
-                <Globe className="h-3.5 w-3.5 shrink-0 text-[var(--text-secondary)]" strokeWidth={1.6} />
-                <span className="truncate font-medium text-[var(--text-primary)]">
-                  {dict.nodes.assignDnsDetour}
-                </span>
-              </span>
-            </label>
+            )}
+            <span className="rounded-[6px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 py-0.5 font-mono text-[11px] font-medium text-[var(--text-secondary)]">
+              {target.kind === "chain"
+                ? `${target.chain.hops.length}H`
+                : PROTO_BADGES[target.node.protocol]}
+            </span>
           </div>
         </div>
 
-        {/* Search filter for rules / apps / ports */}
-        <div className="relative">
-          <Search
-            className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-[var(--text-tertiary)]"
-            strokeWidth={1.5}
-          />
-          <input
-            type="text"
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-            placeholder={dict.nodes.assignSearchPh}
-            className="ui-input h-8 w-full pr-3 pl-8 text-[12px]"
-          />
-        </div>
+        {/* Global Exits + Search Row */}
+        <div className="grid grid-cols-1 gap-2 md:grid-cols-12">
+          <label
+            className={`flex items-center justify-between gap-2 rounded-[10px] border px-3 py-1.5 text-[12px] transition-colors cursor-pointer md:col-span-3 ${
+              assignMain
+                ? "border-[var(--accent-focus)] bg-[var(--accent-soft)]"
+                : "border-[var(--border-hairline)] bg-[var(--bg-surface)] hover:bg-[var(--bg-hover)]"
+            }`}
+          >
+            <span className="flex min-w-0 items-center gap-2">
+              <input
+                type="checkbox"
+                checked={assignMain}
+                disabled={initialState.isMain}
+                onChange={(e) => setAssignMain(e.target.checked)}
+                className="h-3.5 w-3.5 shrink-0 accent-[var(--accent-primary)]"
+              />
+              <Shield className="h-3.5 w-3.5 shrink-0 text-[var(--accent-focus)]" strokeWidth={1.6} />
+              <span className="truncate font-medium text-[var(--text-primary)]">
+                {dict.nodes.assignMainExit}
+              </span>
+            </span>
+            {initialState.isMain && (
+              <span className="shrink-0 text-[10.5px] text-[var(--text-secondary)]">
+                {dict.nodes.actActive}
+              </span>
+            )}
+          </label>
 
+          <label
+            className={`flex items-center justify-between gap-2 rounded-[10px] border px-3 py-1.5 text-[12px] transition-colors cursor-pointer md:col-span-4 ${
+              assignDns
+                ? "border-[var(--accent-focus)] bg-[var(--accent-soft)]"
+                : "border-[var(--border-hairline)] bg-[var(--bg-surface)] hover:bg-[var(--bg-hover)]"
+            }`}
+          >
+            <span className="flex min-w-0 items-center gap-2">
+              <input
+                type="checkbox"
+                checked={assignDns}
+                onChange={(e) => setAssignDns(e.target.checked)}
+                className="h-3.5 w-3.5 shrink-0 accent-[var(--accent-primary)]"
+              />
+              <Globe className="h-3.5 w-3.5 shrink-0 text-[var(--text-secondary)]" strokeWidth={1.6} />
+              <span className="truncate font-medium text-[var(--text-primary)]">
+                {dict.nodes.assignDnsDetour}
+              </span>
+            </span>
+          </label>
+
+          <div className="relative md:col-span-5">
+            <Search
+              className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-[var(--text-tertiary)]"
+              strokeWidth={1.5}
+            />
+            <input
+              type="text"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder={dict.nodes.assignSearchPh}
+              className="ui-input h-8.5 w-full pr-7 pl-8 text-[12px]"
+            />
+            {search && (
+              <button
+                type="button"
+                onClick={() => setSearch("")}
+                aria-label={dict.nodes.assignClearAll}
+                className="absolute top-1/2 right-1.5 flex h-5 w-5 -translate-y-1/2 items-center justify-center rounded-[5px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] cursor-pointer"
+              >
+                <X className="h-3 w-3" strokeWidth={1.7} />
+              </button>
+            )}
+          </div>
+        </div>
+      </div>
+
+      {/* Main Full-Height Checklists Grid */}
+      <div
+        className={`grid min-h-0 flex-1 grid-cols-1 gap-3 ${
+          hasSecondaryPane ? "md:grid-cols-2" : ""
+        }`}
+      >
         {/* Routing Rules Checklist */}
-        <div className="space-y-1.5">
-          <div className="flex items-center justify-between gap-2">
-            <span className="flex items-center gap-1.5 text-[11.5px] font-medium text-[var(--text-secondary)]">
+        <div className="flex min-h-[220px] flex-col gap-1.5 md:min-h-0">
+          <div className="flex shrink-0 items-center justify-between gap-2">
+            <span className="flex items-center gap-1.5 text-[11.5px] font-medium text-[var(--text-secondary)] num-tabular">
               <Layers className="h-3.5 w-3.5" strokeWidth={1.5} />
               {dict.nodes.assignSectionRules} ({selectedRuleIds.size}/{rules.length})
             </span>
-            <div className="flex items-center gap-1.5">
+            <div className="flex items-center gap-2">
               <button
                 type="button"
                 onClick={() =>
@@ -450,9 +497,9 @@ export function NodeRoutingAssignModal({
             </div>
           </div>
 
-          <div className="max-h-52 divide-y divide-[var(--border-hairline)] overflow-y-auto rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-surface)]">
+          <div className="min-h-0 flex-1 divide-y divide-[var(--border-hairline)] overflow-y-auto overscroll-contain rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] [scrollbar-gutter:stable]">
             {filteredRules.length === 0 ? (
-              <div className="px-3 py-4 text-center text-[12px] text-[var(--text-secondary)]">
+              <div className="px-3 py-8 text-center text-[12px] text-[var(--text-secondary)]">
                 {dict.nodes.noMatchTitle}
               </div>
             ) : (
@@ -475,7 +522,10 @@ export function NodeRoutingAssignModal({
                       />
                       <div className="min-w-0">
                         <div className="flex items-center gap-1.5">
-                          <span className="truncate font-medium text-[var(--text-primary)]">
+                          <span
+                            className="truncate font-medium text-[var(--text-primary)]"
+                            title={title}
+                          >
                             {title}
                           </span>
                           {!r.enabled && (
@@ -484,12 +534,18 @@ export function NodeRoutingAssignModal({
                             </span>
                           )}
                         </div>
-                        <div className="truncate font-mono text-[11px] text-[var(--text-secondary)]">
+                        <div
+                          className="truncate font-mono text-[11px] text-[var(--text-secondary)]"
+                          title={r.ruleSet ?? r.description}
+                        >
                           {r.ruleSet ?? r.description}
                         </div>
                       </div>
                     </div>
-                    <span className="max-w-[140px] shrink-0 truncate rounded-[6px] border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-1.5 py-0.5 text-[11px] text-[var(--text-secondary)]">
+                    <span
+                      className="max-w-[132px] shrink-0 truncate rounded-[6px] border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-1.5 py-0.5 text-[11px] text-[var(--text-secondary)]"
+                      title={formatCurrentTarget(r.target)}
+                    >
                       {formatCurrentTarget(r.target)}
                     </span>
                   </label>
@@ -499,84 +555,141 @@ export function NodeRoutingAssignModal({
           </div>
         </div>
 
-        {/* App Proxy Rules Checklist */}
-        {appRules.length > 0 && (
-          <div className="space-y-1.5">
-            <div className="text-[11.5px] font-medium text-[var(--text-secondary)]">
-              {dict.nodes.assignSectionApps} ({selectedAppIds.size}/{appRules.length})
-            </div>
-            <div className="max-h-40 divide-y divide-[var(--border-hairline)] overflow-y-auto rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-surface)]">
-              {filteredAppRules.map((a) => {
-                const checked = selectedAppIds.has(a.id);
-                return (
-                  <label
-                    key={a.id}
-                    className={`flex items-center justify-between gap-2.5 px-3 py-2 text-[12px] transition-colors cursor-pointer ${
-                      checked ? "bg-[var(--accent-soft)]" : "hover:bg-[var(--bg-hover)]"
-                    }`}
-                  >
-                    <div className="flex min-w-0 items-center gap-2.5">
-                      <input
-                        type="checkbox"
-                        checked={checked}
-                        onChange={() => toggleInSet(setSelectedAppIds, a.id)}
-                        className="h-3.5 w-3.5 shrink-0 accent-[var(--accent-primary)]"
-                      />
-                      <div className="min-w-0">
-                        <div className="truncate font-medium text-[var(--text-primary)]">
-                          {a.name}
-                        </div>
-                        <div className="truncate font-mono text-[11px] text-[var(--text-secondary)]">
-                          {a.processNames.slice(0, 3).join(", ")}
-                        </div>
-                      </div>
+        {/* Right Pane: App Proxy Rules + Dedicated Inbound Ports */}
+        {hasSecondaryPane && (
+          <div className="flex min-h-0 flex-col gap-3">
+            {appRules.length > 0 && (
+              <div className="flex min-h-[200px] flex-1 flex-col gap-1.5 md:min-h-0">
+                <div className="flex shrink-0 items-center justify-between gap-2">
+                  <span className="flex items-center gap-1.5 text-[11.5px] font-medium text-[var(--text-secondary)] num-tabular">
+                    <AppWindow className="h-3.5 w-3.5" strokeWidth={1.5} />
+                    {dict.nodes.assignSectionApps} ({selectedAppIds.size}/{appRules.length})
+                  </span>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setSelectedAppIds(
+                          new Set(filteredAppRules.map((a) => a.id)),
+                        )
+                      }
+                      className="text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] underline cursor-pointer"
+                    >
+                      {dict.nodes.assignSelectAllApps}
+                    </button>
+                    {selectedAppIds.size > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setSelectedAppIds(new Set())}
+                        className="text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] underline cursor-pointer"
+                      >
+                        {dict.nodes.assignClearAll}
+                      </button>
+                    )}
+                  </div>
+                </div>
+                <div className="min-h-0 flex-1 divide-y divide-[var(--border-hairline)] overflow-y-auto overscroll-contain rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] [scrollbar-gutter:stable]">
+                  {filteredAppRules.length === 0 ? (
+                    <div className="px-3 py-8 text-center text-[12px] text-[var(--text-secondary)]">
+                      {dict.nodes.noMatchTitle}
                     </div>
-                    <span className="max-w-[140px] shrink-0 truncate rounded-[6px] border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-1.5 py-0.5 text-[11px] text-[var(--text-secondary)]">
-                      {formatCurrentTarget(a.target)}
-                    </span>
-                  </label>
-                );
-              })}
-            </div>
-          </div>
-        )}
+                  ) : (
+                    filteredAppRules.map((a) => {
+                      const checked = selectedAppIds.has(a.id);
+                      const procSummary = a.processNames.slice(0, 3).join(", ");
+                      return (
+                        <label
+                          key={a.id}
+                          className={`flex items-center justify-between gap-2.5 px-3 py-2 text-[12px] transition-colors cursor-pointer ${
+                            checked ? "bg-[var(--accent-soft)]" : "hover:bg-[var(--bg-hover)]"
+                          }`}
+                        >
+                          <div className="flex min-w-0 items-center gap-2.5">
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={() => toggleInSet(setSelectedAppIds, a.id)}
+                              className="h-3.5 w-3.5 shrink-0 accent-[var(--accent-primary)]"
+                            />
+                            <div className="min-w-0">
+                              <div
+                                className="truncate font-medium text-[var(--text-primary)]"
+                                title={a.name}
+                              >
+                                {a.name}
+                              </div>
+                              <div
+                                className="truncate font-mono text-[11px] text-[var(--text-secondary)]"
+                                title={a.processNames.join(", ")}
+                              >
+                                {procSummary}
+                              </div>
+                            </div>
+                          </div>
+                          <span
+                            className="max-w-[132px] shrink-0 truncate rounded-[6px] border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-1.5 py-0.5 text-[11px] text-[var(--text-secondary)]"
+                            title={formatCurrentTarget(a.target)}
+                          >
+                            {formatCurrentTarget(a.target)}
+                          </span>
+                        </label>
+                      );
+                    })
+                  )}
+                </div>
+              </div>
+            )}
 
-        {/* Dedicated Inbound Ports Checklist */}
-        {extraPorts.length > 0 && (
-          <div className="space-y-1.5">
-            <div className="flex items-center gap-1.5 text-[11.5px] font-medium text-[var(--text-secondary)]">
-              <Network className="h-3.5 w-3.5" strokeWidth={1.5} />
-              {dict.nodes.assignSectionPorts} ({selectedPortIds.size}/{extraPorts.length})
-            </div>
-            <div className="max-h-32 divide-y divide-[var(--border-hairline)] overflow-y-auto rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-surface)]">
-              {filteredPorts.map((p) => {
-                const checked = selectedPortIds.has(p.id);
-                return (
-                  <label
-                    key={p.id}
-                    className={`flex items-center justify-between gap-2.5 px-3 py-2 text-[12px] transition-colors cursor-pointer ${
-                      checked ? "bg-[var(--accent-soft)]" : "hover:bg-[var(--bg-hover)]"
-                    }`}
-                  >
-                    <div className="flex min-w-0 items-center gap-2.5">
-                      <input
-                        type="checkbox"
-                        checked={checked}
-                        onChange={() => toggleInSet(setSelectedPortIds, p.id)}
-                        className="h-3.5 w-3.5 shrink-0 accent-[var(--accent-primary)]"
-                      />
-                      <span className="font-mono font-medium text-[var(--text-primary)] num-tabular">
-                        :{p.port}
-                      </span>
-                      <span className="truncate text-[var(--text-secondary)]">{p.note}</span>
+            {extraPorts.length > 0 && (
+              <div
+                className={`flex min-h-0 flex-col gap-1.5 ${
+                  appRules.length > 0 ? "max-h-[40%] shrink-0" : "flex-1"
+                }`}
+              >
+                <div className="flex shrink-0 items-center gap-1.5 text-[11.5px] font-medium text-[var(--text-secondary)] num-tabular">
+                  <Network className="h-3.5 w-3.5" strokeWidth={1.5} />
+                  {dict.nodes.assignSectionPorts} ({selectedPortIds.size}/{extraPorts.length})
+                </div>
+                <div className="min-h-0 flex-1 divide-y divide-[var(--border-hairline)] overflow-y-auto overscroll-contain rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] [scrollbar-gutter:stable]">
+                  {filteredPorts.length === 0 ? (
+                    <div className="px-3 py-6 text-center text-[12px] text-[var(--text-secondary)]">
+                      {dict.nodes.noMatchTitle}
                     </div>
-                    <span className="max-w-[140px] shrink-0 truncate rounded-[6px] border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-1.5 py-0.5 text-[11px] text-[var(--text-secondary)]">
-                      {formatCurrentTarget(p.target)}
-                    </span>
-                  </label>
-                );
-              })}
-            </div>
+                  ) : (
+                    filteredPorts.map((p) => {
+                      const checked = selectedPortIds.has(p.id);
+                      return (
+                        <label
+                          key={p.id}
+                          className={`flex items-center justify-between gap-2.5 px-3 py-2 text-[12px] transition-colors cursor-pointer ${
+                            checked ? "bg-[var(--accent-soft)]" : "hover:bg-[var(--bg-hover)]"
+                          }`}
+                        >
+                          <div className="flex min-w-0 items-center gap-2.5">
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={() => toggleInSet(setSelectedPortIds, p.id)}
+                              className="h-3.5 w-3.5 shrink-0 accent-[var(--accent-primary)]"
+                            />
+                            <span className="font-mono font-medium text-[var(--text-primary)] num-tabular">
+                              :{p.port}
+                            </span>
+                            <span className="truncate text-[var(--text-secondary)]">{p.note}</span>
+                          </div>
+                          <span
+                            className="max-w-[132px] shrink-0 truncate rounded-[6px] border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-1.5 py-0.5 text-[11px] text-[var(--text-secondary)]"
+                            title={formatCurrentTarget(p.target)}
+                          >
+                            {formatCurrentTarget(p.target)}
+                          </span>
+                        </label>
+                      );
+                    })
+                  )}
+                </div>
+              </div>
+            )}
           </div>
         )}
       </div>
