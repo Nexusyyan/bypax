@@ -1202,7 +1202,9 @@ mod tests {
     where
         F: Fn(&ParsedPacketHeader, &PacketMeta) -> bool,
     {
-        for _ in 0..80 {
+        // Allow up to 5s because Windows loopback TCP connect to a closed port
+        // can take ~2s of SYN retries before returning WSAECONNREFUSED.
+        for _ in 0..250 {
             for (hdr, meta) in capture.drain_packets() {
                 if predicate(&hdr, &meta) {
                     return Some((hdr, meta));

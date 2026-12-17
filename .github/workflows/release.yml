@@ -428,11 +428,12 @@ jobs:
           cp LICENSE THIRD_PARTY_NOTICES.md "$APP_DST/Contents/Resources/"
 
           # Verify ThinLTO Mach-O export-trie stripping left only `_main` exported
+          # (Xcode 16 on macos-15 also prints the standard `__mh_execute_header` anchor).
           for bin_path in \
             "$APP_DST/Contents/MacOS/bypax" \
             "$APP_DST/Contents/MacOS/bypax-cli" \
             "$APP_DST/Contents/MacOS/bypax-service"; do
-            EXPORTS="$(dyld_info -exports "$bin_path" | awk '/0x[0-9A-Fa-f]+/ {print $2}')"
+            EXPORTS="$(dyld_info -exports "$bin_path" | awk '/0x[0-9A-Fa-f]+/ && $2 != "__mh_execute_header" {print $2}')"
             if [ "$EXPORTS" != "_main" ]; then
               echo "Unexpected Mach-O exports in $bin_path:" >&2
               printf '%s\n' "$EXPORTS" | head -n 20 >&2
