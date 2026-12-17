@@ -2288,8 +2288,68 @@ export default function App() {
 
   const handleProbeGroupNow = async (groupId: string) => {
     try {
-      const nextStates = await api.probeGroupNow(groupId);
-      setGroupStates(nextStates);
+      let liveActive = false;
+      if (coreInfo.running) {
+        const nextStates = await api.probeGroupNow(groupId);
+        setGroupStates(nextStates);
+        const targetState = nextStates.find((s) => s.groupId === groupId);
+        liveActive = Boolean(targetState?.activeMember);
+      }
+
+      // When the core is stopped or the group is currently tree-shaken (standby / unreferenced),
+      // probe its member nodes and chains via the isolated real-delay tester so users can still
+      // inspect fresh per-member latencies directly on the policy group card.
+      if (!liveActive) {
+        const grp = groups.find((g) => g.id === groupId);
+        if (grp && grp.members.length > 0) {
+          const nodeIds: string[] = [];
+          const chainIds: string[] = [];
+          for (const raw of grp.members) {
+            const clean = raw.trim().startsWith("node:")
+              ? raw.trim().slice("node:".length)
+              : raw.trim();
+            if (clean.startsWith("chain:")) {
+              const cid = clean.slice("chain:".length);
+              if (cid && !chainIds.includes(cid)) chainIds.push(cid);
+            } else if (clean && !clean.startsWith("group:") && !nodeIds.includes(clean)) {
+              nodeIds.push(clean);
+            }
+          }
+
+          if (nodeIds.length > 0) {
+            const results = await api.runBatchRealDelay(nodeIds);
+            const byId = new Map(results.map((r) => [r.nodeId, r]));
+            if (byId.size > 0) {
+              setNodes((prev) =>
+                prev.map((n) => {
+                  const hit = byId.get(n.id);
+                  if (!hit) return n;
+                  return {
+                    ...n,
+                    realDelayMs: hit.delayMs ?? -1,
+                    exitIp: hit.exitIp !== undefined ? hit.exitIp : n.exitIp,
+                  };
+                }),
+              );
+            }
+          }
+
+          for (const cid of chainIds) {
+            const res = await api.testProxyChainDelay(cid);
+            setChains((prev) =>
+              prev.map((c) =>
+                c.id === cid
+                  ? {
+                      ...c,
+                      realDelayMs: res.delayMs ?? -1,
+                      exitIp: res.exitIp !== undefined ? res.exitIp : c.exitIp,
+                    }
+                  : c,
+              ),
+            );
+          }
+        }
+      }
       pushToast(dict.toast.groupProbed);
     } catch (err) {
       pushToast(String(err), "err");

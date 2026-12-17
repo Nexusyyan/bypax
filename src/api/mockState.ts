@@ -2048,6 +2048,10 @@ function ensureInit(): void {
           delayMs: 42,
           failedOver: false,
           unhealthyMembers: [],
+          memberDelays: {
+            "n-hk-01": 42,
+            "n-hk-01-wss": 56,
+          },
           lastCheckedAt: NOW_SEC - 12,
         },
       ];
@@ -2645,6 +2649,7 @@ export const mockBackend = {
       groupStates: store.liveGroupStates.map((s) => ({
         ...s,
         unhealthyMembers: s.unhealthyMembers ? [...s.unhealthyMembers] : [],
+        memberDelays: s.memberDelays ? { ...s.memberDelays } : undefined,
       })),
       subscriptions: store.subscriptions.map((s) => ({ ...s })),
       subscriptionUndos: Object.entries(store.subscriptionUndos).map(([subId, snap]) => ({
@@ -2770,6 +2775,13 @@ export const mockBackend = {
         const n = store.nodes.find((x) => x.id === m);
         return n && n.realDelayMs != null && n.realDelayMs < 0;
       });
+      const memberDelays: Record<string, number> = {};
+      for (const m of grp.members) {
+        const n = store.nodes.find((x) => x.id === m);
+        if (n && n.realDelayMs != null && n.realDelayMs > 0) {
+          memberDelays[m] = n.realDelayMs;
+        }
+      }
       const existing = store.liveGroupStates.find((s) => s.groupId === groupId);
       const next: LiveGroupStatus = {
         groupId,
@@ -2779,6 +2791,7 @@ export const mockBackend = {
         delayMs,
         failedOver: grp.kind === "fallback" && chosen !== grp.members[0],
         unhealthyMembers: unhealthy,
+        memberDelays,
         lastCheckedAt: Math.floor(Date.now() / 1000),
       };
       if (existing) Object.assign(existing, next);
@@ -2787,6 +2800,7 @@ export const mockBackend = {
     return store.liveGroupStates.map((s) => ({
       ...s,
       unhealthyMembers: s.unhealthyMembers ? [...s.unhealthyMembers] : [],
+      memberDelays: s.memberDelays ? { ...s.memberDelays } : undefined,
     }));
   },
 
@@ -4394,6 +4408,7 @@ export const mockBackend = {
       groupStates: store.liveGroupStates.map((s) => ({
         ...s,
         unhealthyMembers: s.unhealthyMembers ? [...s.unhealthyMembers] : [],
+        memberDelays: s.memberDelays ? { ...s.memberDelays } : undefined,
       })),
     };
   },

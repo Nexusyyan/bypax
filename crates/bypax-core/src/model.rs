@@ -398,6 +398,8 @@ pub struct LiveGroupStatus {
     pub failed_over: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unhealthy_members: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub member_delays: BTreeMap<String, i32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_checked_at: Option<i64>,
 }

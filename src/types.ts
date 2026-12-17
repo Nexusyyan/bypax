@@ -892,6 +892,7 @@ export interface LiveGroupStatus {
   delayMs?: number | null;
   failedOver?: boolean;
   unhealthyMembers?: string[];
+  memberDelays?: Record<string, number>;
   lastCheckedAt?: number | null;
 }
 

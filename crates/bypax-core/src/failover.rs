@@ -4,8 +4,9 @@ use crate::compiler::{
 use crate::control::ControlClient;
 use crate::model::{GroupProbeInbound, LiveGroupStatus, OutboundGroup, OutboundGroupKind};
 use crate::tester::measure_socks_http_rtt;
+use futures::future::join_all;
 use serde_json::{Map, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -277,6 +278,18 @@ async fn probe_member_with_retry(
     None
 }
 
+fn extract_clash_proxy_delay(proxies_map: &Map<String, Value>, tag: &str) -> Option<i32> {
+    proxies_map
+        .get(tag)
+        .and_then(|p| p.get("history"))
+        .and_then(|h| h.as_array())
+        .and_then(|arr| arr.last())
+        .and_then(|item| item.get("delay"))
+        .and_then(|d| d.as_i64())
+        .filter(|&d| d > 0)
+        .map(|d| d as i32)
+}
+
 fn resolve_test_url<'a>(group: &'a OutboundGroup, default_url: &'a str) -> &'a str {
     group
         .urltest_url
@@ -485,7 +498,7 @@ impl FallbackWatchdog {
         let probe_ep = self.current_probe_endpoint();
 
         if group.kind != OutboundGroupKind::Fallback || ordered_member_tags(group).len() <= 1 {
-            self.probe_active_member_only(
+            self.probe_all_members_only(
                 client,
                 probe_ep.as_ref(),
                 group,
@@ -514,6 +527,56 @@ impl FallbackWatchdog {
             true,
         )
         .await
+    }
+
+    async fn probe_all_members_only(
+        &self,
+        client: &ControlClient,
+        probe_ep: Option<&GroupProbeInbound>,
+        group: &OutboundGroup,
+        default_url: &str,
+        strip_handshake: bool,
+        proxies_map: &Map<String, Value>,
+    ) {
+        let base_tag = group_outbound_tag(&group.id);
+        if !proxies_map.contains_key(&base_tag) {
+            return;
+        }
+        let members = ordered_member_tags(group);
+        if members.is_empty() {
+            return;
+        }
+
+        let test_url = resolve_test_url(group, default_url);
+        let results = join_all(members.iter().map(|tag| async move {
+            let delay = probe_member_with_retry(
+                client,
+                probe_ep,
+                tag,
+                test_url,
+                strip_handshake,
+                false,
+            )
+            .await;
+            (tag.clone(), delay)
+        }))
+        .await;
+
+        if let Ok(mut guard) = self.states.lock() {
+            let st = guard.entry(group.id.clone()).or_default();
+            st.last_tick = Some(Instant::now());
+            st.last_checked_at = Some(unix_now_secs());
+            let mut unhealthy = Vec::new();
+            for (tag, delay) in results {
+                if let Some(ms) = delay {
+                    st.member_delays.insert(tag, ms);
+                } else {
+                    st.member_delays.remove(&tag);
+                    unhealthy.push(tag);
+                }
+            }
+            st.unhealthy_members = unhealthy;
+        }
     }
 
     async fn probe_active_member_only(
@@ -620,9 +683,33 @@ impl FallbackWatchdog {
         .await;
         probes.insert(cur_tag.clone(), cur_delay);
 
-        if cur_delay.is_none() {
-            // Active member failed: scan all other members in strict priority order until one succeeds
-            // (or all when force_immediate is true so UI gets full health visibility).
+        if force_immediate {
+            // Manual probe: concurrently check all remaining members so UI gets full health and
+            // latency visibility in a single round-trip rather than serial timeouts.
+            let remaining: Vec<String> = members
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| *i != cur_idx)
+                .map(|(_, tag)| tag.clone())
+                .collect();
+            let results = join_all(remaining.iter().map(|candidate| async move {
+                let delay = probe_member_with_retry(
+                    client,
+                    probe_ep,
+                    candidate,
+                    test_url,
+                    strip_handshake,
+                    false,
+                )
+                .await;
+                (candidate.clone(), delay)
+            }))
+            .await;
+            for (candidate, delay) in results {
+                probes.insert(candidate, delay);
+            }
+        } else if cur_delay.is_none() {
+            // Active member failed: scan all other members in strict priority order until one succeeds.
             for (i, candidate) in members.iter().enumerate() {
                 if i == cur_idx {
                     continue;
@@ -638,11 +725,11 @@ impl FallbackWatchdog {
                 .await;
                 let ok = delay.is_some();
                 probes.insert(candidate.clone(), delay);
-                if ok && !force_immediate {
+                if ok {
                     break;
                 }
             }
-        } else if cur_idx > 0 && (group.auto_failback || force_immediate) && !manual_pinned {
+        } else if cur_idx > 0 && group.auto_failback && !manual_pinned {
             // Active backup is healthy; check higher-priority members for recovery.
             for candidate in &members[..cur_idx] {
                 let delay = probe_member_with_retry(
@@ -656,26 +743,9 @@ impl FallbackWatchdog {
                 .await;
                 let ok = delay.is_some();
                 probes.insert(candidate.clone(), delay);
-                if ok && !force_immediate {
+                if ok {
                     break;
                 }
-            }
-        } else if force_immediate {
-            // Manual probe while on primary: probe remaining members so UI can show backup readiness.
-            for (i, candidate) in members.iter().enumerate() {
-                if i == cur_idx {
-                    continue;
-                }
-                let delay = probe_member_with_retry(
-                    client,
-                    probe_ep,
-                    candidate,
-                    test_url,
-                    strip_handshake,
-                    false,
-                )
-                .await;
-                probes.insert(candidate.clone(), delay);
             }
         }
 
@@ -766,6 +836,7 @@ impl FallbackWatchdog {
                     delay_ms: None,
                     failed_over: false,
                     unhealthy_members: Vec::new(),
+                    member_delays: BTreeMap::new(),
                     last_checked_at: None,
                 })
                 .collect();
@@ -808,20 +879,21 @@ impl FallbackWatchdog {
                     Some(cur) => cur,
                     None => tag.as_str(),
                 };
-                let clash_delay = proxies_map
-                    .get(lookup_tag)
-                    .and_then(|p| p.get("history"))
-                    .and_then(|h| h.as_array())
-                    .and_then(|arr| arr.last())
-                    .and_then(|item| item.get("delay"))
-                    .and_then(|d| d.as_i64())
-                    .filter(|&d| d > 0)
-                    .map(|d| d as i32);
+                let clash_delay = extract_clash_proxy_delay(&proxies_map, lookup_tag);
 
                 let watch = state_snapshot.get(&g.id);
                 let watched_delay = watch.and_then(|st| st.member_delays.get(lookup_tag).copied());
                 let delay_ms = watched_delay.or(clash_delay);
                 let members = ordered_member_tags(g);
+                let mut member_delays = BTreeMap::new();
+                for m in &members {
+                    let m_delay = watch
+                        .and_then(|st| st.member_delays.get(m).copied())
+                        .or_else(|| extract_clash_proxy_delay(&proxies_map, m));
+                    if let Some(ms) = m_delay {
+                        member_delays.insert(m.clone(), ms);
+                    }
+                }
                 let failed_over = g.kind == OutboundGroupKind::Fallback
                     && active_member.as_deref().is_some_and(|cur| {
                         members
@@ -839,6 +911,7 @@ impl FallbackWatchdog {
                     unhealthy_members: watch
                         .map(|st| st.unhealthy_members.clone())
                         .unwrap_or_default(),
+                    member_delays,
                     last_checked_at: watch.and_then(|st| st.last_checked_at),
                 }
             })
@@ -1036,5 +1109,45 @@ mod tests {
             assert!(st.last_tick.is_none());
             assert_eq!(st.manual_pin.as_deref(), Some("n-2"));
         }
+    }
+
+    #[tokio::test]
+    async fn query_live_group_states_exposes_watched_member_delays() {
+        let group = OutboundGroup {
+            id: "au-failover".to_string(),
+            name: "AU Failover".to_string(),
+            kind: OutboundGroupKind::Fallback,
+            members: vec!["n-tuic".to_string(), "n-hy2".to_string(), "n-vless".to_string()],
+            default_member: Some("n-tuic".to_string()),
+            machine_id: None,
+            lane: None,
+            region: Some("AU".to_string()),
+            urltest_url: None,
+            interval: Some("30s".to_string()),
+            tolerance: None,
+            auto_failback: true,
+            managed_by: None,
+        };
+        let watchdog = FallbackWatchdog::new();
+        {
+            let mut guard = watchdog.states.lock().expect("lock");
+            let st = guard.entry(group.id.clone()).or_default();
+            st.member_delays.insert("n-tuic".to_string(), 142);
+            st.member_delays.insert("n-vless".to_string(), 218);
+            st.unhealthy_members.push("n-hy2".to_string());
+        }
+
+        let states = watchdog
+            .query_live_group_states(None, std::slice::from_ref(&group), true)
+            .await;
+        assert_eq!(states.len(), 1);
+        assert_eq!(states[0].member_delays.get("n-tuic"), Some(&142));
+        assert_eq!(states[0].member_delays.get("n-vless"), Some(&218));
+        assert!(!states[0].member_delays.contains_key("n-hy2"));
+        assert_eq!(states[0].unhealthy_members, vec!["n-hy2".to_string()]);
+
+        let serialized = serde_json::to_value(&states[0]).expect("serialize");
+        assert_eq!(serialized["memberDelays"]["n-tuic"], 142);
+        assert_eq!(serialized["memberDelays"]["n-vless"], 218);
     }
 }
