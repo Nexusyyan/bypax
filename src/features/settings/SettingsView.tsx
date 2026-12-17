@@ -23,6 +23,7 @@ import {
 } from "lucide-react";
 import { api } from "../../api/client";
 import { BrandLogo } from "../../components/BrandLogo";
+import { ReleaseNotesView } from "../../components/ReleaseNotesView";
 import { RegionFlag } from "../../components/RegionFlag";
 import { SegmentedControl } from "../../components/SegmentedControl";
 import type { Dict } from "../../i18n";
@@ -1457,6 +1458,7 @@ export function SettingsView({
                     {appUpdateReport?.releaseNotes && (
                       <button
                         type="button"
+                        aria-expanded={showNotes}
                         onClick={() => setShowNotes((v) => !v)}
                         className="inline-flex shrink-0 items-center gap-1 text-[11.5px] font-medium text-[var(--text-primary)] cursor-pointer"
                       >
@@ -1524,9 +1526,16 @@ export function SettingsView({
               </div>
 
               {showNotes && appUpdateReport?.releaseNotes && (
-                <pre className="max-h-48 overflow-auto bg-[var(--bg-subtle)] px-4 py-3 font-mono text-[11.5px] whitespace-pre-wrap text-[var(--text-secondary)]">
-                  {appUpdateReport.releaseNotes}
-                </pre>
+                <ReleaseNotesView
+                  raw={appUpdateReport.releaseNotes}
+                  emptyFallback={dict.settings.releaseNotesEmpty}
+                  sectionLabels={{
+                    features: dict.settings.releaseNotesSectionFeatures,
+                    fixes: dict.settings.releaseNotesSectionFixes,
+                    improvements: dict.settings.releaseNotesSectionImprovements,
+                    "other changes": dict.settings.releaseNotesSectionOther,
+                  }}
+                />
               )}
             </div>
           );
