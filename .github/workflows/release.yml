@@ -306,16 +306,18 @@ jobs:
   build-macos:
     name: Build macOS DMG (${{ matrix.arch }})
     needs: prepare
-    runs-on: macos-latest
+    runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
       matrix:
         include:
           - arch: aarch64
+            runner: macos-15
             rust_target: aarch64-apple-darwin
             singbox_arch: darwin-arm64
             singbox_sha256: 0d8c7f5ed5d587b0f1a5e9772a708ec3bfa4ac4c9329604b01d8d9c2ba406838
           - arch: x86_64
+            runner: macos-latest
             rust_target: x86_64-apple-darwin
             singbox_arch: darwin-amd64
             singbox_sha256: eae86b9b033bba50b7c44ab719e4bfac0aca05efd28483390ed3aa510f32db25
