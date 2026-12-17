@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import {
   AlertCircle,
@@ -20,6 +20,7 @@ import {
   GripVertical,
   Layers,
   Link2,
+  ListChecks,
   Loader2,
   MoreHorizontal,
   Pencil,
@@ -327,6 +328,13 @@ export function NodesView({
   const [xrayBannerDismissed, setXrayBannerDismissed] = useState(false);
   const [batchSpeedMode, setBatchSpeedMode] = useState(false);
   const [selectedSpeedIds, setSelectedSpeedIds] = useState<string[]>([]);
+  const [testMenuOpen, setTestMenuOpen] = useState(false);
+  const testMenuTriggerId = useId();
+  const testMenuId = useId();
+  const testMenuContainerRef = useRef<HTMLDivElement | null>(null);
+  const testMenuTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const testMenuListRef = useRef<HTMLDivElement | null>(null);
+  const testMenuEnterOnOpenRef = useRef(false);
 
   // Resizable & auto-fit table column widths state
   const [colWidths, setColWidths] = useState<NodesColumnWidths>(readStoredColumnWidths);
@@ -878,6 +886,110 @@ export function NodesView({
     );
   }, []);
 
+  const closeTestMenu = useCallback((restoreFocus = false) => {
+    setTestMenuOpen(false);
+    if (restoreFocus) {
+      window.requestAnimationFrame(() => {
+        testMenuTriggerRef.current?.focus();
+      });
+    }
+  }, []);
+
+  const openTestMenu = useCallback((enterFirstItem: boolean) => {
+    testMenuEnterOnOpenRef.current = enterFirstItem;
+    setTestMenuOpen(true);
+  }, []);
+
+  useEffect(() => {
+    if (!testMenuOpen) return;
+    if (testMenuEnterOnOpenRef.current) {
+      testMenuEnterOnOpenRef.current = false;
+      window.requestAnimationFrame(() => {
+        const first = testMenuListRef.current?.querySelector<HTMLButtonElement>(
+          'button[role="menuitem"]:not(:disabled)',
+        );
+        first?.focus();
+      });
+    }
+    const onPointerDown = (e: PointerEvent) => {
+      if (
+        testMenuContainerRef.current &&
+        !testMenuContainerRef.current.contains(e.target as Node)
+      ) {
+        setTestMenuOpen(false);
+      }
+    };
+    const onFocusIn = (e: FocusEvent) => {
+      if (
+        testMenuContainerRef.current &&
+        !testMenuContainerRef.current.contains(e.target as Node)
+      ) {
+        setTestMenuOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        closeTestMenu(true);
+      }
+    };
+    document.addEventListener("pointerdown", onPointerDown);
+    document.addEventListener("focusin", onFocusIn);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("pointerdown", onPointerDown);
+      document.removeEventListener("focusin", onFocusIn);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [testMenuOpen, closeTestMenu]);
+
+  const handleTestMenuKeyDown = useCallback(
+    (e: React.KeyboardEvent<HTMLDivElement>) => {
+      if (e.key === "Tab") {
+        setTestMenuOpen(false);
+        return;
+      }
+      if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(e.key)) return;
+      const items = Array.from(
+        testMenuListRef.current?.querySelectorAll<HTMLButtonElement>(
+          'button[role="menuitem"]:not(:disabled)',
+        ) ?? [],
+      );
+      if (items.length === 0) return;
+      e.preventDefault();
+      const curIdx = items.indexOf(document.activeElement as HTMLButtonElement);
+      let nextIdx = 0;
+      if (e.key === "Home") nextIdx = 0;
+      else if (e.key === "End") nextIdx = items.length - 1;
+      else if (e.key === "ArrowDown") nextIdx = curIdx < 0 ? 0 : (curIdx + 1) % items.length;
+      else if (e.key === "ArrowUp")
+        nextIdx = curIdx < 0 ? items.length - 1 : (curIdx - 1 + items.length) % items.length;
+      items[nextIdx]?.focus({ preventScroll: true });
+    },
+    [],
+  );
+
+  const runSelectedLatencyTest = useCallback(() => {
+    if (selectedSpeedIds.length === 0) return;
+    const nodeIds: string[] = [];
+    const chainIds: string[] = [];
+    for (const id of selectedSpeedIds) {
+      if (id.startsWith("chain:")) chainIds.push(id.slice("chain:".length));
+      else nodeIds.push(id);
+    }
+    setBatchSpeedMode(false);
+    setSelectedSpeedIds([]);
+    onRunRealDelayTest(nodeIds, chainIds);
+  }, [onRunRealDelayTest, selectedSpeedIds]);
+
+  const runSelectedBandwidthTest = useCallback(() => {
+    if (selectedSpeedIds.length === 0) return;
+    const targets = [...selectedSpeedIds];
+    setBatchSpeedMode(false);
+    setSelectedSpeedIds([]);
+    onRunSpeedTest(targets);
+  }, [onRunSpeedTest, selectedSpeedIds]);
+
   const ruleUsageMap = useMemo(() => {
     const map = new Map<string, string[]>();
     const pushTag = (key: string, label: string) => {
@@ -1415,18 +1527,204 @@ export function NodesView({
         </h1>
 
         <div className="flex flex-wrap items-center gap-1.5">
-          <button
-            type="button"
-            disabled={isAnyTesting || visibleEntries.length === 0}
-            onClick={() => onRunRealDelayTest(visibleNodeIds, visibleChainIds)}
-            className={!hasAnyItems ? "ui-btn-secondary h-8" : "ui-btn-primary h-8"}
-          >
-            <Gauge
-              className={`h-3.5 w-3.5 ${!hasAnyItems ? "text-[var(--text-secondary)]" : ""}`}
-              strokeWidth={1.5}
-            />
-            {dict.nodes.realDelay}
-          </button>
+          {/* Unified Speed & Latency Split Button (1-click Real-Delay + Dropdown for Bandwidth / Batch / Direct) */}
+          <div ref={testMenuContainerRef} className="relative inline-flex shrink-0 items-stretch">
+            <button
+              type="button"
+              disabled={
+                isAnyTesting ||
+                (batchSpeedMode && selectedSpeedIds.length > 0
+                  ? false
+                  : visibleEntries.length === 0)
+              }
+              onClick={() => {
+                if (batchSpeedMode && selectedSpeedIds.length > 0) {
+                  runSelectedLatencyTest();
+                } else {
+                  onRunRealDelayTest(visibleNodeIds, visibleChainIds);
+                }
+              }}
+              className={`${
+                !hasAnyItems ? "ui-btn-secondary" : "ui-btn-primary"
+              } h-8 rounded-r-none border-r-0 pr-2.5`}
+            >
+              <Gauge
+                className={`h-3.5 w-3.5 ${!hasAnyItems ? "text-[var(--text-secondary)]" : ""}`}
+                strokeWidth={1.5}
+              />
+              <span>
+                {batchSpeedMode && selectedSpeedIds.length > 0
+                  ? dict.nodes.testSelectedLatencyBtn.replace(
+                      "{count}",
+                      String(selectedSpeedIds.length),
+                    )
+                  : dict.nodes.realDelay}
+              </span>
+            </button>
+            <button
+              ref={testMenuTriggerRef}
+              id={testMenuTriggerId}
+              type="button"
+              aria-haspopup="menu"
+              aria-expanded={testMenuOpen}
+              aria-controls={testMenuOpen ? testMenuId : undefined}
+              aria-label={dict.nodes.testMenuAria}
+              title={dict.nodes.testMenuAria}
+              onClick={() => {
+                if (testMenuOpen) closeTestMenu(false);
+                else openTestMenu(false);
+              }}
+              onKeyDown={(e) => {
+                if (e.key === "ArrowDown") {
+                  e.preventDefault();
+                  if (!testMenuOpen) {
+                    openTestMenu(true);
+                  } else {
+                    const first = testMenuListRef.current?.querySelector<HTMLButtonElement>(
+                      'button[role="menuitem"]:not(:disabled)',
+                    );
+                    first?.focus();
+                  }
+                } else if ((e.key === "Enter" || e.key === " ") && !testMenuOpen) {
+                  e.preventDefault();
+                  openTestMenu(true);
+                }
+              }}
+              className={`${
+                !hasAnyItems ? "ui-btn-secondary" : "ui-btn-primary"
+              } relative h-8 w-7 rounded-l-none px-0`}
+              style={{
+                boxShadow: !hasAnyItems
+                  ? undefined
+                  : "inset 1px 0 0 color-mix(in srgb, currentColor 22%, transparent)",
+              }}
+            >
+              <ChevronDown
+                className={`h-3.5 w-3.5 transition-transform ${testMenuOpen ? "rotate-180" : ""}`}
+                strokeWidth={1.7}
+              />
+            </button>
+
+            {testMenuOpen && (
+              <div
+                ref={testMenuListRef}
+                id={testMenuId}
+                role="menu"
+                aria-labelledby={testMenuTriggerId}
+                onKeyDown={handleTestMenuKeyDown}
+                className="ui-popover absolute top-[calc(100%+6px)] right-0 z-40 w-[296px] p-1.5 text-[12px]"
+              >
+                <button
+                  type="button"
+                  role="menuitem"
+                  disabled={isAnyTesting || visibleEntries.length === 0}
+                  onClick={() => {
+                    closeTestMenu(false);
+                    onRunRealDelayTest(visibleNodeIds, visibleChainIds);
+                  }}
+                  className="flex w-full items-start gap-2.5 rounded-[9px] px-2.5 py-2 text-left transition-colors hover:bg-[var(--bg-hover)] focus-visible:bg-[var(--bg-hover)] disabled:opacity-45 cursor-pointer disabled:cursor-not-allowed"
+                >
+                  <span className="mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center text-[var(--text-secondary)]">
+                    <Gauge className="h-3.5 w-3.5" strokeWidth={1.6} />
+                  </span>
+                  <span className="min-w-0 flex-1">
+                    <span className="flex items-center justify-between gap-2">
+                      <span className="truncate font-medium text-[var(--text-primary)]">
+                        {dict.nodes.testMenuLatencyTitle}
+                      </span>
+                      <span className="shrink-0 rounded-[5px] border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-1.5 py-0.5 font-mono text-[10.5px] text-[var(--text-secondary)] num-tabular">
+                        {visibleEntries.length}
+                      </span>
+                    </span>
+                    <span className="mt-0.5 block text-[11px] leading-snug text-[var(--text-secondary)]">
+                      {dict.nodes.testMenuLatencyDesc}
+                    </span>
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  role="menuitem"
+                  disabled={speedTestRunning || !hasAnyItems}
+                  onClick={() => {
+                    closeTestMenu(false);
+                    onRunSpeedTest([mainNodeId || "active"]);
+                  }}
+                  className="flex w-full items-start gap-2.5 rounded-[9px] px-2.5 py-2 text-left transition-colors hover:bg-[var(--bg-hover)] focus-visible:bg-[var(--bg-hover)] disabled:opacity-45 cursor-pointer disabled:cursor-not-allowed"
+                >
+                  <span className="mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center text-[var(--accent-focus)]">
+                    <Zap className="h-3.5 w-3.5" strokeWidth={1.6} />
+                  </span>
+                  <span className="min-w-0 flex-1">
+                    <span className="block truncate font-medium text-[var(--text-primary)]">
+                      {dict.nodes.testMenuMainSpeedTitle}
+                    </span>
+                    <span className="mt-0.5 block text-[11px] leading-snug text-[var(--text-secondary)]">
+                      {dict.nodes.testMenuMainSpeedDesc}
+                    </span>
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  role="menuitem"
+                  disabled={visibleEntries.length === 0}
+                  onClick={() => {
+                    closeTestMenu(false);
+                    setBatchSpeedMode((prev) => {
+                      if (prev) setSelectedSpeedIds([]);
+                      return !prev;
+                    });
+                  }}
+                  className="flex w-full items-start gap-2.5 rounded-[9px] px-2.5 py-2 text-left transition-colors hover:bg-[var(--bg-hover)] focus-visible:bg-[var(--bg-hover)] disabled:opacity-45 cursor-pointer disabled:cursor-not-allowed"
+                >
+                  <span className="mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center text-[var(--text-secondary)]">
+                    <ListChecks className="h-3.5 w-3.5" strokeWidth={1.6} />
+                  </span>
+                  <span className="min-w-0 flex-1">
+                    <span className="flex items-center justify-between gap-2">
+                      <span className="truncate font-medium text-[var(--text-primary)]">
+                        {dict.nodes.testMenuBatchTitle}
+                      </span>
+                      {batchSpeedMode && (
+                        <span className="shrink-0 rounded-[5px] border border-[var(--accent-focus)] bg-[var(--accent-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--accent-focus)]">
+                          {dict.nodes.testMenuBatchActive}
+                        </span>
+                      )}
+                    </span>
+                    <span className="mt-0.5 block text-[11px] leading-snug text-[var(--text-secondary)]">
+                      {dict.nodes.testMenuBatchDesc}
+                    </span>
+                  </span>
+                </button>
+
+                <hr aria-hidden="true" className="my-1 border-[var(--border-hairline)]" />
+
+                <button
+                  type="button"
+                  role="menuitem"
+                  disabled={speedTestRunning}
+                  onClick={() => {
+                    closeTestMenu(false);
+                    onRunSpeedTest(["direct"]);
+                  }}
+                  className="flex w-full items-start gap-2.5 rounded-[9px] px-2.5 py-2 text-left transition-colors hover:bg-[var(--bg-hover)] focus-visible:bg-[var(--bg-hover)] disabled:opacity-45 cursor-pointer disabled:cursor-not-allowed"
+                >
+                  <span className="mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center text-[var(--text-secondary)]">
+                    <Globe className="h-3.5 w-3.5" strokeWidth={1.6} />
+                  </span>
+                  <span className="min-w-0 flex-1">
+                    <span className="block truncate font-medium text-[var(--text-primary)]">
+                      {dict.nodes.testMenuDirectTitle}
+                    </span>
+                    <span className="mt-0.5 block text-[11px] leading-snug text-[var(--text-secondary)]">
+                      {dict.nodes.testMenuDirectDesc}
+                    </span>
+                  </span>
+                </button>
+              </div>
+            )}
+          </div>
 
           <button
             type="button"
@@ -1733,28 +2031,6 @@ export function NodesView({
                 {sortLabel}
               </button>
 
-              {/* Batch Serial Speed Test Toggle */}
-              <button
-                type="button"
-                onClick={() => {
-                  setBatchSpeedMode((prev) => {
-                    if (prev) setSelectedSpeedIds([]);
-                    return !prev;
-                  });
-                }}
-                title={dict.nodes.batchSpeedModeBtn}
-                aria-label={dict.nodes.batchSpeedModeBtn}
-                aria-pressed={batchSpeedMode}
-                className={`ui-btn-secondary h-8 shrink-0 px-2 text-[11.5px] ${
-                  batchSpeedMode
-                    ? "border-[var(--accent-focus)] bg-[var(--accent-soft)] text-[var(--accent-focus)]"
-                    : "text-[var(--text-secondary)]"
-                }`}
-              >
-                <Zap className="h-3.5 w-3.5" strokeWidth={1.6} />
-                <span className="hidden lg:inline">{dict.nodes.batchSpeedModeBtn}</span>
-              </button>
-
               {/* Compact Auto-Fit Best Column Width + Reset Controls */}
               <button
                 type="button"
@@ -1781,12 +2057,12 @@ export function NodesView({
             </div>
           </div>
 
-          {/* Inline Batch Serial Speed Selection Bar */}
+          {/* Unified Inline Batch Selection Bar (supports both Real-Delay Latency and Serial Bandwidth) */}
           {batchSpeedMode && (
             <div className="flex flex-wrap items-center justify-between gap-2 rounded-[9px] border border-[var(--border-strong)] bg-[var(--bg-subtle)] px-3 py-1.5 text-[11.5px]">
               <div className="flex flex-wrap items-center gap-2">
-                <span className="inline-flex items-center gap-1.5 font-medium text-[var(--text-primary)]">
-                  <Zap className="h-3.5 w-3.5 text-[var(--accent-focus)]" strokeWidth={1.6} />
+                <span className="inline-flex items-center gap-1.5 font-medium text-[var(--text-primary)] num-tabular">
+                  <ListChecks className="h-3.5 w-3.5 text-[var(--accent-focus)]" strokeWidth={1.6} />
                   {dict.nodes.batchSpeedSelected.replace(
                     "{count}",
                     String(selectedSpeedIds.length),
@@ -1810,16 +2086,23 @@ export function NodesView({
                   </button>
                 )}
               </div>
-              <div className="flex items-center gap-1.5">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={selectedSpeedIds.length === 0 || isAnyTesting}
+                  onClick={runSelectedLatencyTest}
+                  className="ui-btn-secondary h-7 px-2.5 text-[11.5px]"
+                >
+                  <Gauge className="h-3 w-3 text-[var(--text-secondary)]" strokeWidth={1.6} />
+                  {dict.nodes.batchLatencyRunBtn.replace(
+                    "{count}",
+                    String(selectedSpeedIds.length),
+                  )}
+                </button>
                 <button
                   type="button"
                   disabled={selectedSpeedIds.length === 0 || speedTestRunning}
-                  onClick={() => {
-                    const targets = [...selectedSpeedIds];
-                    setBatchSpeedMode(false);
-                    setSelectedSpeedIds([]);
-                    onRunSpeedTest(targets);
-                  }}
+                  onClick={runSelectedBandwidthTest}
                   className="ui-btn-primary h-7 px-2.5 text-[11.5px]"
                 >
                   <Zap className="h-3 w-3" strokeWidth={1.7} />
