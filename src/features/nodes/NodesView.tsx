@@ -1809,7 +1809,7 @@ export function NodesView({
                         isDraggingThis
                           ? "border border-dashed border-[var(--accent-focus)] bg-[var(--bg-subtle)] text-transparent opacity-55 cursor-grabbing"
                           : active
-                            ? `bg-[var(--accent-primary)] text-[var(--accent-primary-fg)] ${isReorderable ? "cursor-grab active:cursor-grabbing" : "cursor-pointer"}`
+                            ? `border border-transparent bg-[var(--accent-primary)] text-[var(--accent-primary-fg)] ${isReorderable ? "cursor-grab active:cursor-grabbing" : "cursor-pointer"}`
                             : `border border-[var(--border-hairline)] bg-[var(--bg-subtle)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] ${isReorderable ? "cursor-grab active:cursor-grabbing" : "cursor-pointer"}`
                       }`}
                     >
@@ -1918,7 +1918,7 @@ export function NodesView({
                       isDraggingThis
                         ? "border border-dashed border-[var(--accent-focus)] bg-[var(--bg-subtle)] text-transparent opacity-55 cursor-grabbing"
                         : active
-                          ? `bg-[var(--accent-primary)] text-[var(--accent-primary-fg)] ${isReorderable ? "cursor-grab active:cursor-grabbing" : "cursor-pointer"}`
+                          ? `border border-transparent bg-[var(--accent-primary)] text-[var(--accent-primary-fg)] ${isReorderable ? "cursor-grab active:cursor-grabbing" : "cursor-pointer"}`
                           : `border border-[var(--border-hairline)] bg-[var(--bg-subtle)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] ${isReorderable ? "cursor-grab active:cursor-grabbing" : "cursor-pointer"}`
                     }`}
                   >
