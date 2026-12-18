@@ -25,15 +25,15 @@ use bypax_core::xray_compiler::preflight_check_xray;
 use bypax_core::xray_manager::XrayManager;
 use bypax_ipc::{
     default_svc_endpoint, generate_session_token, load_ipc_token, resolve_or_create_ipc_token,
-    send_service_request, worker_svc_endpoint, AppProxyRuleWire, AppProxyStartConfig,
-    AppProxyStatusDto, DriverProbeDto, FlowOriginDto, ServiceCommand, ServiceEnvelope,
-    ServiceResponse,
+    send_service_request, worker_svc_endpoint, AppProxyLocalConnectionDto, AppProxyRuleWire,
+    AppProxyStartConfig, AppProxyStatusDto, DriverProbeDto, FlowOriginDto, ServiceCommand,
+    ServiceEnvelope, ServiceResponse,
 };
 use bypax_windivert::probe_windivert;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -87,18 +87,30 @@ pub struct CliIntegrationInfo {
     pub cli_examples: Vec<String>,
 }
 
+const MIN_TRAFFIC_SAMPLE_WINDOW_SECS: f64 = 0.5;
+
 pub struct TrafficCursor {
-    pub last_up: u64,
-    pub last_down: u64,
+    pub initialized: bool,
+    pub last_core_up: u64,
+    pub last_core_down: u64,
+    pub last_local_up: u64,
+    pub last_local_down: u64,
     pub last_at: Instant,
+    pub last_up_bps: u64,
+    pub last_down_bps: u64,
 }
 
 impl Default for TrafficCursor {
     fn default() -> Self {
         Self {
-            last_up: 0,
-            last_down: 0,
+            initialized: false,
+            last_core_up: 0,
+            last_core_down: 0,
+            last_local_up: 0,
+            last_local_down: 0,
             last_at: Instant::now(),
+            last_up_bps: 0,
+            last_down_bps: 0,
         }
     }
 }
@@ -110,11 +122,23 @@ pub struct CachedTrafficSnapshot {
     pub updated_at: Instant,
 }
 
+#[derive(Debug, Clone)]
+pub struct CachedMonitorSnapshot {
+    pub core_running: bool,
+    pub connections: Vec<ConnectionItem>,
+    pub traffic: TrafficSample,
+    pub app_proxy_status: Option<AppProxyStatusDto>,
+    pub local_direct_bytes: u64,
+    pub local_reject_count: u64,
+    pub updated_at: Instant,
+}
+
 const HISTORY_FLUSH_BATCH_SIZE: usize = 32;
-const HISTORY_FLUSH_INTERVAL: Duration = Duration::from_secs(15);
+const HISTORY_FLUSH_INTERVAL: Duration = Duration::from_secs(5);
 
 pub struct ConnectionTracker {
     active: HashMap<String, ConnectionItem>,
+    active_local: Vec<ConnectionItem>,
     pending_history: Vec<ConnectionHistoryRecord>,
     last_flush: Instant,
 }
@@ -123,6 +147,7 @@ impl Default for ConnectionTracker {
     fn default() -> Self {
         Self {
             active: HashMap::new(),
+            active_local: Vec::new(),
             pending_history: Vec::new(),
             last_flush: Instant::now(),
         }
@@ -130,12 +155,18 @@ impl Default for ConnectionTracker {
 }
 
 impl ConnectionTracker {
-    /// Updates active connection map from a live Clash API snapshot and returns
-    /// records for connections that just closed so they can be persisted to SQLite.
+    /// Updates active connection map from a live Clash API snapshot (plus active local
+    /// App Proxy connections) and returns records for core connections that just closed
+    /// so they can be persisted to SQLite.
     pub fn sync_snapshot(&mut self, live: &[ConnectionItem]) -> Vec<ConnectionHistoryRecord> {
         let mut live_ids: HashSet<&str> = HashSet::with_capacity(live.len());
+        self.active_local.clear();
         for item in live {
-            if item.id.is_empty() || item.local_action.is_some() {
+            if item.id.is_empty() {
+                continue;
+            }
+            if item.local_action.is_some() {
+                self.active_local.push(item.clone());
                 continue;
             }
             live_ids.insert(item.id.as_str());
@@ -166,6 +197,32 @@ impl ConnectionTracker {
         if !closed.is_empty() {
             self.pending_history.extend(closed);
         }
+        self.maybe_take_flush_batch()
+    }
+
+    /// Enqueues closed `local_direct` / `local_reject` connections reported by `bypax-service`
+    /// with their exact final byte counts and removes any matching IDs from `active_local` to
+    /// prevent double-counting in `get_platform_traffic`.
+    pub fn queue_closed_local(
+        &mut self,
+        closed: &[AppProxyLocalConnectionDto],
+    ) -> Option<Vec<ConnectionHistoryRecord>> {
+        if closed.is_empty() {
+            return None;
+        }
+        let closed_ids: HashSet<&str> = closed.iter().map(|c| c.id.as_str()).collect();
+        self.active_local
+            .retain(|c| !closed_ids.contains(c.id.as_str()));
+
+        let fallback_now = chrono::Utc::now().to_rfc3339();
+        for rec in closed {
+            self.pending_history
+                .push(local_dto_to_history_record(rec, &fallback_now));
+        }
+        self.maybe_take_flush_batch()
+    }
+
+    fn maybe_take_flush_batch(&mut self) -> Option<Vec<ConnectionHistoryRecord>> {
         if self.pending_history.len() >= HISTORY_FLUSH_BATCH_SIZE
             || (!self.pending_history.is_empty()
                 && self.last_flush.elapsed() >= HISTORY_FLUSH_INTERVAL)
@@ -191,11 +248,68 @@ impl ConnectionTracker {
                 .drain()
                 .map(|(_, item)| to_history_record(item, &now)),
         );
+        out.extend(
+            self.active_local
+                .drain(..)
+                .map(|item| to_history_record(item, &now)),
+        );
         out
     }
 
     pub fn snapshot_active(&self) -> Vec<ConnectionItem> {
-        self.active.values().cloned().collect()
+        let mut out = Vec::with_capacity(self.active.len() + self.active_local.len());
+        out.extend(self.active.values().cloned());
+        out.extend(self.active_local.iter().cloned());
+        out
+    }
+}
+
+fn local_dto_to_history_record(
+    rec: &AppProxyLocalConnectionDto,
+    fallback_closed_at: &str,
+) -> ConnectionHistoryRecord {
+    let host = extract_host(&rec.destination);
+    let process_hint = if rec.process_name.is_empty() {
+        rec.ancestor_app.as_deref().unwrap_or("")
+    } else {
+        rec.process_name.as_str()
+    };
+    let platform = classify_platform(&host, process_hint);
+    let closed_at = rec
+        .closed_at
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(fallback_closed_at)
+        .to_string();
+    let started_at = if rec.started_at.is_empty() {
+        closed_at.clone()
+    } else {
+        rec.started_at.clone()
+    };
+    let rule = if rec.rule_name.is_empty() {
+        rec.local_action.clone()
+    } else {
+        rec.rule_name.clone()
+    };
+    ConnectionHistoryRecord {
+        id: rec.id.clone(),
+        process: if rec.process_name.is_empty() {
+            rec.ancestor_app
+                .clone()
+                .unwrap_or_else(|| "Local App".to_string())
+        } else {
+            rec.process_name.clone()
+        },
+        destination: rec.destination.clone(),
+        host,
+        platform,
+        inbound: "App Proxy".to_string(),
+        rule,
+        chain: vec![rec.local_action.clone()],
+        upload_bytes: rec.upload_bytes,
+        download_bytes: rec.download_bytes,
+        started_at,
+        closed_at,
     }
 }
 
@@ -280,6 +394,10 @@ pub struct AppState {
     pub recovered_from_crash: bool,
     pub traffic_cursor: Mutex<TrafficCursor>,
     pub live_traffic_cache: Mutex<Option<CachedTrafficSnapshot>>,
+    pub last_monitor_snapshot: Mutex<Option<CachedMonitorSnapshot>>,
+    pub monitor_collect_lock: tokio::sync::Mutex<()>,
+    pub service_log_seq: AtomicU64,
+    pub app_proxy_closed_seq: AtomicU64,
     pub conn_tracker: Mutex<ConnectionTracker>,
     pub app_update_report: Mutex<Option<AppUpdateCheckReport>>,
     pub app_update_state: Mutex<AppUpdateState>,
@@ -426,6 +544,10 @@ impl AppState {
             recovered_from_crash,
             traffic_cursor: Mutex::new(TrafficCursor::default()),
             live_traffic_cache: Mutex::new(None),
+            last_monitor_snapshot: Mutex::new(None),
+            monitor_collect_lock: tokio::sync::Mutex::new(()),
+            service_log_seq: AtomicU64::new(0),
+            app_proxy_closed_seq: AtomicU64::new(0),
             conn_tracker: Mutex::new(ConnectionTracker::default()),
             app_update_report: Mutex::new(None),
             app_update_state: Mutex::new(AppUpdateState::default()),
@@ -549,18 +671,107 @@ impl AppState {
         memory_bytes: u64,
         active_connections: usize,
     ) -> TrafficSample {
+        self.update_traffic_sample_with_local(
+            core_running,
+            up_total,
+            down_total,
+            None,
+            None,
+            memory_bytes,
+            active_connections,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_traffic_sample_with_local(
+        &self,
+        core_running: bool,
+        core_up_total: u64,
+        core_down_total: u64,
+        local_up_total: Option<u64>,
+        local_down_total: Option<u64>,
+        memory_bytes: u64,
+        active_connections: usize,
+    ) -> TrafficSample {
         let mut up_bps = 0u64;
         let mut down_bps = 0u64;
-        if core_running {
-            if let Ok(mut cursor) = self.traffic_cursor.lock() {
-                let elapsed = cursor.last_at.elapsed().as_secs_f64().max(0.2);
-                if up_total >= cursor.last_up && down_total >= cursor.last_down {
-                    up_bps = ((up_total - cursor.last_up) as f64 / elapsed) as u64;
-                    down_bps = ((down_total - cursor.last_down) as f64 / elapsed) as u64;
-                }
-                cursor.last_up = up_total;
-                cursor.last_down = down_total;
+        if let Ok(mut cursor) = self.traffic_cursor.lock() {
+            if !core_running {
+                cursor.initialized = false;
+                cursor.last_core_up = 0;
+                cursor.last_core_down = 0;
+                cursor.last_local_up = 0;
+                cursor.last_local_down = 0;
+                cursor.last_up_bps = 0;
+                cursor.last_down_bps = 0;
                 cursor.last_at = Instant::now();
+            } else if !cursor.initialized {
+                cursor.initialized = true;
+                cursor.last_core_up = core_up_total;
+                cursor.last_core_down = core_down_total;
+                cursor.last_local_up = local_up_total.unwrap_or(0);
+                cursor.last_local_down = local_down_total.unwrap_or(0);
+                cursor.last_up_bps = 0;
+                cursor.last_down_bps = 0;
+                cursor.last_at = Instant::now();
+            } else {
+                let elapsed = cursor.last_at.elapsed().as_secs_f64();
+                if elapsed < MIN_TRAFFIC_SAMPLE_WINDOW_SECS {
+                    // Prevent concurrent or closely-spaced callers from thrashing the rate
+                    // cursor or distorting speed across sub-500ms windows.
+                    up_bps = cursor.last_up_bps;
+                    down_bps = cursor.last_down_bps;
+                } else {
+                    let core_monotonic = core_up_total >= cursor.last_core_up
+                        && core_down_total >= cursor.last_core_down;
+                    let core_restarted = (core_up_total == 0 && core_down_total == 0)
+                        || core_down_total.saturating_mul(10)
+                            < cursor.last_core_down.saturating_mul(9)
+                        || core_up_total.saturating_mul(10)
+                            < cursor.last_core_up.saturating_mul(9);
+
+                    if !core_monotonic && !core_restarted {
+                        // Ignore minor out-of-order concurrent response without rewinding cursor.
+                        up_bps = cursor.last_up_bps;
+                        down_bps = cursor.last_down_bps;
+                    } else {
+                        let (core_up_delta, core_down_delta) = if core_monotonic {
+                            (
+                                core_up_total - cursor.last_core_up,
+                                core_down_total - cursor.last_core_down,
+                            )
+                        } else {
+                            (0, 0)
+                        };
+                        cursor.last_core_up = core_up_total;
+                        cursor.last_core_down = core_down_total;
+
+                        let local_up_delta = match local_up_total {
+                            Some(lu) => {
+                                let d = lu.saturating_sub(cursor.last_local_up);
+                                cursor.last_local_up = lu;
+                                d
+                            }
+                            None => 0,
+                        };
+                        let local_down_delta = match local_down_total {
+                            Some(ld) => {
+                                let d = ld.saturating_sub(cursor.last_local_down);
+                                cursor.last_local_down = ld;
+                                d
+                            }
+                            None => 0,
+                        };
+
+                        up_bps =
+                            ((core_up_delta.saturating_add(local_up_delta)) as f64 / elapsed) as u64;
+                        down_bps = ((core_down_delta.saturating_add(local_down_delta)) as f64
+                            / elapsed) as u64;
+                        cursor.last_up_bps = up_bps;
+                        cursor.last_down_bps = down_bps;
+                        cursor.last_at = Instant::now();
+                    }
+                }
             }
         }
         let sample = TrafficSample {
@@ -577,6 +788,13 @@ impl AppState {
             });
         }
         sample
+    }
+
+    pub fn last_known_traffic(&self) -> Option<TrafficSample> {
+        self.live_traffic_cache
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|s| s.traffic.clone()))
     }
 
     pub fn fresh_cached_traffic(
@@ -3347,7 +3565,7 @@ impl AppState {
         if let Some(ref st) = status {
             local_direct_bytes = st.stats.local_direct_bytes_tx + st.stats.local_direct_bytes_rx;
             local_reject_count = st.stats.local_reject_connections;
-            for local in &st.stats.local_connections {
+            for local in st.stats.local_connections.iter().filter(|c| c.active) {
                 conns.push(ConnectionItem {
                     id: local.id.clone(),
                     process: local.process_name.clone(),
@@ -3379,6 +3597,222 @@ impl AppState {
         }
 
         (status, local_direct_bytes, local_reject_count)
+    }
+
+    fn has_service_sync_target(&self) -> bool {
+        self.service_pid.load(Ordering::Relaxed) > 0
+            || self.app_proxy_active.load(Ordering::Relaxed)
+            || self.core_via_service.load(Ordering::Relaxed)
+    }
+
+    /// Incrementally pulls new logs from `bypax-service` (service-managed `sing-box` in TUN
+    /// or macOS App Proxy mode plus `bypax-appproxy` direct/reject events) into the GUI `LogRing`.
+    pub async fn sync_service_logs(&self) {
+        if !self.has_service_sync_target() {
+            return;
+        }
+        let mut since_seq = self.service_log_seq.load(Ordering::Acquire);
+        for attempt in 0..2 {
+            let Ok(resp) = self
+                .service_request(
+                    ServiceCommand::GetLogs {
+                        since_seq,
+                        limit: 400,
+                    },
+                    Duration::from_millis(350),
+                )
+                .await
+            else {
+                return;
+            };
+            if !resp.ok {
+                return;
+            }
+            let latest = resp.latest_log_seq.unwrap_or(0);
+            if latest < since_seq && attempt == 0 {
+                // Privileged service restarted with a fresh sequence counter; resync from 0.
+                self.service_log_seq.store(0, Ordering::Release);
+                since_seq = 0;
+                continue;
+            }
+            if let Some(entries) = resp.logs {
+                if !entries.is_empty() {
+                    if let Ok(mut guard) = self.logs.lock() {
+                        for entry in entries {
+                            guard.push_external(entry.timestamp, entry.level, entry.message);
+                        }
+                    }
+                }
+            }
+            if latest > since_seq {
+                self.service_log_seq.store(latest, Ordering::Release);
+            }
+            break;
+        }
+    }
+
+    /// Incrementally pulls closed `local_direct` / `local_reject` connections from `bypax-service`
+    /// and feeds them into `ConnectionTracker` so every non-core flow enters History & Platforms
+    /// with its exact final byte totals.
+    pub async fn sync_closed_app_proxy_connections(&self) {
+        if !self.has_service_sync_target() {
+            return;
+        }
+        let mut since_seq = self.app_proxy_closed_seq.load(Ordering::Acquire);
+        for attempt in 0..2 {
+            let Ok(resp) = self
+                .service_request(
+                    ServiceCommand::GetAppProxyClosed {
+                        since_seq,
+                        limit: 512,
+                    },
+                    Duration::from_millis(350),
+                )
+                .await
+            else {
+                return;
+            };
+            if !resp.ok {
+                return;
+            }
+            let latest = resp.latest_closed_seq.unwrap_or(0);
+            if latest < since_seq && attempt == 0 {
+                self.app_proxy_closed_seq.store(0, Ordering::Release);
+                since_seq = 0;
+                continue;
+            }
+            if let Some(closed) = resp.closed_connections {
+                if !closed.is_empty() {
+                    let batch = self
+                        .conn_tracker
+                        .lock()
+                        .ok()
+                        .and_then(|mut t| t.queue_closed_local(&closed));
+                    if let Some(records) = batch {
+                        if !records.is_empty() {
+                            if let Ok(mut store) = self.store.lock() {
+                                let _ = store.insert_connection_history(&records);
+                            }
+                        }
+                    }
+                }
+            }
+            if latest > since_seq {
+                self.app_proxy_closed_seq.store(latest, Ordering::Release);
+            }
+            break;
+        }
+    }
+
+    /// Single-flight live monitor snapshot collector shared by the 1s background collector
+    /// and the `get_live_monitor` Tauri command so both never race on `traffic_cursor` or
+    /// issue duplicate `GET /connections` requests.
+    pub async fn collect_live_monitor_snapshot(
+        &self,
+        max_cache_age: Option<Duration>,
+    ) -> CachedMonitorSnapshot {
+        let running = self.is_core_running();
+        if let Some(max_age) = max_cache_age {
+            if let Ok(guard) = self.last_monitor_snapshot.lock() {
+                if let Some(ref snap) = *guard {
+                    if snap.core_running == running && snap.updated_at.elapsed() <= max_age {
+                        return snap.clone();
+                    }
+                }
+            }
+        }
+
+        let _collect_guard = self.monitor_collect_lock.lock().await;
+
+        let running = self.is_core_running();
+        if let Some(max_age) = max_cache_age {
+            if let Ok(guard) = self.last_monitor_snapshot.lock() {
+                if let Some(ref snap) = *guard {
+                    if snap.core_running == running && snap.updated_at.elapsed() <= max_age {
+                        return snap.clone();
+                    }
+                }
+            }
+        }
+
+        let control_port = self
+            .store
+            .lock()
+            .ok()
+            .and_then(|s| s.load_settings().ok())
+            .map(|s| s.control_port)
+            .unwrap_or(9090);
+
+        let mut connections = Vec::new();
+        let mut core_fetched = false;
+        let mut core_up_total = 0u64;
+        let mut core_down_total = 0u64;
+        let mut memory_bytes = 0u64;
+
+        if running {
+            if let Ok(client) = self.control_client(control_port) {
+                if let Ok((conns, up_total, down_total, mem)) = client.get_connections().await {
+                    connections = conns;
+                    core_up_total = up_total;
+                    core_down_total = down_total;
+                    memory_bytes = mem;
+                    core_fetched = true;
+                }
+            }
+        }
+
+        let (app_proxy_status, local_direct_bytes, local_reject_count) =
+            self.enrich_connections_with_origins(&mut connections).await;
+
+        self.sync_closed_app_proxy_connections().await;
+        self.sync_service_logs().await;
+
+        let (local_up_total, local_down_total) = app_proxy_status
+            .as_ref()
+            .map(|st| {
+                (
+                    Some(st.stats.local_direct_bytes_tx),
+                    Some(st.stats.local_direct_bytes_rx),
+                )
+            })
+            .unwrap_or((None, None));
+
+        let traffic = if running && core_fetched {
+            self.record_connections_snapshot(&connections);
+            self.update_traffic_sample_with_local(
+                true,
+                core_up_total,
+                core_down_total,
+                local_up_total,
+                local_down_total,
+                memory_bytes,
+                connections.len(),
+            )
+        } else if running {
+            self.fresh_cached_traffic(true, Duration::from_secs(10))
+                .unwrap_or(TrafficSample {
+                    up_bytes_per_sec: 0,
+                    down_bytes_per_sec: 0,
+                    memory_bytes: 0,
+                    active_connections: connections.len(),
+                })
+        } else {
+            self.update_traffic_sample(false, 0, 0, 0, 0)
+        };
+
+        let snapshot = CachedMonitorSnapshot {
+            core_running: running,
+            connections,
+            traffic,
+            app_proxy_status,
+            local_direct_bytes,
+            local_reject_count,
+            updated_at: Instant::now(),
+        };
+        if let Ok(mut guard) = self.last_monitor_snapshot.lock() {
+            *guard = Some(snapshot.clone());
+        }
+        snapshot
     }
 
     pub async fn perform_service_action(
@@ -4083,6 +4517,10 @@ mod tests {
             recovered_from_crash: false,
             traffic_cursor: Mutex::new(TrafficCursor::default()),
             live_traffic_cache: Mutex::new(None),
+            last_monitor_snapshot: Mutex::new(None),
+            monitor_collect_lock: tokio::sync::Mutex::new(()),
+            service_log_seq: AtomicU64::new(0),
+            app_proxy_closed_seq: AtomicU64::new(0),
             conn_tracker: Mutex::new(ConnectionTracker::default()),
             app_update_report: Mutex::new(None),
             app_update_state: Mutex::new(AppUpdateState::default()),
@@ -5292,5 +5730,129 @@ mod tests {
         assert!(state.has_active_background_ui_job());
         state.app_update_state.lock().unwrap().stage = AppUpdateStage::ReadyToRestart;
         assert!(!state.has_active_background_ui_job());
+    }
+
+    #[test]
+    fn traffic_cursor_merges_local_direct_and_prevents_sub_window_thrash_and_rewind() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let state = build_isolated_test_state(tmp.path());
+
+        // First sample after startup only establishes a baseline (zero artificial spike).
+        let s0 = state.update_traffic_sample_with_local(
+            true,
+            1_000_000,
+            10_000_000,
+            Some(100_000),
+            Some(5_000_000),
+            40_000_000,
+            10,
+        );
+        assert_eq!(s0.up_bytes_per_sec, 0);
+        assert_eq!(s0.down_bytes_per_sec, 0);
+
+        // Advance cursor timestamp artificially by 1.0s to deterministically test rate math.
+        {
+            let mut cur = state.traffic_cursor.lock().unwrap();
+            cur.last_at = Instant::now() - Duration::from_secs(1);
+        }
+        let s1 = state.update_traffic_sample_with_local(
+            true,
+            1_100_000,
+            12_000_000,
+            Some(150_000),
+            Some(8_000_000),
+            41_000_000,
+            12,
+        );
+        // Expected: up = (100k + 50k)/1s ~= 150k, down = (2M + 3M)/1s ~= 5M.
+        assert!((120_000..=180_000).contains(&s1.up_bytes_per_sec));
+        assert!((4_500_000..=5_500_000).contains(&s1.down_bytes_per_sec));
+
+        // Immediate duplicate call (< 500ms) must preserve smooth rate without resetting cursor.
+        let s2 = state.update_traffic_sample_with_local(
+            true,
+            1_100_500,
+            12_010_000,
+            Some(150_000),
+            Some(8_000_000),
+            41_000_000,
+            13,
+        );
+        assert_eq!(s2.up_bytes_per_sec, s1.up_bytes_per_sec);
+        assert_eq!(s2.down_bytes_per_sec, s1.down_bytes_per_sec);
+        assert_eq!(s2.active_connections, 13);
+
+        // Minor out-of-order response after >= 1s must NOT drop to zero or rewind cursor.
+        {
+            let mut cur = state.traffic_cursor.lock().unwrap();
+            cur.last_at = Instant::now() - Duration::from_secs(1);
+        }
+        let s3 = state.update_traffic_sample_with_local(
+            true,
+            1_100_000,
+            11_900_000,
+            Some(150_000),
+            Some(8_000_000),
+            41_000_000,
+            12,
+        );
+        assert_eq!(s3.down_bytes_per_sec, s1.down_bytes_per_sec);
+        assert_eq!(state.traffic_cursor.lock().unwrap().last_core_down, 12_000_000);
+    }
+
+    #[test]
+    fn connection_tracker_tracks_active_and_closed_local_direct_without_double_counting() {
+        let mut tracker = ConnectionTracker::default();
+        let active_local = ConnectionItem {
+            id: "ap-dir-1".into(),
+            process: "steam.exe".into(),
+            destination: "static-gslb-cm.sycontroller.com:80".into(),
+            inbound: "App Proxy".into(),
+            rule: "Steam".into(),
+            chain: vec!["local_direct".into()],
+            upload_bytes: 512,
+            download_bytes: 500_000,
+            start: "2026-12-18T14:00:00Z".into(),
+            source_port: None,
+            source_kind: "app_proxy".into(),
+            ancestor_app: Some("Steam".into()),
+            ancestor_chain: vec!["Steam".into(), "steam.exe".into()],
+            pid: Some(4242),
+            app_rule_name: Some("Steam".into()),
+            origin_expired: false,
+            local_action: Some("local_direct".into()),
+        };
+
+        assert!(tracker.queue_snapshot(&[active_local]).is_none());
+        let snap = tracker.snapshot_active();
+        assert_eq!(snap.len(), 1);
+        assert_eq!(snap[0].id, "ap-dir-1");
+        assert_eq!(snap[0].download_bytes, 500_000);
+
+        // Once closed by bypax-service, exact final bytes are queued and removed from active_local.
+        let closed_dto = AppProxyLocalConnectionDto {
+            id: "ap-dir-1".into(),
+            pid: Some(4242),
+            process_name: "steam.exe".into(),
+            ancestor_app: Some("Steam".into()),
+            ancestor_chain: vec!["Steam".into(), "steam.exe".into()],
+            destination: "static-gslb-cm.sycontroller.com:80".into(),
+            rule_name: "Steam".into(),
+            local_action: "local_direct".into(),
+            upload_bytes: 1024,
+            download_bytes: 1_048_576,
+            started_at: "2026-12-18T14:00:00Z".into(),
+            closed_at: Some("2026-12-18T14:00:02Z".into()),
+            active: false,
+        };
+        let _ = tracker.queue_closed_local(&[closed_dto]);
+        assert!(tracker.snapshot_active().is_empty());
+
+        let pending = tracker.take_pending_history();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].id, "ap-dir-1");
+        assert_eq!(pending[0].platform, "Steam");
+        assert_eq!(pending[0].download_bytes, 1_048_576);
+        assert_eq!(pending[0].chain, vec!["local_direct".to_string()]);
     }
 }

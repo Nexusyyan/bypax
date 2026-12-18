@@ -895,7 +895,8 @@ async fn run_upstream_tcp_relay(
                     );
                     (s, None, Some(lid))
                 }
-                Err(_) => {
+                Err(err) => {
+                    warn!(proc = %process_name, target = %direct_addr, error = %err, "local direct tcp dial failed");
                     let _ = from_upstream_tx.send(UpstreamEvent::Abort).await;
                     wake_notify.notify_one();
                     return;

@@ -33,7 +33,7 @@ pub use service_proto::{
     AppProxyLocalConnectionDto, AppProxyLocalStatsDto, AppProxyRuleWire, AppProxyStartConfig,
     AppProxyStatusDto, AppProxyTargetBinding, CoreStatusDto, DomainOverrideWire, DriverProbeDto,
     FlowOriginDto, IpcEnvelope, IpcResponse, ProcessInfoDto, ServiceCommand, ServiceEnvelope,
-    ServiceResponse,
+    ServiceLogEntryDto, ServiceResponse,
 };
 pub use transport::{
     send_ctl_request, send_service_request, CtlHandler, CtlIpcServer, PipeAclMode, ServiceHandler,

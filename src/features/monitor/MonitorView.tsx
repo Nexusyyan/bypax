@@ -14,6 +14,7 @@ import {
 import { NodeLabel } from "../../components/RegionFlag";
 import type { Dict } from "../../i18n";
 import type {
+  AppProxyRule,
   ConnectionHistoryPage,
   ConnectionItem,
   InboundPort,
@@ -41,6 +42,8 @@ import {
   type ConnectionSortMode,
 } from "./sortHelpers";
 
+const LOG_RING_CAPACITY = 5000;
+
 interface MonitorViewProps {
   dict: Dict;
   locale: Locale;
@@ -48,6 +51,7 @@ interface MonitorViewProps {
   nodes: NodeIR[];
   chains: ProxyChain[];
   rules: SimpleRoutingRule[];
+  appRules?: AppProxyRule[];
   extraPorts: InboundPort[];
   connections: ConnectionItem[];
   logs: LogEntry[];
@@ -103,6 +107,7 @@ export function MonitorView({
   nodes,
   chains,
   rules,
+  appRules = [],
   extraPorts,
   connections,
   logs,
@@ -179,6 +184,8 @@ export function MonitorView({
       portRulePrefix: dict.monitor.rulePortPrefix,
       domainRuleFallback: dict.monitor.ruleDomain,
       processRuleFallback: dict.monitor.ruleProcess,
+      appRulePrefix: dict.monitor.appRulePrefix,
+      appUnmatchedDirect: dict.monitor.ruleAppUnmatched,
     }),
     [dict],
   );
@@ -311,6 +318,7 @@ export function MonitorView({
           ruleLabels,
           presetTitles,
           useEnglish,
+          appRules,
         );
         const exitInfo = formatConnectionExit(c.chain, nodeById, exitLabels, chains);
         const totalBytes = c.uploadBytes + c.downloadBytes;
@@ -338,6 +346,7 @@ export function MonitorView({
     activeSort,
     dict,
     rules,
+    appRules,
     extraPorts,
     ruleLabels,
     presetTitles,
@@ -507,7 +516,21 @@ export function MonitorView({
                 {connections.length}
               </div>
               {(localDirectBytes > 0 || localRejectCount > 0) && (
-                <div className="mt-0.5 truncate font-mono text-[11.5px] num-tabular text-[var(--text-tertiary)]">
+                <div
+                  className="mt-0.5 truncate font-mono text-[11px] num-tabular text-[var(--text-tertiary)]"
+                  title={
+                    dict.monitor.localSubStatTooltip.replace(
+                      "{bytes}",
+                      formatBytes(localDirectBytes),
+                    ) +
+                    (localRejectCount > 0
+                      ? dict.monitor.localSubStatRejectSuffix.replace(
+                          "{count}",
+                          String(localRejectCount),
+                        )
+                      : "")
+                  }
+                >
                   {dict.monitor.localSubStat.replace("{bytes}", formatBytes(localDirectBytes))}
                 </div>
               )}
@@ -551,7 +574,7 @@ export function MonitorView({
                 )}
               </div>
               <div className="mt-0.5 font-mono text-[15px] font-semibold num-tabular text-[var(--text-primary)]">
-                {logs.length}/1000
+                {logs.length}/{LOG_RING_CAPACITY}
               </div>
             </div>
           </div>
@@ -905,7 +928,9 @@ export function MonitorView({
                                 color: "var(--danger-text-on-bg)",
                               }}
                             >
-                              {dict.monitor.localReject}
+                              {conn.appRuleName
+                                ? `${dict.monitor.localReject} \u00b7 ${conn.appRuleName}`
+                                : dict.monitor.localReject}
                             </span>
                           ) : conn.localAction === "local_direct" ? (
                             <span
@@ -916,7 +941,9 @@ export function MonitorView({
                                 color: "var(--success-text)",
                               }}
                             >
-                              {dict.monitor.localDirect}
+                              {conn.appRuleName
+                                ? `${dict.monitor.localDirect} \u00b7 ${conn.appRuleName}`
+                                : dict.monitor.localDirect}
                             </span>
                           ) : conn.appRuleName ? (
                             <span className="inline-block max-w-full truncate rounded-[6px] border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-1.5 py-0.5 text-[11px] font-medium text-[var(--text-primary)]">

@@ -12,13 +12,14 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-pub const MAX_LOG_RING_ENTRIES: usize = 1000;
+pub const MAX_LOG_RING_ENTRIES: usize = 5000;
 
 /// Bounded ring buffer keeping long-running desktop memory strictly flat, with optional
 /// persistent rotating file sink for lifecycle events and warnings/errors.
 #[derive(Default)]
 pub struct LogRing {
-    entries: VecDeque<LogEntry>,
+    entries: VecDeque<(u64, LogEntry)>,
+    next_seq: u64,
     cap: usize,
     file_sink: Option<Arc<RotatingLogFile>>,
 }
@@ -28,6 +29,7 @@ impl std::fmt::Debug for LogRing {
         f.debug_struct("LogRing")
             .field("len", &self.entries.len())
             .field("cap", &self.cap)
+            .field("next_seq", &self.next_seq)
             .field("has_file_sink", &self.file_sink.is_some())
             .finish()
     }
@@ -37,6 +39,7 @@ impl LogRing {
     pub fn new(cap: usize) -> Self {
         Self {
             entries: VecDeque::with_capacity(cap.max(1)),
+            next_seq: 0,
             cap: cap.max(1),
             file_sink: None,
         }
@@ -45,6 +48,7 @@ impl LogRing {
     pub fn with_file_sink(cap: usize, file_sink: Arc<RotatingLogFile>) -> Self {
         Self {
             entries: VecDeque::with_capacity(cap.max(1)),
+            next_seq: 0,
             cap: cap.max(1),
             file_sink: Some(file_sink),
         }
@@ -58,7 +62,11 @@ impl LogRing {
         if let Some(ref sink) = self.file_sink {
             sink.append_entry(&lvl, &msg);
         }
-        self.push_memory_only(lvl, msg);
+        self.push_memory_only(
+            chrono::Local::now().format("%H:%M:%S").to_string(),
+            lvl,
+            msg,
+        );
     }
 
     /// Pushes a raw proxy core output line to the memory ring, persisting only WARN/ERROR
@@ -71,22 +79,79 @@ impl LogRing {
                 sink.append_entry(&lvl, &format!("core: {msg}"));
             }
         }
-        self.push_memory_only(lvl, msg);
+        self.push_memory_only(
+            chrono::Local::now().format("%H:%M:%S").to_string(),
+            lvl,
+            msg,
+        );
     }
 
-    fn push_memory_only(&mut self, level: String, message: String) {
+    /// Appends an already-timestamped external entry (e.g. synced from `bypax-service`)
+    /// into the memory ring without re-writing to the local app log file.
+    pub fn push_external(
+        &mut self,
+        timestamp: impl Into<String>,
+        level: impl Into<String>,
+        message: impl Into<String>,
+    ) {
+        let ts = timestamp.into();
+        let resolved_ts = if ts.trim().is_empty() {
+            chrono::Local::now().format("%H:%M:%S").to_string()
+        } else {
+            ts
+        };
+        self.push_memory_only(resolved_ts, level.into(), message.into());
+    }
+
+    fn push_memory_only(&mut self, timestamp: String, level: String, message: String) {
+        self.next_seq = self.next_seq.saturating_add(1);
+        let seq = self.next_seq;
         if self.entries.len() >= self.cap {
             self.entries.pop_back();
         }
-        self.entries.push_front(LogEntry {
-            timestamp: chrono::Local::now().format("%H:%M:%S").to_string(),
-            level,
-            message,
-        });
+        self.entries.push_front((
+            seq,
+            LogEntry {
+                timestamp,
+                level,
+                message,
+            },
+        ));
     }
 
     pub fn snapshot(&self) -> Vec<LogEntry> {
-        self.entries.iter().cloned().collect()
+        self.entries.iter().map(|(_, e)| e.clone()).collect()
+    }
+
+    pub fn latest_seq(&self) -> u64 {
+        self.next_seq
+    }
+
+    /// Returns entries strictly newer than `since_seq` in chronological order (oldest first)
+    /// along with the cursor sequence of the last returned entry (or `latest_seq` if empty).
+    pub fn entries_since(&self, since_seq: u64, limit: usize) -> (Vec<(u64, LogEntry)>, u64) {
+        let cap = if limit == 0 {
+            500
+        } else {
+            limit.clamp(1, self.cap)
+        };
+        let mut out = Vec::new();
+        let mut cursor = since_seq;
+        for (seq, entry) in self.entries.iter().rev() {
+            if *seq <= since_seq {
+                continue;
+            }
+            out.push((*seq, entry.clone()));
+            cursor = *seq;
+            if out.len() >= cap {
+                break;
+            }
+        }
+        if out.is_empty() {
+            (out, self.next_seq)
+        } else {
+            (out, cursor)
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -107,13 +172,15 @@ fn should_persist_core_line(level: &str, message: &str) -> bool {
     if upper == "WARN" || upper == "ERROR" {
         return true;
     }
-    // Skip high-frequency per-connection INFO lines (`[<conn_id> <dur>] ...`) on disk while
-    // keeping startup/interface/listener lifecycle milestones.
-    let is_per_conn = message.starts_with('[')
+    // Skip high-frequency per-connection INFO lines (`[<conn_id> <dur>] ...` or
+    // `app-proxy: local_direct ...`) on disk while keeping startup/interface/listener
+    // lifecycle milestones and all WARN/ERROR events.
+    let is_per_conn = (message.starts_with('[')
         && message
             .as_bytes()
             .get(1)
-            .is_some_and(|b| b.is_ascii_digit());
+            .is_some_and(|b| b.is_ascii_digit()))
+        || message.starts_with("app-proxy: local_direct ");
     !is_per_conn
 }
 

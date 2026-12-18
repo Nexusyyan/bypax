@@ -662,8 +662,9 @@ async fn dispatch_ctl_request(
         }
 
         CtlRequest::GetLogs { level, limit } => {
+            state.sync_service_logs().await;
             let min_rank = level.as_deref().map(log_level_rank).unwrap_or(0);
-            let max_items = limit.unwrap_or(100).min(1000);
+            let max_items = limit.unwrap_or(100).min(5000);
             let mut entries = state
                 .logs
                 .lock()

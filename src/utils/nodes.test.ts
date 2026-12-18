@@ -520,6 +520,54 @@ describe("Bypax frontend utilities, brand hygiene & i18n parity", () => {
     expect(humanized).toBe(
       "outbound/vless[edge-us REALITY (Edge)]: outbound connection via [Auto Australia]"
     );
+
+    const localDirectExit = formatConnectionExit(["local_direct"], nodeById, exitLabels);
+    expect(localDirectExit).toMatchObject({ label: "Direct", kind: "direct" });
+    const localRejectExit = formatConnectionExit(["local_reject"], nodeById, exitLabels);
+    expect(localRejectExit).toMatchObject({ label: "Blocked", kind: "reject" });
+
+    const mockAppRules = [
+      {
+        id: "ap-steam",
+        name: "Steam",
+        enabled: true,
+        priority: 10,
+        presetId: "steam",
+        processNames: ["steam.exe", "steamwebhelper.exe"],
+        pathPrefixes: [],
+        pathContains: ["\\Steam\\"],
+        macBundlePaths: ["/Applications/Steam.app"],
+        ignoredExternalChildren: [],
+        includeChildren: true,
+        domains: [],
+        dstCidrs: [],
+        dstPorts: [],
+        protocols: ["tcp", "udp"],
+        target: "direct",
+        notes: "",
+      },
+    ];
+    const steamMixedAppRule = formatConnectionRule(
+      "inbound=in-10808 && (process_name=[steam.exe steamwebhelper.exe] || process_path_regex=[(?i)\\\\Steam\\\\]) => route(direct)",
+      rules,
+      [],
+      { ...ruleLabels, appRulePrefix: "App Rule", appUnmatchedDirect: "App Proxy unmatched (Direct)" },
+      {},
+      true,
+      mockAppRules
+    );
+    expect(steamMixedAppRule.label).toBe("App Rule \u00b7 Steam");
+
+    const unmatchedTun = formatConnectionRule(
+      "inbound=tun-in (unmatched direct)",
+      rules,
+      [],
+      { ...ruleLabels, appUnmatchedDirect: "App Proxy unmatched (Direct)" },
+      {},
+      true,
+      mockAppRules
+    );
+    expect(unmatchedTun.label).toBe("App Proxy unmatched (Direct)");
   });
 
   it("extracts regional flag emojis cleanly for Windows SVG flag rendering and scales delay thresholds", () => {

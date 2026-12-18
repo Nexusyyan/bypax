@@ -137,6 +137,8 @@ pub struct AppProxyLocalConnectionDto {
     pub upload_bytes: u64,
     pub download_bytes: u64,
     pub started_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closed_at: Option<String>,
     pub active: bool,
 }
 
@@ -151,7 +153,19 @@ pub struct AppProxyLocalStatsDto {
     pub proxied_connections: u64,
     pub active_proxied_connections: u64,
     #[serde(default)]
+    pub latest_closed_seq: u64,
+    #[serde(default)]
     pub local_connections: Vec<AppProxyLocalConnectionDto>,
+}
+
+/// Sequenced log entry returned by `bypax-service` for incremental GUI synchronization.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServiceLogEntryDto {
+    pub seq: u64,
+    pub timestamp: String,
+    pub level: String,
+    pub message: String,
 }
 
 /// Driver / platform backend probe report returned by `ProbeDriver`.
@@ -256,6 +270,18 @@ pub enum ServiceCommand {
     LookupAppProxyOrigins {
         local_ports: Vec<u16>,
     },
+    GetAppProxyClosed {
+        #[serde(default)]
+        since_seq: u64,
+        #[serde(default)]
+        limit: usize,
+    },
+    GetLogs {
+        #[serde(default)]
+        since_seq: u64,
+        #[serde(default)]
+        limit: usize,
+    },
     ProbeDriver {
         #[serde(default)]
         windivert_dir: Option<String>,
@@ -295,6 +321,14 @@ pub struct ServiceResponse {
     pub driver: Option<DriverProbeDto>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub processes: Option<Vec<ProcessInfoDto>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logs: Option<Vec<ServiceLogEntryDto>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_log_seq: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closed_connections: Option<Vec<AppProxyLocalConnectionDto>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_closed_seq: Option<u64>,
 }
 
 pub type IpcResponse = ServiceResponse;
@@ -315,6 +349,10 @@ impl ServiceResponse {
             origins: None,
             driver: None,
             processes: None,
+            logs: None,
+            latest_log_seq: None,
+            closed_connections: None,
+            latest_closed_seq: None,
         }
     }
 
@@ -333,6 +371,10 @@ impl ServiceResponse {
             origins: None,
             driver: None,
             processes: None,
+            logs: None,
+            latest_log_seq: None,
+            closed_connections: None,
+            latest_closed_seq: None,
         }
     }
 }

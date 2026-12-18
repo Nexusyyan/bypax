@@ -1,4 +1,5 @@
 import type {
+  AppProxyRule,
   AppProxyStatusDto,
   CaptureMode,
   DriverProbeDto,
@@ -831,10 +832,10 @@ export function formatConnectionExit(
   }
 
   const primary = chain[0];
-  if (primary === "direct") {
-    return { label: labels.direct, groupHint, kind: "direct", rawTag: "direct" };
+  if (primary === "direct" || primary === "local_direct") {
+    return { label: labels.direct, groupHint, kind: "direct", rawTag: primary };
   }
-  if (primary === "reject" || primary === "block") {
+  if (primary === "reject" || primary === "block" || primary === "local_reject") {
     return { label: labels.reject, groupHint, kind: "reject", rawTag: primary };
   }
 
@@ -853,6 +854,8 @@ export interface RuleDisplayLabels {
   portRulePrefix: string;
   domainRuleFallback: string;
   processRuleFallback: string;
+  appRulePrefix?: string;
+  appUnmatchedDirect?: string;
 }
 
 export interface FormattedRule {
@@ -885,13 +888,59 @@ function localizedRuleTitle(
   return presetTitles[rule.id] ?? (useEnglish ? rule.titleEn : rule.title);
 }
 
+function matchAppRuleFromCompiledExpr(
+  rawRule: string,
+  appRules: AppProxyRule[],
+): AppProxyRule | undefined {
+  if (appRules.length === 0) return undefined;
+  const lowerRule = rawRule.toLowerCase();
+
+  const procBracket = rawRule.match(/process_name=\[([^\]]+)\]/);
+  const procSingle = rawRule.match(/process_name=([^\s)&|\]]+)/);
+  const procTokens = new Set<string>();
+  if (procBracket) {
+    for (const tok of procBracket[1].trim().split(/\s+/)) {
+      const clean = tok.replace(/\.\.\.$/, "").trim().toLowerCase();
+      if (clean) procTokens.add(clean);
+    }
+  } else if (procSingle) {
+    const clean = procSingle[1].replace(/\.\.\.$/, "").trim().toLowerCase();
+    if (clean) procTokens.add(clean);
+  }
+
+  if (procTokens.size > 0) {
+    const byProc = appRules.find((ar) =>
+      ar.processNames.some((p) => procTokens.has(p.trim().toLowerCase())),
+    );
+    if (byProc) return byProc;
+  }
+
+  if (lowerRule.includes("process_path_regex=")) {
+    const normalizedRule = lowerRule.replace(/\\\\/g, "\\");
+    const byPath = appRules.find((ar) => {
+      const hints = [
+        ...ar.pathContains,
+        ...ar.pathPrefixes,
+        ...ar.macBundlePaths,
+      ]
+        .map((h) => h.trim().toLowerCase().replace(/^\\+|\\+$/g, ""))
+        .filter((h) => h.length >= 2);
+      return hints.some((h) => normalizedRule.includes(h));
+    });
+    if (byPath) return byPath;
+  }
+
+  return undefined;
+}
+
 export function formatConnectionRule(
   rawRule: string,
   rules: SimpleRoutingRule[],
   extraPorts: InboundPort[],
   labels: RuleDisplayLabels,
   presetTitles: Record<string, string>,
-  useEnglish: boolean
+  useEnglish: boolean,
+  appRules: AppProxyRule[] = [],
 ): FormattedRule {
   const trimmed = (rawRule || "").trim();
   if (!trimmed || trimmed.toLowerCase() === "final") {
@@ -899,6 +948,14 @@ export function formatConnectionRule(
       label: labels.defaultFallback,
       raw: trimmed || "final",
       kind: "fallback",
+    };
+  }
+
+  if (trimmed === "inbound=tun-in (unmatched direct)") {
+    return {
+      label: labels.appUnmatchedDirect || labels.directMode,
+      raw: trimmed,
+      kind: "rule",
     };
   }
 
@@ -997,11 +1054,24 @@ export function formatConnectionRule(
     };
   }
 
-  if (trimmed.includes("process_name=")) {
+  if (trimmed.includes("process_name=") || trimmed.includes("process_path_regex=")) {
+    const matchedApp = matchAppRuleFromCompiledExpr(trimmed, appRules);
+    if (matchedApp) {
+      const prefix = labels.appRulePrefix || labels.processRuleFallback;
+      return {
+        label: `${prefix} \u00b7 ${matchedApp.name}`,
+        raw: trimmed,
+        kind: "rule",
+      };
+    }
+
     const procMatch = trimmed.match(/process_name=\[([^\]]+)\]/);
+    const procSingle = trimmed.match(/process_name=([^\s)&|\]]+)/);
     const procTokens = procMatch
       ? procMatch[1].trim().split(/\s+/).map((s) => s.toLowerCase())
-      : [];
+      : procSingle
+        ? [procSingle[1].trim().toLowerCase()]
+        : [];
     const found = rules.find((r) =>
       r.processNames.some((p) => procTokens.includes(p.toLowerCase()))
     );

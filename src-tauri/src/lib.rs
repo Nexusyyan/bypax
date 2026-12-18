@@ -506,12 +506,13 @@ pub fn run() {
                 }
             });
 
-            // Lightweight background collector: persists closed connections in batches, keeps
-            // tray tooltip/icon updated (with change deduplication), and adapts polling cadence
-            // between visible (2s) and tray-idle (6s) states.
+            // Single-source adaptive background collector: persists closed core & local App Proxy
+            // connections, syncs privileged service logs, keeps tray tooltip/icon updated (with
+            // change deduplication), and adapts polling cadence across visible (1s), tray-active
+            // transfer (2s), and tray-idle (6s) states.
             let bg_handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
-                let mut interval = tokio::time::interval(Duration::from_secs(2));
+                let mut interval = tokio::time::interval(Duration::from_secs(1));
                 interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                 let mut idle_tick_counter: u64 = 0;
                 loop {
@@ -563,7 +564,12 @@ pub fn run() {
                     let any_ui_visible = tray::has_visible_window(&bg_handle);
                     if !any_ui_visible {
                         idle_tick_counter = idle_tick_counter.wrapping_add(1);
-                        if idle_tick_counter % 3 != 1 {
+                        let traffic_busy = state.last_known_traffic().is_some_and(|t| {
+                            t.down_bytes_per_sec.saturating_add(t.up_bytes_per_sec) >= 32 * 1024
+                                || t.active_connections > 0
+                        });
+                        let stride = if running && traffic_busy { 2 } else { 6 };
+                        if idle_tick_counter % stride != 1 {
                             continue;
                         }
                     } else {
@@ -577,36 +583,23 @@ pub fn run() {
                         .ok()
                         .and_then(|g| g.as_ref().map(|_| true))
                         .unwrap_or(false);
-                    let (control_port, sys_proxy, main_node_name) = state
+                    let (sys_proxy, main_node_name) = state
                         .store
                         .lock()
                         .ok()
                         .and_then(|store| {
                             let settings = store.load_settings().ok()?;
                             let active = store.get_main_target_label(&settings);
-                            Some((settings.control_port, settings.system_proxy_enabled, active))
+                            Some((settings.system_proxy_enabled, active))
                         })
-                        .unwrap_or((9090, false, String::new()));
+                        .unwrap_or((false, String::new()));
 
                     let takeover_active = sys_proxy || capture != CaptureMode::Off;
                     tray::update_tray_icon_state(&bg_handle, takeover_active, has_warn);
 
+                    let _ = state.collect_live_monitor_snapshot(None).await;
+
                     if running {
-                        if let Ok(client) = state.control_client(control_port) {
-                            if let Ok((mut conns, up_total, down_total, mem)) =
-                                client.get_connections().await
-                            {
-                                state.enrich_connections_origins_only(&mut conns).await;
-                                state.update_traffic_sample(
-                                    true,
-                                    up_total,
-                                    down_total,
-                                    mem,
-                                    conns.len(),
-                                );
-                                state.record_connections_snapshot(&conns);
-                            }
-                        }
                         let capture_suffix = match capture {
                             CaptureMode::Tun => " [TUN]",
                             CaptureMode::Apps => " [Apps]",
@@ -625,7 +618,6 @@ pub fn run() {
                         };
                         tray::update_tray_tooltip(&bg_handle, &tip);
                     } else {
-                        state.update_traffic_sample(false, 0, 0, 0, 0);
                         tray::update_tray_tooltip(&bg_handle, "Bypax - Stopped");
                     }
                 }

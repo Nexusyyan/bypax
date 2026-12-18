@@ -352,11 +352,6 @@ pub async fn get_bootstrap_state(state: State<'_, AppState>) -> Result<Bootstrap
     }
     let rule_sets = state.rule_cache.list_cached();
     let compiled = state.compile_current()?;
-    let logs = state
-        .logs
-        .lock()
-        .map(|l| l.snapshot())
-        .unwrap_or_default();
 
     let app_update_state = state
         .app_update_state
@@ -376,6 +371,12 @@ pub async fn get_bootstrap_state(state: State<'_, AppState>) -> Result<Bootstrap
         .probe_windivert_with_service(None, service_status.connected)
         .await;
     let app_proxy_status = state.query_app_proxy_status().await;
+    state.sync_service_logs().await;
+    let logs = state
+        .logs
+        .lock()
+        .map(|l| l.snapshot())
+        .unwrap_or_default();
     let group_states = state.query_live_group_states().await;
     let cli_info = state.get_cli_integration_info();
 
@@ -3751,53 +3752,9 @@ pub async fn get_live_traffic(state: State<'_, AppState>) -> Result<LiveTrafficP
 
 #[tauri::command]
 pub async fn get_live_monitor(state: State<'_, AppState>) -> Result<LiveMonitorPayload, String> {
-    let running = state.is_core_running();
-    let control_port = state
-        .store
-        .lock()
-        .ok()
-        .and_then(|s| s.load_settings().ok())
-        .map(|s| s.control_port)
-        .unwrap_or(9090);
-
-    let mut connections = Vec::new();
-
-    if running {
-        if let Ok(client) = state.control_client(control_port) {
-            if let Ok((mut conns, up_total, down_total, mem)) = client.get_connections().await {
-                let (app_proxy_status, local_direct_bytes, local_reject_count) =
-                    state.enrich_connections_with_origins(&mut conns).await;
-                state.record_connections_snapshot(&conns);
-                let active_count = conns.len();
-                let traffic =
-                    state.update_traffic_sample(true, up_total, down_total, mem, active_count);
-                connections = conns;
-
-                let logs = state
-                    .logs
-                    .lock()
-                    .map(|l| l.snapshot())
-                    .unwrap_or_default();
-                let group_states = state.query_live_group_states().await;
-
-                return Ok(LiveMonitorPayload {
-                    core_running: running,
-                    traffic,
-                    connections,
-                    logs,
-                    app_proxy_status,
-                    local_direct_bytes,
-                    local_reject_count,
-                    group_states,
-                });
-            }
-        }
-    }
-
-    let traffic = state.update_traffic_sample(running, 0, 0, 0, 0);
-    let (app_proxy_status, local_direct_bytes, local_reject_count) =
-        state.enrich_connections_with_origins(&mut connections).await;
-
+    let snap = state
+        .collect_live_monitor_snapshot(Some(Duration::from_millis(450)))
+        .await;
     let logs = state
         .logs
         .lock()
@@ -3806,13 +3763,13 @@ pub async fn get_live_monitor(state: State<'_, AppState>) -> Result<LiveMonitorP
     let group_states = state.query_live_group_states().await;
 
     Ok(LiveMonitorPayload {
-        core_running: running,
-        traffic,
-        connections,
+        core_running: snap.core_running,
+        traffic: snap.traffic,
+        connections: snap.connections,
         logs,
-        app_proxy_status,
-        local_direct_bytes,
-        local_reject_count,
+        app_proxy_status: snap.app_proxy_status,
+        local_direct_bytes: snap.local_direct_bytes,
+        local_reject_count: snap.local_reject_count,
         group_states,
     })
 }
@@ -4009,13 +3966,14 @@ pub async fn probe_group_now(
 }
 
 #[tauri::command]
-pub fn get_connection_history(
+pub async fn get_connection_history(
     state: State<'_, AppState>,
     query: String,
     page: usize,
     page_size: usize,
     sort_by: Option<String>,
 ) -> Result<ConnectionHistoryPage, String> {
+    state.sync_closed_app_proxy_connections().await;
     state.flush_pending_history();
     let store = state
         .store
@@ -4035,7 +3993,7 @@ pub fn get_connection_history(
 }
 
 #[tauri::command]
-pub fn get_platform_traffic(
+pub async fn get_platform_traffic(
     state: State<'_, AppState>,
     range: String,
 ) -> Result<PlatformTrafficPayload, String> {
@@ -4053,6 +4011,7 @@ pub fn get_platform_traffic(
         _ => None,
     };
 
+    state.sync_closed_app_proxy_connections().await;
     state.flush_pending_history();
     let stored = {
         let store = state

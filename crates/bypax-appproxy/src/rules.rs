@@ -414,15 +414,10 @@ impl RuleEngine {
                     };
                 }
                 Some("direct") => {
-                    if !rule.domains.is_empty() && tuple.protocol == TransportProtocol::Tcp {
-                        return L4RouteDecision::InspectDirect {
-                            rule_id: rule.id.clone(),
-                            rule_name: rule.name.clone(),
-                            matched_ancestor,
-                        };
-                    }
-                    return L4RouteDecision::Direct {
-                        reason: "matched_direct_rule",
+                    return L4RouteDecision::InspectDirect {
+                        rule_id: rule.id.clone(),
+                        rule_name: rule.name.clone(),
+                        matched_ancestor,
                     };
                 }
                 _ => {
@@ -2725,5 +2720,61 @@ mod tests {
         .unwrap()
         .with_exempt_exe_paths(cfg.exempt_exe_paths);
         assert!(engine.exempt_exe_paths().is_empty());
+    }
+
+    #[test]
+    fn explicit_direct_app_rule_uses_observable_inspect_direct_while_unmatched_stays_fast_direct() {
+        let steam_rule = preset_to_rule("steam", "direct", 1).unwrap();
+        let bindings = build_app_proxy_target_bindings(std::slice::from_ref(&steam_rule), &[], &[]);
+        let wire_rules = vec![AppProxyRuleWire::from(&steam_rule)];
+        let engine = RuleEngine::from_wire(&wire_rules, &bindings, true, &[]).unwrap();
+
+        let tracker = MockProcessTracker::with_processes([
+            ProcessInfo {
+                pid: 2001,
+                parent_pid: 4,
+                name: "steam.exe".into(),
+                exe_path: Some(r"C:\Program Files (x86)\Steam\steam.exe".into()),
+            },
+            ProcessInfo {
+                pid: 2002,
+                parent_pid: 4,
+                name: "notepad.exe".into(),
+                exe_path: Some(r"C:\Windows\System32\notepad.exe".into()),
+            },
+        ]);
+
+        let tcp_dst = tcp_tuple([203, 0, 113, 10], 80);
+        assert!(matches!(
+            engine.evaluate_l4(Some(2001), &tcp_dst, &tracker),
+            L4RouteDecision::InspectDirect { ref rule_name, .. } if rule_name == "Steam"
+        ));
+
+        let udp_dst = FiveTuple {
+            protocol: TransportProtocol::Udp,
+            src_ip: IpAddr::V4(Ipv4Addr::new(192, 168, 1, 5)),
+            src_port: 55100,
+            dst_ip: IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10)),
+            dst_port: 27015,
+        };
+        assert!(matches!(
+            engine.evaluate_l4(Some(2001), &udp_dst, &tracker),
+            L4RouteDecision::InspectDirect { ref rule_name, .. } if rule_name == "Steam"
+        ));
+
+        // Unmatched processes remain zero-overhead pass-through direct.
+        assert_eq!(
+            engine.evaluate_l4(Some(2002), &tcp_dst, &tracker),
+            L4RouteDecision::Direct {
+                reason: "default_direct",
+            }
+        );
+
+        // LAN destinations still bypass before rule matching.
+        let lan_dst = tcp_tuple([192, 168, 1, 20], 445);
+        assert_eq!(
+            engine.evaluate_l4(Some(2001), &lan_dst, &tracker),
+            L4RouteDecision::Direct { reason: "lan_cidr" }
+        );
     }
 }

@@ -4,12 +4,14 @@ use bypax_appproxy::engine::AppProxyEngine;
 use bypax_appproxy::engine::AppProxyHandle;
 use bypax_appproxy::process::{ProcessTracker, SnapshotProcessTracker};
 use bypax_appproxy::rules::RuleEngine;
+use bypax_appproxy::telemetry::AppProxyTelemetry;
+use bypax_core::logging::{logs_dir_from_runtime_dir, RotatingLogFile, DEFAULT_MAX_LOG_BYTES};
 use bypax_core::netguard::NetGuard;
 use bypax_core::storage::DataPaths;
 use bypax_core::supervisor::{CoreSupervisor, LogRing, MAX_LOG_RING_ENTRIES};
 use bypax_ipc::{
     AppProxyStartConfig, AppProxyStatusDto, CoreStatusDto, ProcessInfoDto, ServiceCommand,
-    ServiceEnvelope, ServiceHandler, ServiceResponse, HEARTBEAT_TIMEOUT_SECS,
+    ServiceEnvelope, ServiceHandler, ServiceLogEntryDto, ServiceResponse, HEARTBEAT_TIMEOUT_SECS,
 };
 #[cfg(windows)]
 use bypax_windivert::WinDivertCaptureEngine;
@@ -34,6 +36,7 @@ struct RunningAppProxy {
 
 struct InnerState {
     expected_token: String,
+    logs: Arc<Mutex<LogRing>>,
     supervisor: CoreSupervisor,
     tun_active: bool,
     netguard: NetGuard,
@@ -41,6 +44,7 @@ struct InnerState {
     missed_heartbeat_ticks: u8,
     gui_pid: Option<u32>,
     app_proxy: Option<RunningAppProxy>,
+    last_app_proxy_telemetry: Option<Arc<AppProxyTelemetry>>,
     last_app_proxy_error: Option<String>,
     last_app_proxy_error_kind: Option<String>,
 }
@@ -63,11 +67,20 @@ impl ServiceController {
     }
 
     pub fn new_with_runtime_dir(runtime_dir: PathBuf, expected_token: String) -> Arc<Self> {
-        let logs = Arc::new(Mutex::new(LogRing::new(MAX_LOG_RING_ENTRIES)));
+        let log_file = RotatingLogFile::open(
+            logs_dir_from_runtime_dir(&runtime_dir).join("bypax-service-core.log"),
+            DEFAULT_MAX_LOG_BYTES,
+        )
+        .ok();
+        let logs = Arc::new(Mutex::new(match log_file {
+            Some(sink) => LogRing::with_file_sink(MAX_LOG_RING_ENTRIES, sink),
+            None => LogRing::new(MAX_LOG_RING_ENTRIES),
+        }));
         let tracker = Arc::new(SnapshotProcessTracker::default());
         Arc::new(Self {
             inner: Mutex::new(InnerState {
                 expected_token,
+                logs: Arc::clone(&logs),
                 supervisor: CoreSupervisor::new(runtime_dir.clone(), logs),
                 tun_active: false,
                 netguard: NetGuard::new(&runtime_dir),
@@ -75,12 +88,21 @@ impl ServiceController {
                 missed_heartbeat_ticks: 0,
                 gui_pid: None,
                 app_proxy: None,
+                last_app_proxy_telemetry: None,
                 last_app_proxy_error: None,
                 last_app_proxy_error_kind: None,
             }),
             capture_mutex: tokio::sync::Mutex::new(()),
             tracker,
         })
+    }
+
+    pub fn push_service_log(&self, level: &str, message: impl Into<String>) {
+        if let Ok(st) = self.inner.lock() {
+            if let Ok(mut guard) = st.logs.lock() {
+                guard.push(level, message);
+            }
+        }
     }
 
     /// Binds this controller to a specific parent GUI PID before IPC starts.
@@ -314,7 +336,12 @@ impl ServiceController {
                 let _ = tx.send(());
             }
             let _ = tokio::time::timeout(Duration::from_secs(3), running.task).await;
+            running.handle.telemetry().close_all_active();
+            if let Ok(mut st) = self.inner.lock() {
+                st.last_app_proxy_telemetry = Some(running.handle.telemetry());
+            }
             info!("bypax-service: stopped App Proxy engine");
+            self.push_service_log("INFO", "bypax-service: stopped App Proxy engine");
         }
     }
 
@@ -390,7 +417,18 @@ impl ServiceController {
                 capture,
                 Arc::clone(&self.tracker) as Arc<dyn ProcessTracker>,
             ) {
-                Ok(e) => e,
+                Ok(e) => {
+                    let logs_arc = self.inner.lock().ok().map(|st| Arc::clone(&st.logs));
+                    if let Some(logs_arc) = logs_arc {
+                        e.with_log_sink(Arc::new(move |level, message| {
+                            if let Ok(mut guard) = logs_arc.lock() {
+                                guard.push_core_line(level, message);
+                            }
+                        }))
+                    } else {
+                        e
+                    }
+                }
                 Err(err) => {
                     let msg = format!("Failed to compile App Proxy rules: {err}");
                     if let Ok(mut st) = self.inner.lock() {
@@ -418,6 +456,7 @@ impl ServiceController {
                         st.last_app_proxy_error_kind = None;
                         st.last_heartbeat = Some(Instant::now());
                         st.missed_heartbeat_ticks = 0;
+                        st.last_app_proxy_telemetry = Some(handle.telemetry());
                         st.app_proxy = Some(RunningAppProxy {
                             handle,
                             shutdown_tx: Some(shutdown_tx),
@@ -427,6 +466,7 @@ impl ServiceController {
                             dead_core_ticks: 0,
                         });
                     }
+                    self.push_service_log("INFO", "bypax-service: started WinDivert App Proxy engine");
                     let mut resp = ServiceResponse::success(id, "App Proxy started");
                     resp.app_proxy_status = Some(self.build_app_proxy_status());
                     resp
@@ -805,6 +845,52 @@ impl ServiceHandler for ServiceController {
                         .unwrap_or_default();
                     let mut resp = ServiceResponse::success(env.id, "ok");
                     resp.origins = Some(origins);
+                    (resp, false)
+                }
+                ServiceCommand::GetAppProxyClosed { since_seq, limit } => {
+                    let (closed, latest_seq) = self
+                        .inner
+                        .lock()
+                        .ok()
+                        .and_then(|st| {
+                            if let Some(ref running) = st.app_proxy {
+                                Some(running.handle.closed_connections_since(since_seq, limit))
+                            } else {
+                                st.last_app_proxy_telemetry
+                                    .as_ref()
+                                    .map(|tel| tel.closed_since(since_seq, limit))
+                            }
+                        })
+                        .unwrap_or((Vec::new(), 0));
+                    let mut resp = ServiceResponse::success(env.id, "ok");
+                    resp.closed_connections = Some(closed);
+                    resp.latest_closed_seq = Some(latest_seq);
+                    (resp, false)
+                }
+                ServiceCommand::GetLogs { since_seq, limit } => {
+                    let (entries, latest_seq) = self
+                        .inner
+                        .lock()
+                        .ok()
+                        .and_then(|st| {
+                            st.logs
+                                .lock()
+                                .ok()
+                                .map(|ring| ring.entries_since(since_seq, limit))
+                        })
+                        .unwrap_or((Vec::new(), 0));
+                    let dto_entries: Vec<ServiceLogEntryDto> = entries
+                        .into_iter()
+                        .map(|(seq, entry)| ServiceLogEntryDto {
+                            seq,
+                            timestamp: entry.timestamp,
+                            level: entry.level,
+                            message: entry.message,
+                        })
+                        .collect();
+                    let mut resp = ServiceResponse::success(env.id, "ok");
+                    resp.logs = Some(dto_entries);
+                    resp.latest_log_seq = Some(latest_seq);
                     (resp, false)
                 }
                 ServiceCommand::ProbeDriver { windivert_dir } => {
@@ -1316,5 +1402,105 @@ mod tests {
 
         watchdog.abort();
         let _ = watchdog.await;
+    }
+
+    #[tokio::test]
+    async fn service_controller_streams_logs_and_closed_local_connections_by_cursor() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = DataPaths::from_root(tmp.path().to_path_buf(), true).unwrap();
+        let token = generate_session_token();
+        let ctrl = ServiceController::new(&paths, token.clone());
+
+        ctrl.push_service_log("INFO", "service log line 1");
+        ctrl.push_service_log("WARN", "service log line 2");
+
+        let tel = AppProxyTelemetry::new();
+        let lid = tel.open_local_direct(
+            Some(9001),
+            "steam.exe".into(),
+            Some("Steam".into()),
+            vec!["Steam".into(), "steam.exe".into()],
+            "xz.sycontroller.com:80".into(),
+            "Steam".into(),
+        );
+        tel.add_local_direct_bytes(&lid, 512, 2_097_152);
+        tel.close_local_direct(&lid);
+        ctrl.inner.lock().unwrap().last_app_proxy_telemetry = Some(tel);
+
+        #[cfg(windows)]
+        let ep = format!(r"\\.\pipe\bypax-svc-logs-{}", std::process::id());
+        #[cfg(unix)]
+        let ep = tmp.path().join("svc-logs.sock").to_string_lossy().to_string();
+
+        let server = ServiceIpcServer::new(ep.clone(), PipeAclMode::PrivilegedService, ctrl.clone());
+        let (tx, rx) = oneshot::channel();
+        let task = tokio::spawn(server.run(rx));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let r1 = send_service_request(
+            &ep,
+            &ServiceEnvelope {
+                id: "logs-1".into(),
+                session_token: token.clone(),
+                command: ServiceCommand::GetLogs {
+                    since_seq: 0,
+                    limit: 1,
+                },
+            },
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+        assert!(r1.ok);
+        let logs1 = r1.logs.unwrap();
+        assert_eq!(logs1.len(), 1);
+        assert_eq!(logs1[0].message, "service log line 1");
+        let seq1 = r1.latest_log_seq.unwrap();
+        assert_eq!(seq1, 1);
+
+        let r2 = send_service_request(
+            &ep,
+            &ServiceEnvelope {
+                id: "logs-2".into(),
+                session_token: token.clone(),
+                command: ServiceCommand::GetLogs {
+                    since_seq: seq1,
+                    limit: 10,
+                },
+            },
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+        assert!(r2.ok);
+        let logs2 = r2.logs.unwrap();
+        assert_eq!(logs2.len(), 1);
+        assert_eq!(logs2[0].message, "service log line 2");
+        assert_eq!(r2.latest_log_seq.unwrap(), 2);
+
+        let closed_resp = send_service_request(
+            &ep,
+            &ServiceEnvelope {
+                id: "closed-1".into(),
+                session_token: token.clone(),
+                command: ServiceCommand::GetAppProxyClosed {
+                    since_seq: 0,
+                    limit: 50,
+                },
+            },
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+        assert!(closed_resp.ok);
+        let closed = closed_resp.closed_connections.unwrap();
+        assert_eq!(closed.len(), 1);
+        assert_eq!(closed[0].destination, "xz.sycontroller.com:80");
+        assert_eq!(closed[0].download_bytes, 2_097_152);
+        assert!(!closed[0].active);
+        assert_eq!(closed_resp.latest_closed_seq.unwrap(), 1);
+
+        let _ = tx.send(());
+        let _ = task.await;
     }
 }

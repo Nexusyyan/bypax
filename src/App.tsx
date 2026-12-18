@@ -927,7 +927,8 @@ export default function App() {
       }
     };
     void poll();
-    const timer = window.setInterval(() => void poll(), 2000);
+    const pollMs = activeTab === "monitor" ? 1500 : 2000;
+    const timer = window.setInterval(() => void poll(), pollMs);
     return () => {
       alive = false;
       window.clearInterval(timer);
@@ -3136,6 +3137,7 @@ export default function App() {
               nodes={nodes}
               chains={chains}
               rules={rules}
+              appRules={appRules}
               extraPorts={extraPorts}
               connections={connections}
               logs={logs}

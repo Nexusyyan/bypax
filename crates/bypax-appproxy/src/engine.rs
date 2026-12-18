@@ -3,10 +3,12 @@ use crate::netstack::{NetstackInput, TcpNetstack};
 use crate::origin::OriginRegistry;
 use crate::process::ProcessTracker;
 use crate::rules::{L4RouteDecision, RuleEngine};
-use crate::telemetry::AppProxyTelemetry;
+use crate::telemetry::{AppProxyTelemetry, TelemetryLogSink};
 use crate::udp_relay::{UdpPacketContext, UdpRelay};
 use anyhow::Result;
-use bypax_ipc::{AppProxyLocalStatsDto, AppProxyStartConfig, FlowOriginDto};
+use bypax_ipc::{
+    AppProxyLocalConnectionDto, AppProxyLocalStatsDto, AppProxyStartConfig, FlowOriginDto,
+};
 use dashmap::DashMap;
 use std::net::SocketAddr;
 use std::sync::{Arc, RwLock};
@@ -29,6 +31,7 @@ struct CachedFlow {
     ancestor_app: Option<String>,
     ancestor_chain: Vec<String>,
     intercepted_tcp: bool,
+    local_direct_id: Option<String>,
     last_seen: Instant,
 }
 
@@ -59,7 +62,15 @@ impl AppProxyHandle {
             *guard = Arc::new(built);
         }
         // Keep active intercepted TCP sockets intact while clearing Direct/Reject/UDP decisions.
-        self.flow_cache.retain(|_, v| v.intercepted_tcp);
+        let telemetry = Arc::clone(&self.telemetry);
+        self.flow_cache.retain(|_, v| {
+            if !v.intercepted_tcp {
+                if let Some(ref lid) = v.local_direct_id {
+                    telemetry.close_local_direct(lid);
+                }
+            }
+            v.intercepted_tcp
+        });
         info!(active_rules, "hot-reloaded bypax-appproxy rules");
         Ok(())
     }
@@ -80,6 +91,18 @@ impl AppProxyHandle {
 
     pub fn stats_snapshot(&self) -> AppProxyLocalStatsDto {
         self.telemetry.snapshot()
+    }
+
+    pub fn closed_connections_since(
+        &self,
+        since_seq: u64,
+        limit: usize,
+    ) -> (Vec<AppProxyLocalConnectionDto>, u64) {
+        self.telemetry.closed_since(since_seq, limit)
+    }
+
+    pub fn telemetry(&self) -> Arc<AppProxyTelemetry> {
+        Arc::clone(&self.telemetry)
     }
 
     pub fn active_rule_count(&self) -> usize {
@@ -155,6 +178,11 @@ impl AppProxyEngine {
             origins: Arc::new(OriginRegistry::new()),
             telemetry: AppProxyTelemetry::new(),
         })
+    }
+
+    pub fn with_log_sink(self, sink: TelemetryLogSink) -> Self {
+        self.telemetry.set_log_sink(sink);
+        self
     }
 
     pub fn handle(&self) -> AppProxyHandle {
@@ -260,7 +288,16 @@ impl AppProxyEngine {
                 }
                 _ = gc_interval.tick() => {
                     let now = Instant::now();
-                    self.flow_cache.retain(|_, v| now.duration_since(v.last_seen) < FLOW_CACHE_TTL);
+                    let telemetry = Arc::clone(&self.telemetry);
+                    self.flow_cache.retain(|_, v| {
+                        let keep = now.duration_since(v.last_seen) < FLOW_CACHE_TTL;
+                        if !keep {
+                            if let Some(ref lid) = v.local_direct_id {
+                                telemetry.close_local_direct(lid);
+                            }
+                        }
+                        keep
+                    });
                     self.origins.gc_expired();
                 }
                 maybe_pkt = pkt_rx.recv() => {
@@ -288,6 +325,7 @@ impl AppProxyEngine {
             );
         }
         self.flow_cache.clear();
+        self.telemetry.close_all_active();
         // Drop the packet receiver before shutting down WinDivert so capture threads blocked on
         // `blocking_send` wake immediately and can be joined without deadlocking.
         drop(pkt_rx);
@@ -443,6 +481,25 @@ fn classify_and_cache(ctx: &EngineCtx, pid: Option<u32>, tuple: &FiveTuple) -> C
             L4RouteDecision::Proxy { .. } | L4RouteDecision::InspectDirect { .. }
         );
 
+    // Explicit direct UDP flows stay on the zero-overhead pass-through path while still
+    // recording process/rule/destination observability in AppProxyTelemetry.
+    let local_direct_id = if tuple.protocol == TransportProtocol::Udp {
+        if let L4RouteDecision::InspectDirect { ref rule_name, .. } = decision {
+            Some(ctx.telemetry.open_local_direct(
+                pid,
+                process_name.clone(),
+                ancestor_app.clone(),
+                ancestor_chain.clone(),
+                SocketAddr::new(tuple.dst_ip, tuple.dst_port).to_string(),
+                rule_name.clone(),
+            ))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     let entry = CachedFlow {
         decision,
         pid,
@@ -451,6 +508,7 @@ fn classify_and_cache(ctx: &EngineCtx, pid: Option<u32>, tuple: &FiveTuple) -> C
         ancestor_app,
         ancestor_chain,
         intercepted_tcp,
+        local_direct_id,
         last_seen: Instant::now(),
     };
     ctx.flow_cache.insert(*tuple, entry.clone());
@@ -490,6 +548,12 @@ fn apply_decision(
             ..
         } => {
             if tuple.protocol != TransportProtocol::Tcp || !entry.intercepted_tcp {
+                if let Some(ref lid) = entry.local_direct_id {
+                    let payload_bytes = pkt.payload.len().saturating_sub(l4_payload_offset) as u64;
+                    if payload_bytes > 0 {
+                        ctx.telemetry.add_local_direct_bytes(lid, payload_bytes, 0);
+                    }
+                }
                 let _ = ctx.capture.inject(&pkt.payload, &pkt.meta);
                 return;
             }
