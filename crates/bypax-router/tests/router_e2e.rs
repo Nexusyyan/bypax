@@ -290,6 +290,54 @@ async fn router_http_rpc_auth_groups_ports_and_subscription_export_e2e() -> anyh
         .await?;
     assert!(undos.is_array());
 
+    // 10. Verify preferred Bearer auth on subscription export and single-use SSE tickets.
+    let bearer_sub = http
+        .get(format!(
+            "{}/api/v1/export/subscription?format=uri&host=198.51.100.1",
+            base
+        ))
+        .header("Authorization", format!("Bearer {}", rt.sub_token))
+        .send()
+        .await?;
+    assert_eq!(bearer_sub.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        bearer_sub
+            .headers()
+            .get("referrer-policy")
+            .and_then(|v| v.to_str().ok()),
+        Some("no-referrer")
+    );
+
+    let unauth_ticket = http
+        .post(format!("{}/api/events/ticket", base))
+        .send()
+        .await?;
+    assert_eq!(unauth_ticket.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    let ticket_resp: Value = http
+        .post(format!("{}/api/events/ticket", base))
+        .header("Authorization", &auth_header)
+        .send()
+        .await?
+        .json()
+        .await?;
+    let ticket = ticket_resp["ticket"].as_str().expect("sse ticket");
+    assert!(!ticket.is_empty());
+
+    let sse_first = http
+        .get(format!("{}/api/events?ticket={}", base, ticket))
+        .send()
+        .await?;
+    assert_eq!(sse_first.status(), reqwest::StatusCode::OK);
+    drop(sse_first);
+
+    // Replaying the consumed single-use SSE ticket must return 401.
+    let sse_replay = http
+        .get(format!("{}/api/events?ticket={}", base, ticket))
+        .send()
+        .await?;
+    assert_eq!(sse_replay.status(), reqwest::StatusCode::UNAUTHORIZED);
+
     srv.abort();
     Ok(())
 }

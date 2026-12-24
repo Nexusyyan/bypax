@@ -7,8 +7,22 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::oneshot;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
+
+fn default_router_runtime_dir() -> PathBuf {
+    if let Some(xdg) = std::env::var_os("XDG_RUNTIME_DIR") {
+        let dir = PathBuf::from(xdg);
+        if !dir.as_os_str().is_empty() {
+            return dir.join("bypax");
+        }
+    }
+    std::env::temp_dir().join("bypax")
+}
+
+fn is_non_loopback_plaintext_bind(addr: &SocketAddr) -> bool {
+    !addr.ip().is_loopback()
+}
 
 #[derive(Parser, Debug)]
 #[command(
@@ -18,19 +32,21 @@ use tracing_subscriber::EnvFilter;
 )]
 struct Args {
     /// Persistent configuration directory (SQLite DB, .srs cache, geo CIDRs, tokens)
-    #[arg(long, default_value = "/etc/bypax")]
+    #[arg(long, env = "BYPAX_ROUTER_DATA_DIR", default_value = "/etc/bypax")]
     data_dir: PathBuf,
 
     /// Volatile runtime directory (tmpfs recommended: active-config.json, cache.db, logs, ctl socket)
-    #[arg(long, default_value = "/tmp/bypax")]
-    runtime_dir: PathBuf,
+    #[arg(long, env = "BYPAX_ROUTER_RUNTIME_DIR")]
+    runtime_dir: Option<PathBuf>,
 
     /// Directory containing built Studio Slate Web UI assets (dist/)
-    #[arg(long)]
+    #[arg(long, env = "BYPAX_ROUTER_WEB_DIR")]
     web_dir: Option<PathBuf>,
 
-    /// HTTP listen address for Web UI, RPC API, and subscription export
-    #[arg(long, default_value = "0.0.0.0:8880")]
+    /// HTTP listen address for Web UI, RPC API, and subscription export.
+    /// Defaults to 0.0.0.0:8880 for LAN router deployments; bind to a specific LAN/WireGuard IP
+    /// or place behind a TLS reverse proxy if reachable from untrusted networks.
+    #[arg(long, env = "BYPAX_ROUTER_LISTEN", default_value = "0.0.0.0:8880")]
     listen: String,
 
     /// Disable kernel nftables management (for shadow/dry-run testing without touching firewall)
@@ -52,8 +68,9 @@ async fn main() -> Result<()> {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
 
+    let runtime_dir = args.runtime_dir.unwrap_or_else(default_router_runtime_dir);
     let manage_fw = !args.no_firewall;
-    let runtime = RouterRuntime::initialize(args.data_dir.clone(), args.runtime_dir.clone(), manage_fw)?;
+    let runtime = RouterRuntime::initialize(args.data_dir.clone(), runtime_dir.clone(), manage_fw)?;
 
     if args.show_token_paths {
         println!("api_token={}", args.data_dir.join("api.token").display());
@@ -75,6 +92,12 @@ async fn main() -> Result<()> {
         .listen
         .parse()
         .with_context(|| format!("invalid --listen address: {}", args.listen))?;
+    if is_non_loopback_plaintext_bind(&listen_addr) {
+        warn!(
+            listen = %listen_addr,
+            "bypax-routerd is binding plaintext HTTP on a non-loopback address; restrict access to trusted LAN/VPN interfaces or terminate TLS via a reverse proxy, and authenticate requests with Authorization: Bearer"
+        );
+    }
     if let Ok(store) = runtime.store.lock() {
         if let Ok(mut s) = store.load_settings() {
             if s.router.web_port != listen_addr.port() {
@@ -85,7 +108,7 @@ async fn main() -> Result<()> {
     }
 
     // Start Plane 2 local Unix socket control server for `bypax-cli`.
-    let ctl_socket = args.runtime_dir.join("bypax-ctl.sock");
+    let ctl_socket = runtime_dir.join("bypax-ctl.sock");
     let (ipc_tx, ipc_rx) = oneshot::channel();
     let ipc_server = CtlIpcServer::new(
         ctl_socket.to_string_lossy().to_string(),
@@ -159,5 +182,32 @@ async fn wait_shutdown_signal() {
     tokio::select! {
         _ = ctrl_c => {},
         _ = terminate => {},
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn non_loopback_plaintext_bind_detection_is_accurate() {
+        assert!(!is_non_loopback_plaintext_bind(
+            &"127.0.0.1:8880".parse().unwrap()
+        ));
+        assert!(!is_non_loopback_plaintext_bind(
+            &"[::1]:8880".parse().unwrap()
+        ));
+        assert!(is_non_loopback_plaintext_bind(
+            &"0.0.0.0:8880".parse().unwrap()
+        ));
+        assert!(is_non_loopback_plaintext_bind(
+            &"192.168.1.1:8880".parse().unwrap()
+        ));
+    }
+
+    #[test]
+    fn default_router_runtime_dir_ends_with_bypax() {
+        let dir = default_router_runtime_dir();
+        assert_eq!(dir.file_name().and_then(|s| s.to_str()), Some("bypax"));
     }
 }

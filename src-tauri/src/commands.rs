@@ -3138,25 +3138,45 @@ pub fn restart_to_update(app: AppHandle, state: State<'_, AppState>) -> Result<(
     Ok(())
 }
 
-#[tauri::command]
-pub fn open_external_url(url: String) -> Result<(), String> {
+fn validate_external_url(url: &str) -> Result<&str, String> {
     let trimmed = url.trim();
     if !is_safe_release_url(trimmed) {
         return Err("Refusing to open untrusted external URL".to_string());
     }
+    Ok(trimmed)
+}
+
+#[tauri::command]
+pub fn open_external_url(url: String) -> Result<(), String> {
+    let trimmed = validate_external_url(&url)?;
     #[cfg(target_os = "windows")]
     {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x08000000;
-        std::process::Command::new("cmd")
-            .args(["/C", "start", "", trimmed])
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn()
-            .map_err(|e| e.to_string())?;
+        use windows::core::PCWSTR;
+        use windows::Win32::Foundation::GetLastError;
+        use windows::Win32::UI::Shell::{ShellExecuteExW, SHELLEXECUTEINFOW};
+        use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+        let verb: Vec<u16> = "open\0".encode_utf16().collect();
+        let target: Vec<u16> = format!("{trimmed}\0").encode_utf16().collect();
+        let mut info = SHELLEXECUTEINFOW {
+            cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+            lpVerb: PCWSTR(verb.as_ptr()),
+            lpFile: PCWSTR(target.as_ptr()),
+            lpParameters: PCWSTR::null(),
+            nShow: SW_SHOWNORMAL.0,
+            ..Default::default()
+        };
+        unsafe {
+            if ShellExecuteExW(&mut info).is_err() {
+                let err = GetLastError();
+                return Err(format!("Failed to open URL via ShellExecuteExW (error {})", err.0));
+            }
+        }
     }
     #[cfg(target_os = "macos")]
     {
         std::process::Command::new("open")
+            .arg("--")
             .arg(trimmed)
             .spawn()
             .map_err(|e| e.to_string())?;
@@ -3164,6 +3184,7 @@ pub fn open_external_url(url: String) -> Result<(), String> {
     #[cfg(all(unix, not(target_os = "macos")))]
     {
         std::process::Command::new("xdg-open")
+            .arg("--")
             .arg(trimmed)
             .spawn()
             .map_err(|e| e.to_string())?;
@@ -4259,5 +4280,30 @@ mod tests {
             decide_post_import_core_action(true, 2, true, false, true),
             PostImportCoreAction::None
         );
+    }
+
+    #[test]
+    fn open_external_url_rejects_command_injection_and_untrusted_urls() {
+        assert_eq!(
+            validate_external_url(" https://github.com/Nexusyyan/bypax/releases/tag/v0.3.13 "),
+            Ok("https://github.com/Nexusyyan/bypax/releases/tag/v0.3.13")
+        );
+        for bad in [
+            "https://github.com/Nexusyyan/bypax/releases&calc.exe",
+            "https://github.com/Nexusyyan/bypax/releases|cmd.exe",
+            "https://github.com/Nexusyyan/bypax/releases^&calc",
+            "https://github.com/Nexusyyan/bypax/releases/%TEMP%",
+            "https://github.com/Nexusyyan/bypax/releases\"&calc",
+            "https://github.com/Nexusyyan/bypax/releases'&calc",
+            "https://github.com/Nexusyyan/bypax/releases\r\ncalc",
+            "https://github.com/Nexusyyan/bypax/releases calc",
+            "https://user@github.com/Nexusyyan/bypax/releases",
+            "https://github.com/Nexusyyan/bypax/../other",
+            "https://evil.example/Nexusyyan/bypax/releases",
+        ] {
+            let err = open_external_url(bad.to_string())
+                .expect_err(&format!("must reject malicious url: {bad:?}"));
+            assert!(err.contains("untrusted"), "unexpected err for {bad:?}: {err}");
+        }
     }
 }

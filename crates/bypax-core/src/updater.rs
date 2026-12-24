@@ -494,10 +494,56 @@ struct GithubReleaseAsset {
     size: u64,
 }
 
+/// Strict release URL allowlist rejecting scheme/host/userinfo/path escapes and
+/// shell/control metacharacters before passing URLs to external openers or downloaders.
 pub fn is_safe_release_url(url: &str) -> bool {
     let trimmed = url.trim();
-    trimmed == ALLOWED_EXTERNAL_PREFIX
-        || trimmed.starts_with(&format!("{}/", ALLOWED_EXTERNAL_PREFIX))
+    if trimmed.is_empty() {
+        return false;
+    }
+    // Reject all ASCII control characters, whitespace, and Windows/POSIX shell metacharacters.
+    if trimmed.chars().any(|c| {
+        c.is_control()
+            || matches!(
+                c,
+                ' ' | '\t'
+                    | '\r'
+                    | '\n'
+                    | '&'
+                    | '|'
+                    | '<'
+                    | '>'
+                    | '^'
+                    | '%'
+                    | '"'
+                    | '\''
+                    | '\\'
+                    | '`'
+                    | ';'
+            )
+    }) {
+        return false;
+    }
+    if trimmed.contains("..") {
+        return false;
+    }
+    let Ok(parsed) = url::Url::parse(trimmed) else {
+        return false;
+    };
+    if parsed.scheme() != "https" {
+        return false;
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return false;
+    }
+    if parsed.host_str() != Some("github.com") {
+        return false;
+    }
+    if parsed.port().is_some() {
+        return false;
+    }
+    let path = parsed.path();
+    path == "/Nexusyyan/bypax" || path.starts_with("/Nexusyyan/bypax/")
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -3441,6 +3487,58 @@ mod tests {
         assert_eq!(evil_rep.release_url, RELEASES_PAGE_URL);
         assert!(evil_rep.selected_asset_url.is_none());
         assert!(!evil_rep.in_app_update_supported);
+    }
+
+    #[test]
+    fn is_safe_release_url_blocks_shell_injection_and_url_escapes() {
+        // Legitimate GitHub repository and release URLs pass.
+        assert!(is_safe_release_url("https://github.com/Nexusyyan/bypax"));
+        assert!(is_safe_release_url(
+            "https://github.com/Nexusyyan/bypax/releases"
+        ));
+        assert!(is_safe_release_url(
+            "https://github.com/Nexusyyan/bypax/releases/tag/v0.3.13"
+        ));
+        assert!(is_safe_release_url(
+            "https://github.com/Nexusyyan/bypax/releases/download/v0.3.13/SHA256SUMS.txt"
+        ));
+
+        // Windows cmd.exe / POSIX shell injection payloads and control chars MUST be rejected.
+        let malicious = [
+            "",
+            "   ",
+            "https://github.com/Nexusyyan/bypax/releases&calc.exe",
+            "https://github.com/Nexusyyan/bypax/releases|whoami",
+            "https://github.com/Nexusyyan/bypax/releases^&calc.exe",
+            "https://github.com/Nexusyyan/bypax/releases/%COMSPEC%",
+            "https://github.com/Nexusyyan/bypax/releases\"&calc.exe",
+            "https://github.com/Nexusyyan/bypax/releases'&calc.exe",
+            "https://github.com/Nexusyyan/bypax/releases>out.txt",
+            "https://github.com/Nexusyyan/bypax/releases<in.txt",
+            "https://github.com/Nexusyyan/bypax/releases;id",
+            "https://github.com/Nexusyyan/bypax/releases`id`",
+            "https://github.com/Nexusyyan/bypax/releases\ncalc.exe",
+            "https://github.com/Nexusyyan/bypax/releases\r\ncalc.exe",
+            "https://github.com/Nexusyyan/bypax/releases\tcalc.exe",
+            "https://github.com/Nexusyyan/bypax/releases calc.exe",
+            "https://github.com/Nexusyyan/bypax/releases\x00calc",
+            // Scheme, host, port, userinfo, and path traversal escapes.
+            "http://github.com/Nexusyyan/bypax/releases",
+            "https://user:pass@github.com/Nexusyyan/bypax/releases",
+            "https://github.com@evil.example/Nexusyyan/bypax/releases",
+            "https://github.com.evil.example/Nexusyyan/bypax/releases",
+            "https://github.com:8443/Nexusyyan/bypax/releases",
+            "https://github.com/Nexusyyan/bypax-evil/releases",
+            "https://github.com/Nexusyyan/bypax/../other/repo",
+            "https://github.com/Nexusyyan/bypax\\..\\evil",
+            "file:///C:/Windows/System32/calc.exe",
+        ];
+        for payload in malicious {
+            assert!(
+                !is_safe_release_url(payload),
+                "expected is_safe_release_url to reject payload: {payload:?}"
+            );
+        }
     }
 
     #[test]

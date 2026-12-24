@@ -158,12 +158,37 @@ const sseListeners = new Map<string, Set<SseListener>>();
 let sharedEventSource: EventSource | null = null;
 let sseBoundToken = "";
 
+let sseConnectGen = 0;
+
 function closeWebSse(): void {
+  sseConnectGen += 1;
   if (sharedEventSource) {
     sharedEventSource.close();
     sharedEventSource = null;
     sseBoundToken = "";
   }
+}
+
+function bindWebSse(url: string): void {
+  const es = new EventSource(url);
+  const dispatch = (eventName: string) => (ev: MessageEvent) => {
+    const set = sseListeners.get(eventName);
+    if (!set || set.size === 0) return;
+    let parsed: unknown = null;
+    try {
+      parsed = ev.data ? JSON.parse(ev.data) : null;
+    } catch {
+      parsed = ev.data;
+    }
+    set.forEach((fn) => fn(parsed));
+  };
+  es.addEventListener("bypax-state-sync", dispatch("bypax-state-sync"));
+  es.addEventListener("bypax-latency-progress", dispatch("bypax-latency-progress"));
+  es.addEventListener("bypax-core-download-progress", dispatch("bypax-core-download-progress"));
+  es.addEventListener("bypax-xray-download-progress", dispatch("bypax-xray-download-progress"));
+  es.addEventListener("bypax-ruleset-sync-progress", dispatch("bypax-ruleset-sync-progress"));
+  es.addEventListener("bypax-speedtest-progress", dispatch("bypax-speedtest-progress"));
+  sharedEventSource = es;
 }
 
 function ensureWebSse(): void {
@@ -184,26 +209,32 @@ function ensureWebSse(): void {
   if (sharedEventSource && sseBoundToken === token) return;
   closeWebSse();
   sseBoundToken = token;
-  const url = `/api/events?token=${encodeURIComponent(token)}`;
-  const es = new EventSource(url);
-  const dispatch = (eventName: string) => (ev: MessageEvent) => {
-    const set = sseListeners.get(eventName);
-    if (!set || set.size === 0) return;
-    let parsed: unknown = null;
+  const myGen = sseConnectGen;
+  void (async () => {
     try {
-      parsed = ev.data ? JSON.parse(ev.data) : null;
+      const resp = await fetch("/api/events/ticket", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (myGen !== sseConnectGen) return;
+      if (resp.ok) {
+        const data = (await resp.json()) as { ticket?: string };
+        if (myGen !== sseConnectGen) return;
+        if (data.ticket) {
+          bindWebSse(`/api/events?ticket=${encodeURIComponent(data.ticket)}`);
+          return;
+        }
+      }
+      if (resp.status === 404) {
+        // Fallback only for older bypax-routerd servers without /api/events/ticket.
+        bindWebSse(`/api/events?token=${encodeURIComponent(token)}`);
+      }
     } catch {
-      parsed = ev.data;
+      if (myGen === sseConnectGen) {
+        sseBoundToken = "";
+      }
     }
-    set.forEach((fn) => fn(parsed));
-  };
-  es.addEventListener("bypax-state-sync", dispatch("bypax-state-sync"));
-  es.addEventListener("bypax-latency-progress", dispatch("bypax-latency-progress"));
-  es.addEventListener("bypax-core-download-progress", dispatch("bypax-core-download-progress"));
-  es.addEventListener("bypax-xray-download-progress", dispatch("bypax-xray-download-progress"));
-  es.addEventListener("bypax-ruleset-sync-progress", dispatch("bypax-ruleset-sync-progress"));
-  es.addEventListener("bypax-speedtest-progress", dispatch("bypax-speedtest-progress"));
-  sharedEventSource = es;
+  })();
 }
 
 function restartWebSse(): void {
