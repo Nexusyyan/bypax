@@ -274,6 +274,17 @@ fn build_ephemeral_dns_servers(local_dns_server: Option<&str>) -> Vec<Value> {
     dns_servers
 }
 
+const LOCAL_PROBE_CONNECT_TIMEOUT: Duration = Duration::from_millis(250);
+
+async fn tcp_port_ready(port: u16) -> bool {
+    tokio::time::timeout(
+        LOCAL_PROBE_CONNECT_TIMEOUT,
+        TcpStream::connect(("127.0.0.1", port)),
+    )
+    .await
+    .is_ok_and(|res| res.is_ok())
+}
+
 async fn wait_for_tcp_ports(ports: &[u16], max_attempts: usize) -> bool {
     if ports.is_empty() {
         return true;
@@ -281,7 +292,7 @@ async fn wait_for_tcp_ports(ports: &[u16], max_attempts: usize) -> bool {
     for _ in 0..max_attempts {
         let mut all_ok = true;
         for &port in ports {
-            if TcpStream::connect(("127.0.0.1", port)).await.is_err() {
+            if !tcp_port_ready(port).await {
                 all_ok = false;
                 break;
             }
@@ -596,7 +607,7 @@ where
     let mut ready = false;
     for _ in 0..40 {
         let api_ok = client.get_version().await.is_ok();
-        let proxy_ok = TcpStream::connect(("127.0.0.1", proxy_port)).await.is_ok();
+        let proxy_ok = tcp_port_ready(proxy_port).await;
         if api_ok && proxy_ok {
             ready = true;
             break;
@@ -1005,7 +1016,7 @@ where
         let client = ControlClient::new(control_port, &secret)?;
         for _ in 0..40 {
             let api_ok = client.get_version().await.is_ok();
-            let proxy_ok = TcpStream::connect(("127.0.0.1", proxy_port)).await.is_ok();
+            let proxy_ok = tcp_port_ready(proxy_port).await;
             if api_ok && proxy_ok {
                 sb_ready = true;
                 break;
@@ -1259,7 +1270,7 @@ pub async fn test_proxy_chain_real_delay_ext(
     let mut ready = false;
     for _ in 0..40 {
         let api_ok = client.get_version().await.is_ok();
-        let proxy_ok = TcpStream::connect(("127.0.0.1", proxy_port)).await.is_ok();
+        let proxy_ok = tcp_port_ready(proxy_port).await;
         if api_ok && proxy_ok {
             ready = true;
             break;
@@ -1719,7 +1730,7 @@ pub async fn probe_node_exit_ip(
     let mut ready = false;
     for _ in 0..40 {
         let api_ok = client.get_version().await.is_ok();
-        let proxy_ok = TcpStream::connect(("127.0.0.1", proxy_port)).await.is_ok();
+        let proxy_ok = tcp_port_ready(proxy_port).await;
         if api_ok && proxy_ok {
             ready = true;
             break;
@@ -1863,7 +1874,7 @@ pub async fn probe_chain_exit_ip(
     let mut ready = false;
     for _ in 0..40 {
         let api_ok = client.get_version().await.is_ok();
-        let proxy_ok = TcpStream::connect(("127.0.0.1", proxy_port)).await.is_ok();
+        let proxy_ok = tcp_port_ready(proxy_port).await;
         if api_ok && proxy_ok {
             ready = true;
             break;
@@ -2281,7 +2292,7 @@ pub async fn probe_single_target_exit_ip(
         let mut ready = false;
         for _ in 0..40 {
             if ctrl.get_version().await.is_ok()
-                && TcpStream::connect(("127.0.0.1", proxy_port)).await.is_ok()
+                && tcp_port_ready(proxy_port).await
             {
                 ready = true;
                 break;
@@ -2504,7 +2515,7 @@ pub async fn probe_single_target_exit_ip(
             let mut ready = false;
             for _ in 0..40 {
                 if ctrl.get_version().await.is_ok()
-                    && TcpStream::connect(("127.0.0.1", proxy_port)).await.is_ok()
+                    && tcp_port_ready(proxy_port).await
                 {
                     ready = true;
                     break;
@@ -2702,7 +2713,7 @@ pub async fn spawn_ephemeral_target_tunnel(
         let ctrl = ControlClient::new(control_port, &secret)?;
         for _ in 0..45 {
             if ctrl.get_version().await.is_ok()
-                && TcpStream::connect(("127.0.0.1", proxy_port)).await.is_ok()
+                && tcp_port_ready(proxy_port).await
             {
                 return Ok(tunnel);
             }
@@ -2921,7 +2932,7 @@ pub async fn spawn_ephemeral_target_tunnel(
             let ctrl = ControlClient::new(control_port, &secret)?;
             for _ in 0..45 {
                 if ctrl.get_version().await.is_ok()
-                    && TcpStream::connect(("127.0.0.1", proxy_port)).await.is_ok()
+                    && tcp_port_ready(proxy_port).await
                 {
                     return Ok(tunnel);
                 }

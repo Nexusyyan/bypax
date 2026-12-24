@@ -1,7 +1,11 @@
 use anyhow::{anyhow, bail, Context, Result};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
+
+pub const INTERNAL_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+pub const SOCKS5_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 const SOCKS5_VERSION: u8 = 0x05;
 const AUTH_NONE: u8 = 0x00;
@@ -40,16 +44,41 @@ pub async fn connect_internal_tcp(
     password: &str,
     target: &TargetAddr,
 ) -> Result<(TcpStream, u16)> {
+    connect_internal_tcp_with_timeouts(
+        app_proxy_port,
+        auth_user,
+        password,
+        target,
+        INTERNAL_CONNECT_TIMEOUT,
+        SOCKS5_HANDSHAKE_TIMEOUT,
+    )
+    .await
+}
+
+async fn connect_internal_tcp_with_timeouts(
+    app_proxy_port: u16,
+    auth_user: &str,
+    password: &str,
+    target: &TargetAddr,
+    connect_timeout: Duration,
+    handshake_timeout: Duration,
+) -> Result<(TcpStream, u16)> {
     let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), app_proxy_port);
-    let mut stream = TcpStream::connect(addr)
+    let mut stream = tokio::time::timeout(connect_timeout, TcpStream::connect(addr))
         .await
+        .map_err(|_| anyhow!("timed out connecting to internal app-proxy-in {addr}"))?
         .with_context(|| format!("failed to connect to internal app-proxy-in {addr}"))?;
     let _ = stream.set_nodelay(true);
     let local_port = stream.local_addr()?.port();
 
-    negotiate_userpass(&mut stream, auth_user, password).await?;
-    send_request(&mut stream, CMD_CONNECT, target).await?;
-    let _bound = read_reply(&mut stream).await?;
+    tokio::time::timeout(handshake_timeout, async {
+        negotiate_userpass(&mut stream, auth_user, password).await?;
+        send_request(&mut stream, CMD_CONNECT, target).await?;
+        let _bound = read_reply(&mut stream).await?;
+        Ok::<(), anyhow::Error>(())
+    })
+    .await
+    .map_err(|_| anyhow!("timed out during internal SOCKS5 TCP handshake with {addr}"))??;
     Ok((stream, local_port))
 }
 
@@ -67,18 +96,39 @@ pub async fn associate_internal_udp(
     auth_user: &str,
     password: &str,
 ) -> Result<Socks5UdpAssociation> {
+    associate_internal_udp_with_timeouts(
+        app_proxy_port,
+        auth_user,
+        password,
+        INTERNAL_CONNECT_TIMEOUT,
+        SOCKS5_HANDSHAKE_TIMEOUT,
+    )
+    .await
+}
+
+async fn associate_internal_udp_with_timeouts(
+    app_proxy_port: u16,
+    auth_user: &str,
+    password: &str,
+    connect_timeout: Duration,
+    handshake_timeout: Duration,
+) -> Result<Socks5UdpAssociation> {
     let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), app_proxy_port);
-    let mut stream = TcpStream::connect(addr)
+    let mut stream = tokio::time::timeout(connect_timeout, TcpStream::connect(addr))
         .await
+        .map_err(|_| anyhow!("timed out connecting to internal app-proxy-in {addr}"))?
         .with_context(|| format!("failed to connect to internal app-proxy-in {addr}"))?;
     let _ = stream.set_nodelay(true);
     let proxy_peer_ip = stream.peer_addr()?.ip();
 
-    negotiate_userpass(&mut stream, auth_user, password).await?;
-
-    let bind_target = TargetAddr::Ip(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0));
-    send_request(&mut stream, CMD_UDP_ASSOCIATE, &bind_target).await?;
-    let mut relay_addr = read_reply(&mut stream).await?;
+    let mut relay_addr = tokio::time::timeout(handshake_timeout, async {
+        negotiate_userpass(&mut stream, auth_user, password).await?;
+        let bind_target = TargetAddr::Ip(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0));
+        send_request(&mut stream, CMD_UDP_ASSOCIATE, &bind_target).await?;
+        read_reply(&mut stream).await
+    })
+    .await
+    .map_err(|_| anyhow!("timed out during internal SOCKS5 UDP ASSOCIATE with {addr}"))??;
     if relay_addr.ip().is_unspecified() {
         relay_addr.set_ip(proxy_peer_ip);
     }
@@ -262,4 +312,49 @@ async fn read_reply(stream: &mut TcpStream) -> Result<SocketAddr> {
     let mut port_bytes = [0u8; 2];
     stream.read_exact(&mut port_bytes).await?;
     Ok(SocketAddr::new(ip, u16::from_be_bytes(port_bytes)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn socks5_tcp_and_udp_handshakes_enforce_timeouts_on_stalled_server() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let _server = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                held.push(stream);
+            }
+        });
+
+        let target = TargetAddr::Domain("example.com".to_string(), 443);
+        let tcp_err = connect_internal_tcp_with_timeouts(
+            port,
+            "u",
+            "p",
+            &target,
+            Duration::from_millis(200),
+            Duration::from_millis(120),
+        )
+        .await
+        .expect_err("stalled TCP SOCKS5 handshake must time out");
+        assert!(tcp_err.to_string().contains("timed out"), "{tcp_err}");
+
+        let udp_err = match associate_internal_udp_with_timeouts(
+            port,
+            "u",
+            "p",
+            Duration::from_millis(200),
+            Duration::from_millis(120),
+        )
+        .await
+        {
+            Ok(_) => panic!("stalled UDP ASSOCIATE handshake must time out"),
+            Err(err) => err,
+        };
+        assert!(udp_err.to_string().contains("timed out"), "{udp_err}");
+    }
 }

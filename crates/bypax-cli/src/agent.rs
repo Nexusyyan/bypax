@@ -609,7 +609,13 @@ impl AgentClient {
         .await?;
 
         for r in &results {
-            let _ = store.record_latency_result(r);
+            if let Err(err) = store.record_latency_result(r) {
+                tracing::warn!(
+                    node_id = %r.node_id,
+                    error = %err,
+                    "failed to persist offline latency result"
+                );
+            }
         }
 
         Ok(json!({

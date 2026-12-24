@@ -109,7 +109,12 @@ pub fn run() {
                 .unwrap_or_else(|| "system".to_string());
             tray::sync_window_background_colors(app.handle(), &saved_theme);
 
-            let _ = tray::setup_tray(app.handle());
+            if let Err(err) = tray::setup_tray(app.handle()) {
+                tracing::error!(error = %err, "tray setup failed");
+                if let Some(st) = app.try_state::<AppState>() {
+                    st.push_log("ERROR", format!("tray: setup failed ({err})"));
+                }
+            }
 
             // Start Plane 2 Control IPC server (`bypax-ctl-v1` / `bypax-ctl.sock` 0600) for bypax-cli & MCP.
             let ctl_shutdown = ctl_server::spawn_ctl_server(app.handle().clone());
@@ -219,7 +224,13 @@ pub fn run() {
                             .map(|(_, rep)| rep.ok)
                             .unwrap_or(false);
                         if local_ok && resume_sys_proxy_flag {
-                            let _ = st.arm_system_proxy("127.0.0.1", settings.mixed_port);
+                            if let Err(err) = st.arm_system_proxy("127.0.0.1", settings.mixed_port) {
+                                tracing::warn!(error = %err, "failed to arm system proxy during update resume");
+                                st.push_log(
+                                    "WARN",
+                                    format!("updater: failed to resume system proxy ({err})"),
+                                );
+                            }
                         }
                         if st.apply_capture_mode(CaptureMode::Apps).await.is_ok() {
                             restored_ok = true;
@@ -239,7 +250,13 @@ pub fn run() {
                         && restored_ok
                         && st.current_capture_mode() != CaptureMode::Tun
                     {
-                        let _ = st.arm_system_proxy("127.0.0.1", settings.mixed_port);
+                        if let Err(err) = st.arm_system_proxy("127.0.0.1", settings.mixed_port) {
+                            tracing::warn!(error = %err, "failed to arm system proxy after update resume");
+                            st.push_log(
+                                "WARN",
+                                format!("updater: failed to restore system proxy ({err})"),
+                            );
+                        }
                     }
 
                     if restored_ok || resume_sys_proxy_flag {
@@ -341,10 +358,16 @@ pub fn run() {
                                     && settings.system_proxy_enabled
                                     && st.current_capture_mode() != CaptureMode::Tun
                                 {
-                                    let _ = st.arm_system_proxy_if_unarmed(
+                                    if let Err(err) = st.arm_system_proxy_if_unarmed(
                                         "127.0.0.1",
                                         settings.mixed_port,
-                                    );
+                                    ) {
+                                        tracing::warn!(error = %err, "startup: failed to arm system proxy");
+                                        st.push_log(
+                                            "WARN",
+                                            format!("startup: failed to restore system proxy ({err})"),
+                                        );
+                                    }
                                 }
 
                                 if core_ready {
@@ -417,7 +440,13 @@ pub fn run() {
                             missing_tags.len()
                         ),
                     );
-                    let _ = state.reload_core_if_running_async().await;
+                    if let Err(err) = state.reload_core_if_running_async().await {
+                        tracing::warn!(error = %err, "rule-sets: core reload after sync failed");
+                        state.push_log(
+                            "WARN",
+                            format!("rule-sets: reload after auto-sync failed ({err})"),
+                        );
+                    }
                     if !state.is_shutting_down() {
                         tray::emit_state_sync(&srs_handle);
                     }
@@ -505,7 +534,13 @@ pub fn run() {
                         }
                     }
                     if refreshed_any && !state.is_shutting_down() {
-                        let _ = state.reload_core_if_running_async().await;
+                        if let Err(err) = state.reload_core_if_running_async().await {
+                            tracing::warn!(error = %err, "subscription: core reload after auto-refresh failed");
+                            state.push_log(
+                                "WARN",
+                                format!("subscription: reload after auto-refresh failed ({err})"),
+                            );
+                        }
                         if !state.is_shutting_down() {
                             tray::emit_state_sync(&sub_handle);
                         }
@@ -817,7 +852,13 @@ fn clear_persisted_capture_flags(st: &AppState) {
             if updated.app_proxy_enabled || updated.tun_enabled {
                 updated.app_proxy_enabled = false;
                 updated.tun_enabled = false;
-                let _ = store.save_settings(&updated);
+                if let Err(err) = store.save_settings(&updated) {
+                    tracing::warn!(error = %err, "failed to persist cleared capture flags");
+                    st.push_log(
+                        "WARN",
+                        format!("startup: failed to persist capture fallback settings ({err})"),
+                    );
+                }
             }
         }
     }

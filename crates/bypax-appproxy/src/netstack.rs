@@ -878,9 +878,12 @@ async fn run_upstream_tcp_relay(
             }
         }
         _ => {
+            const DIRECT_TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
             let direct_addr = SocketAddr::new(tuple.dst_ip, tuple.dst_port);
-            match TcpStream::connect(direct_addr).await {
-                Ok(s) => {
+            match tokio::time::timeout(DIRECT_TCP_CONNECT_TIMEOUT, TcpStream::connect(direct_addr))
+                .await
+            {
+                Ok(Ok(s)) => {
                     let _ = s.set_nodelay(true);
                     let dest_str = sniffed_host
                         .map(|h| format!("{h}:{}", tuple.dst_port))
@@ -895,8 +898,19 @@ async fn run_upstream_tcp_relay(
                     );
                     (s, None, Some(lid))
                 }
-                Err(err) => {
+                Ok(Err(err)) => {
                     warn!(proc = %process_name, target = %direct_addr, error = %err, "local direct tcp dial failed");
+                    let _ = from_upstream_tx.send(UpstreamEvent::Abort).await;
+                    wake_notify.notify_one();
+                    return;
+                }
+                Err(_) => {
+                    warn!(
+                        proc = %process_name,
+                        target = %direct_addr,
+                        timeout_secs = DIRECT_TCP_CONNECT_TIMEOUT.as_secs(),
+                        "local direct tcp dial timed out"
+                    );
                     let _ = from_upstream_tx.send(UpstreamEvent::Abort).await;
                     wake_notify.notify_one();
                     return;

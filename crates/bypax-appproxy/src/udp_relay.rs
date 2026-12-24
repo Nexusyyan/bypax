@@ -173,11 +173,24 @@ async fn run_udp_session(
     origins: Arc<OriginRegistry>,
     telemetry: Arc<AppProxyTelemetry>,
 ) {
-    let assoc = match associate_internal_udp(app_proxy_port, &ctx.auth_user, &control_secret).await
+    const UDP_ASSOCIATE_TIMEOUT: Duration = Duration::from_secs(12);
+    let assoc = match tokio::time::timeout(
+        UDP_ASSOCIATE_TIMEOUT,
+        associate_internal_udp(app_proxy_port, &ctx.auth_user, &control_secret),
+    )
+    .await
     {
-        Ok(a) => a,
-        Err(err) => {
+        Ok(Ok(a)) => a,
+        Ok(Err(err)) => {
             warn!(proc = %ctx.process_name, error = %err, "internal SOCKS5 UDP ASSOCIATE failed");
+            return;
+        }
+        Err(_) => {
+            warn!(
+                proc = %ctx.process_name,
+                timeout_secs = UDP_ASSOCIATE_TIMEOUT.as_secs(),
+                "internal SOCKS5 UDP ASSOCIATE timed out"
+            );
             return;
         }
     };
