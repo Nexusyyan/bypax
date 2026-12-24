@@ -312,7 +312,7 @@ jobs:
       matrix:
         include:
           - arch: aarch64
-            runner: macos-15
+            runner: macos-latest
             rust_target: aarch64-apple-darwin
             singbox_arch: darwin-arm64
             singbox_sha256: 0d8c7f5ed5d587b0f1a5e9772a708ec3bfa4ac4c9329604b01d8d9c2ba406838
