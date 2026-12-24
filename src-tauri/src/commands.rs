@@ -4170,9 +4170,7 @@ pub async fn restore_netguard_now(
     if state.current_capture_mode() != CaptureMode::Off {
         let _ = state.apply_capture_mode(CaptureMode::Off).await;
     }
-    if let Ok(guard) = state.netguard.lock() {
-        guard.disable_system_proxy().map_err(|e| e.to_string())?;
-    }
+    state.disarm_system_proxy().map_err(|e| e.to_string())?;
     if let Ok(store) = state.store.lock() {
         if let Ok(mut settings) = store.load_settings() {
             settings.system_proxy_enabled = false;

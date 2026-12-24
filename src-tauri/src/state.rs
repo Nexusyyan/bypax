@@ -390,6 +390,7 @@ pub struct AppState {
     pub core_via_service: AtomicBool,
     pub app_proxy_active: AtomicBool,
     pub tun_active: AtomicBool,
+    pub netguard_armed_by_session: AtomicBool,
     pub service_pid: AtomicU32,
     pub recovered_from_crash: bool,
     pub traffic_cursor: Mutex<TrafficCursor>,
@@ -540,6 +541,7 @@ impl AppState {
             core_via_service: AtomicBool::new(false),
             app_proxy_active: AtomicBool::new(false),
             tun_active: AtomicBool::new(false),
+            netguard_armed_by_session: AtomicBool::new(false),
             service_pid: AtomicU32::new(0),
             recovered_from_crash,
             traffic_cursor: Mutex::new(TrafficCursor::default()),
@@ -1318,18 +1320,83 @@ impl AppState {
         Ok(resp)
     }
 
+    pub fn is_netguard_armed(&self) -> bool {
+        self.netguard
+            .lock()
+            .map(|g| g.is_armed())
+            .unwrap_or(false)
+    }
+
+    /// Enables the OS system proxy through NetGuard and marks this GUI session as having
+    /// armed NetGuard so out-of-band teardown can be reconciled without racing cold start.
+    pub fn arm_system_proxy(
+        &self,
+        host: &str,
+        port: u16,
+    ) -> anyhow::Result<bypax_core::model::NetworkSnapshot> {
+        let guard = self
+            .netguard
+            .lock()
+            .map_err(|_| anyhow::anyhow!("netguard lock poisoned"))?;
+        let snap = guard.enable_system_proxy(host, port)?;
+        self.netguard_armed_by_session.store(true, Ordering::Release);
+        Ok(snap)
+    }
+
+    /// Enables the OS system proxy only if NetGuard is not already armed, synchronizing
+    /// `netguard_armed_by_session` in either case.
+    pub fn arm_system_proxy_if_unarmed(&self, host: &str, port: u16) -> anyhow::Result<bool> {
+        let guard = self
+            .netguard
+            .lock()
+            .map_err(|_| anyhow::anyhow!("netguard lock poisoned"))?;
+        if guard.is_armed() {
+            self.netguard_armed_by_session.store(true, Ordering::Release);
+            return Ok(false);
+        }
+        guard.enable_system_proxy(host, port)?;
+        self.netguard_armed_by_session.store(true, Ordering::Release);
+        Ok(true)
+    }
+
+    /// Updates the OS system proxy target port only when NetGuard is already armed.
+    pub fn rearm_system_proxy_if_armed(&self, host: &str, port: u16) -> anyhow::Result<bool> {
+        let guard = self
+            .netguard
+            .lock()
+            .map_err(|_| anyhow::anyhow!("netguard lock poisoned"))?;
+        if !guard.is_armed() {
+            return Ok(false);
+        }
+        guard.enable_system_proxy(host, port)?;
+        self.netguard_armed_by_session.store(true, Ordering::Release);
+        Ok(true)
+    }
+
+    /// Disables the OS system proxy through NetGuard and updates `netguard_armed_by_session`
+    /// based on whether any partial-restore snapshot remains armed on disk.
+    pub fn disarm_system_proxy(&self) -> anyhow::Result<bool> {
+        let guard = self
+            .netguard
+            .lock()
+            .map_err(|_| anyhow::anyhow!("netguard lock poisoned"))?;
+        let res = guard.disable_system_proxy();
+        let still_armed = guard.is_armed();
+        self.netguard_armed_by_session
+            .store(still_armed, Ordering::Release);
+        res
+    }
+
     /// Reconciles persisted `system_proxy_enabled` when the privileged helper tore down
     /// capture and restored NetGuard out-of-band (leaving `!netguard.is_armed()` while
     /// SQLite still reports `system_proxy_enabled = true`).
     pub fn sync_disarmed_system_proxy_from_netguard(&self, reason: &str) -> bool {
-        let netguard_armed = self
-            .netguard
-            .lock()
-            .map(|g| g.is_armed())
-            .unwrap_or(false);
+        let netguard_armed = self.is_netguard_armed();
         if netguard_armed {
             return false;
         }
+        self.netguard_armed_by_session
+            .store(false, Ordering::Release);
         let cleared = self
             .store
             .lock()
@@ -1353,6 +1420,22 @@ impl AppState {
             );
         }
         cleared
+    }
+
+    /// Detects when NetGuard was armed during this GUI session but its persisted snapshot
+    /// was later removed or disarmed out-of-band, and syncs SQLite `system_proxy_enabled`
+    /// to `false`. Because it requires `netguard_armed_by_session == true`, it never races
+    /// with cold-start preference restoration before NetGuard is armed.
+    pub fn reconcile_session_netguard_disarm(&self, reason: &str) -> bool {
+        if !self.netguard_armed_by_session.load(Ordering::Acquire) {
+            return false;
+        }
+        if self.is_netguard_armed() {
+            return false;
+        }
+        self.netguard_armed_by_session
+            .store(false, Ordering::Release);
+        self.sync_disarmed_system_proxy_from_netguard(reason)
     }
 
     /// Sends a heartbeat to the active privileged helper and returns `true` if the helper
@@ -2298,15 +2381,8 @@ impl AppState {
                 }
             }
 
-            {
-                let guard = self
-                    .netguard
-                    .lock()
-                    .map_err(|_| "netguard lock poisoned".to_string())?;
-                guard
-                    .enable_system_proxy("127.0.0.1", mixed_port)
-                    .map_err(|e| e.to_string())?;
-            }
+            self.arm_system_proxy("127.0.0.1", mixed_port)
+                .map_err(|e| e.to_string())?;
 
             let save_res = {
                 let store = self
@@ -2318,9 +2394,7 @@ impl AppState {
                 store.save_settings(&settings).map_err(|e| e.to_string())
             };
             if let Err(err) = save_res {
-                if let Ok(guard) = self.netguard.lock() {
-                    let _ = guard.disable_system_proxy();
-                }
+                let _ = self.disarm_system_proxy();
                 return Err(err);
             }
 
@@ -2334,13 +2408,7 @@ impl AppState {
             return Ok(self.build_core_info());
         }
 
-        {
-            let guard = self
-                .netguard
-                .lock()
-                .map_err(|_| "netguard lock poisoned".to_string())?;
-            guard.disable_system_proxy().map_err(|e| e.to_string())?;
-        }
+        self.disarm_system_proxy().map_err(|e| e.to_string())?;
         {
             let store = self
                 .store
@@ -2494,13 +2562,7 @@ impl AppState {
     /// `system_proxy_enabled = false`. Never wipes pre-existing external proxies when
     /// NetGuard was not armed.
     pub fn restore_owned_system_proxy(&self, log_prefix: &str) -> Result<bool, String> {
-        let restored = {
-            let guard = self
-                .netguard
-                .lock()
-                .map_err(|_| "netguard lock poisoned".to_string())?;
-            guard.disable_system_proxy().map_err(|e| e.to_string())?
-        };
+        let restored = self.disarm_system_proxy().map_err(|e| e.to_string())?;
         if let Ok(store) = self.store.lock() {
             if let Ok(mut settings) = store.load_settings() {
                 if settings.system_proxy_enabled {
@@ -3389,20 +3451,9 @@ impl AppState {
 
         let mut proxy_port_switched = false;
         if port_changed {
-            let switch_res = {
-                let guard = self
-                    .netguard
-                    .lock()
-                    .map_err(|_| "netguard lock poisoned".to_string())?;
-                if guard.is_armed() {
-                    guard
-                        .enable_system_proxy("127.0.0.1", settings.mixed_port)
-                        .map(|_| true)
-                        .map_err(|e| e.to_string())
-                } else {
-                    Ok(false)
-                }
-            };
+            let switch_res = self
+                .rearm_system_proxy_if_armed("127.0.0.1", settings.mixed_port)
+                .map_err(|e| e.to_string());
             match switch_res {
                 Ok(switched) => proxy_port_switched = switched,
                 Err(err) => {
@@ -3442,9 +3493,7 @@ impl AppState {
         };
         if let Err(err) = save_res {
             if proxy_port_switched {
-                if let Ok(guard) = self.netguard.lock() {
-                    let _ = guard.enable_system_proxy("127.0.0.1", prev_port);
-                }
+                let _ = self.arm_system_proxy("127.0.0.1", prev_port);
             }
             if autostart_changed {
                 let _ = bypax_core::autostart::set_autostart_enabled(prev_autostart);
@@ -4083,10 +4132,8 @@ impl AppState {
             .join();
         }
 
-        if let Ok(guard) = self.netguard.lock() {
-            if guard.is_armed() {
-                let _ = guard.disable_system_proxy();
-            }
+        if self.is_netguard_armed() {
+            let _ = self.disarm_system_proxy();
         }
         if let Ok(mut sup) = self.supervisor.lock() {
             sup.stop();
@@ -4513,6 +4560,7 @@ mod tests {
             core_via_service: AtomicBool::new(false),
             app_proxy_active: AtomicBool::new(false),
             tun_active: AtomicBool::new(false),
+            netguard_armed_by_session: AtomicBool::new(false),
             service_pid: AtomicU32::new(0),
             recovered_from_crash: false,
             traffic_cursor: Mutex::new(TrafficCursor::default()),
@@ -5525,6 +5573,114 @@ mod tests {
         assert!(state.sync_disarmed_system_proxy_from_netguard("helper teardown"));
         assert!(!state.store.lock().unwrap().load_settings().unwrap().system_proxy_enabled);
         assert!(!state.sync_disarmed_system_proxy_from_netguard("idempotent check"));
+    }
+
+    #[tokio::test]
+    async fn reconcile_session_netguard_disarm_preserves_cold_start_and_syncs_out_of_band_teardown() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let os = Arc::new(Mutex::new(TestOsProxyState::default()));
+        let core_st = Arc::new(Mutex::new(MockCoreState {
+            running: true,
+            active_port: Some(21809),
+            next_preflight_ok: true,
+            next_apply_err: None,
+            next_apply_err_stops_core: false,
+            events: Arc::clone(&os),
+        }));
+        let state = build_isolated_test_state_with(
+            tmp.path(),
+            Arc::new(TestMockNetAdapter {
+                state: Arc::clone(&os),
+            }),
+            Box::new(MockLocalCoreRuntime {
+                state: Arc::clone(&core_st),
+            }),
+        );
+
+        let node = bypax_core::model::NodeIR::new(
+            "n-1",
+            bypax_core::model::Protocol::Socks,
+            "Test Node",
+            "127.0.0.1",
+            21809,
+            "Test",
+        );
+        {
+            let mut store = state.store.lock().unwrap();
+            store.upsert_nodes(&[node]).unwrap();
+            let mut s = store.load_settings().unwrap();
+            s.mixed_port = 21809;
+            // Simulate persisted preference on cold start before startup task arms NetGuard.
+            s.system_proxy_enabled = true;
+            store.save_settings(&s).unwrap();
+        }
+
+        // Before this session arms NetGuard, reconciliation MUST NOT clobber saved preference.
+        assert!(!state.netguard_armed_by_session.load(Ordering::Acquire));
+        assert!(!state.reconcile_session_netguard_disarm("cold-start window"));
+        assert!(
+            state
+                .store
+                .lock()
+                .unwrap()
+                .load_settings()
+                .unwrap()
+                .system_proxy_enabled,
+            "Cold-start saved system_proxy_enabled must be preserved before session arms NetGuard"
+        );
+
+        // Once this session arms NetGuard, active snapshot stays untouched.
+        state
+            .toggle_system_proxy_safe(true, "test")
+            .await
+            .expect("arm system proxy");
+        assert!(state.netguard_armed_by_session.load(Ordering::Acquire));
+        assert!(!state.reconcile_session_netguard_disarm("still armed"));
+        assert!(
+            state
+                .store
+                .lock()
+                .unwrap()
+                .load_settings()
+                .unwrap()
+                .system_proxy_enabled
+        );
+
+        // External / out-of-band teardown removes snapshot without touching SQLite.
+        let external_guard = NetGuard::with_adapter(
+            &state.paths.runtime_dir,
+            Arc::new(TestMockNetAdapter {
+                state: Arc::clone(&os),
+            }) as Arc<dyn SystemNetworkAdapter>,
+        );
+        assert!(external_guard.recover_if_dirty().expect("external teardown"));
+        assert!(!state.is_netguard_armed());
+
+        // Reconciliation detects the drift, syncs SQLite to off, and is idempotent afterwards.
+        assert!(state.reconcile_session_netguard_disarm("external teardown"));
+        assert!(!state.netguard_armed_by_session.load(Ordering::Acquire));
+        assert!(
+            !state
+                .store
+                .lock()
+                .unwrap()
+                .load_settings()
+                .unwrap()
+                .system_proxy_enabled
+        );
+        assert!(!state.reconcile_session_netguard_disarm("idempotent repeat"));
+
+        // Intentional disarm via GUI clears session armed flag cleanly without triggering drift.
+        state
+            .toggle_system_proxy_safe(true, "test")
+            .await
+            .expect("re-arm system proxy");
+        state
+            .toggle_system_proxy_safe(false, "test")
+            .await
+            .expect("intentional disarm");
+        assert!(!state.netguard_armed_by_session.load(Ordering::Acquire));
+        assert!(!state.reconcile_session_netguard_disarm("after intentional disarm"));
     }
 
     #[tokio::test]

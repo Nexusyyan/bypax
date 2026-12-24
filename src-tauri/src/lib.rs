@@ -19,44 +19,39 @@ struct CtlServerGuard(Mutex<Option<oneshot::Sender<()>>>);
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let app_state = AppState::initialize().expect("Failed to initialize Bypax state");
-
-    let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
-    if let Some(ref sink) = app_state.app_log_file {
-        let writer_sink = std::sync::Arc::clone(sink);
-        let _ = tracing_subscriber::fmt()
-            .with_env_filter(env_filter)
-            .with_ansi(false)
-            .with_target(true)
-            .with_writer(move || writer_sink.writer())
-            .try_init();
-    } else {
-        let _ = tracing_subscriber::fmt()
-            .with_env_filter(env_filter)
-            .try_init();
-    }
-
     let app = tauri::Builder::default()
-        .plugin(tauri_plugin_dialog::init())
+        // Register single-instance FIRST so any duplicate launch exits in plugin setup
+        // BEFORE AppState::initialize() touches SQLite, logs, update results, or NetGuard.
         .plugin(tauri_plugin_single_instance::init(|app, args, cwd| {
-            tray::show_main_window(app);
-            if let Ok(running_exe) = std::env::current_exe() {
-                if let Some(payload) = detect_instance_path_conflict(&running_exe, &args, &cwd) {
-                    if let Some(state) = app.try_state::<AppState>() {
-                        state.push_log(
-                            "WARN",
-                            format!(
-                                "single-instance: launch attempted from [{}] while active instance runs from [{}]",
-                                payload.attempted_cwd, payload.running_path
-                            ),
-                        );
-                    }
-                    let _ = app.emit("bypax-instance-conflict", payload);
+            let conflict = std::env::current_exe()
+                .ok()
+                .and_then(|running_exe| detect_instance_path_conflict(&running_exe, &args, &cwd));
+            let minimize_to_tray = app
+                .try_state::<AppState>()
+                .and_then(|st| st.store.lock().ok().and_then(|s| s.load_settings().ok()))
+                .map(|s| s.minimize_to_tray)
+                .unwrap_or(true);
+            if should_show_main_window_on_second_instance(
+                &args,
+                minimize_to_tray,
+                conflict.is_some(),
+            ) {
+                tray::show_main_window(app);
+            }
+            if let Some(payload) = conflict {
+                if let Some(state) = app.try_state::<AppState>() {
+                    state.push_log(
+                        "WARN",
+                        format!(
+                            "single-instance: launch attempted from [{}] while active instance runs from [{}]",
+                            payload.attempted_cwd, payload.running_path
+                        ),
+                    );
                 }
+                let _ = app.emit("bypax-instance-conflict", payload);
             }
         }))
-        .manage(app_state)
+        .plugin(tauri_plugin_dialog::init())
         .manage(CtlServerGuard(Mutex::new(None)))
         .on_window_event(|window, event| {
             if window.label() == tray::MAIN_WINDOW_LABEL {
@@ -86,6 +81,26 @@ pub fn run() {
             }
         })
         .setup(|app| {
+            let app_state = AppState::initialize()?;
+
+            let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+            if let Some(ref sink) = app_state.app_log_file {
+                let writer_sink = std::sync::Arc::clone(sink);
+                let _ = tracing_subscriber::fmt()
+                    .with_env_filter(env_filter)
+                    .with_ansi(false)
+                    .with_target(true)
+                    .with_writer(move || writer_sink.writer())
+                    .try_init();
+            } else {
+                let _ = tracing_subscriber::fmt()
+                    .with_env_filter(env_filter)
+                    .try_init();
+            }
+
+            app.manage(app_state);
+
             // Apply saved Light/Dark/System native window background color immediately (R1 anti-white-flash).
             let saved_theme = app
                 .try_state::<AppState>()
@@ -204,9 +219,7 @@ pub fn run() {
                             .map(|(_, rep)| rep.ok)
                             .unwrap_or(false);
                         if local_ok && resume_sys_proxy_flag {
-                            if let Ok(guard) = st.netguard.lock() {
-                                let _ = guard.enable_system_proxy("127.0.0.1", settings.mixed_port);
-                            }
+                            let _ = st.arm_system_proxy("127.0.0.1", settings.mixed_port);
                         }
                         if st.apply_capture_mode(CaptureMode::Apps).await.is_ok() {
                             restored_ok = true;
@@ -226,9 +239,7 @@ pub fn run() {
                         && restored_ok
                         && st.current_capture_mode() != CaptureMode::Tun
                     {
-                        if let Ok(guard) = st.netguard.lock() {
-                            let _ = guard.enable_system_proxy("127.0.0.1", settings.mixed_port);
-                        }
+                        let _ = st.arm_system_proxy("127.0.0.1", settings.mixed_port);
                     }
 
                     if restored_ok || resume_sys_proxy_flag {
@@ -330,14 +341,10 @@ pub fn run() {
                                     && settings.system_proxy_enabled
                                     && st.current_capture_mode() != CaptureMode::Tun
                                 {
-                                    if let Ok(guard) = st.netguard.lock() {
-                                        if !guard.is_armed() {
-                                            let _ = guard.enable_system_proxy(
-                                                "127.0.0.1",
-                                                settings.mixed_port,
-                                            );
-                                        }
-                                    }
+                                    let _ = st.arm_system_proxy_if_unarmed(
+                                        "127.0.0.1",
+                                        settings.mixed_port,
+                                    );
                                 }
 
                                 if core_ready {
@@ -574,6 +581,12 @@ pub fn run() {
                         }
                     } else {
                         idle_tick_counter = 0;
+                    }
+
+                    if state.reconcile_session_netguard_disarm(
+                        "netguard snapshot disarmed out-of-band",
+                    ) {
+                        tray::emit_state_sync(&bg_handle);
                     }
 
                     let capture = state.current_capture_mode();
@@ -851,6 +864,20 @@ struct InstanceConflictPayload {
     attempted_cwd: String,
 }
 
+fn should_show_main_window_on_second_instance(
+    args: &[String],
+    minimize_to_tray: bool,
+    has_conflict: bool,
+) -> bool {
+    if has_conflict {
+        return true;
+    }
+    let launched_via_autostart = args
+        .iter()
+        .any(|a| a == bypax_core::autostart::AUTOSTART_ARG);
+    !(launched_via_autostart && minimize_to_tray)
+}
+
 fn clean_display_path(path: &std::path::Path) -> String {
     let raw = path.to_string_lossy().to_string();
     #[cfg(target_os = "windows")]
@@ -1098,6 +1125,62 @@ mod tests {
         assert_eq!(
             detect_instance_path_conflict(&running, &[], generic_cwd),
             None
+        );
+    }
+
+    #[test]
+    fn second_instance_window_visibility_suppresses_autostart_when_minimized_to_tray() {
+        let autostart_args = vec![
+            "/Applications/Bypax.app/Contents/MacOS/bypax".to_string(),
+            bypax_core::autostart::AUTOSTART_ARG.to_string(),
+        ];
+        let manual_args = vec!["/Applications/Bypax.app/Contents/MacOS/bypax".to_string()];
+
+        assert!(!should_show_main_window_on_second_instance(
+            &autostart_args,
+            true,
+            false
+        ));
+        assert!(should_show_main_window_on_second_instance(
+            &autostart_args,
+            false,
+            false
+        ));
+        assert!(should_show_main_window_on_second_instance(
+            &autostart_args,
+            true,
+            true
+        ));
+        assert!(should_show_main_window_on_second_instance(
+            &manual_args,
+            true,
+            false
+        ));
+    }
+
+    #[test]
+    fn single_instance_plugin_precedes_app_state_initialize() {
+        let src = include_str!("lib.rs");
+        let run_fn_start = src.find("pub fn run()").expect("run() definition");
+        let run_body = &src[run_fn_start..];
+        let single_instance_pos = run_body
+            .find("tauri_plugin_single_instance::init")
+            .expect("single-instance plugin registration");
+        let dialog_pos = run_body
+            .find("tauri_plugin_dialog::init")
+            .expect("dialog plugin registration");
+        let setup_pos = run_body.find(".setup(|app|").expect("app setup closure");
+        let init_pos = run_body
+            .find("let app_state = AppState::initialize()")
+            .expect("AppState::initialize() call");
+
+        assert!(
+            single_instance_pos < dialog_pos,
+            "tauri_plugin_single_instance must be registered before other plugins"
+        );
+        assert!(
+            single_instance_pos < setup_pos && setup_pos < init_pos,
+            "AppState::initialize() must run inside .setup() after single-instance enforcement"
         );
     }
 }
