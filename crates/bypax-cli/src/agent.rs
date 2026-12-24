@@ -1,26 +1,32 @@
+use crate::error::{AppError, AppResult, AuditSource};
 use crate::service_cmd::query_os_service_status;
 use anyhow::{anyhow, bail, Result};
 use bypax_appproxy::{AppRuleTestQuery, ProcessTracker, RuleEngine, SnapshotProcessTracker};
 use bypax_core::compiler::build_app_proxy_target_bindings_with_groups;
 use bypax_core::core_manager::CoreManager;
 use bypax_core::exit_ip::ExitIpProbeConfig;
+use bypax_core::logging::{
+    emit_audit_event, read_jsonl_log_lines, redact_sensitive_text, JSONL_LOG_PREFIX,
+};
 use bypax_core::model::{AppProxyRule, CaptureMode, NodeIR, RouteMode};
 use bypax_core::netguard::NetGuard;
 use bypax_core::route_eval::evaluate_route_target_full;
 use bypax_core::rule_cache::RuleCache;
 use bypax_core::storage::{redact_settings_for_cli, DataPaths, Store};
 use bypax_core::tester::{batch_real_delay_ext, BatchTestOptions};
-use bypax_core::updater::fetch_text_via_channels;
+use bypax_core::updater::{fetch_text_via_channels, is_safe_release_url, RELEASES_PAGE_URL};
 use bypax_core::xray_manager::XrayManager;
 use bypax_ipc::{
-    default_ctl_endpoint, default_svc_endpoint, load_ipc_token, send_ctl_request,
+    load_ipc_token, profile_ctl_endpoint, profile_svc_endpoint, send_ctl_request,
     send_service_request, AppProxyRuleWire, CtlEnvelope, CtlRequest, CtlResponse, DriverProbeDto,
     ProcessInfoDto, ServiceCommand, ServiceEnvelope, ServiceResponse,
 };
 use bypax_windivert::probe_windivert;
 use serde_json::{json, Value};
-use std::path::PathBuf;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
+use zip::write::SimpleFileOptions;
 
 const CTL_NORMAL_TIMEOUT: Duration = Duration::from_secs(6);
 const CTL_LONG_TIMEOUT: Duration = Duration::from_secs(60);
@@ -38,6 +44,7 @@ pub struct AgentClient {
     ctl_endpoint: String,
     svc_endpoint: String,
     paths: DataPaths,
+    isolated_profile: bool,
     remote_url: Option<String>,
     remote_token: Option<String>,
 }
@@ -46,21 +53,25 @@ impl AgentClient {
     pub fn new(
         ctl_endpoint: Option<String>,
         svc_endpoint: Option<String>,
-        data_dir_override: Option<PathBuf>,
+        profile_override: Option<PathBuf>,
     ) -> Result<Self> {
-        let paths = match data_dir_override {
-            Some(dir) => DataPaths::from_root(dir, true)?,
-            None => DataPaths::resolve()?,
-        };
-        let ctl_ep = ctl_endpoint.unwrap_or_else(|| default_ctl_endpoint(&paths.runtime_dir));
-        let svc_ep = svc_endpoint.unwrap_or_else(default_svc_endpoint);
+        let (paths, isolated_profile) = DataPaths::resolve_with_profile(profile_override)?;
+        let ctl_ep = ctl_endpoint
+            .unwrap_or_else(|| profile_ctl_endpoint(&paths.runtime_dir, isolated_profile));
+        let svc_ep = svc_endpoint
+            .unwrap_or_else(|| profile_svc_endpoint(&paths.runtime_dir, isolated_profile));
         Ok(Self {
             ctl_endpoint: ctl_ep,
             svc_endpoint: svc_ep,
             paths,
+            isolated_profile,
             remote_url: None,
             remote_token: None,
         })
+    }
+
+    pub fn paths(&self) -> &DataPaths {
+        &self.paths
     }
 
     pub fn with_remote(
@@ -125,6 +136,300 @@ impl AgentClient {
         }
 
         self.execute_offline(req).await
+    }
+
+    /// Executes a `CtlRequest`, returning a machine-readable `AppError` and emitting a
+    /// structured `audit` log event whenever a mutation succeeds.
+    pub async fn execute_audited(&self, req: CtlRequest, source: AuditSource) -> AppResult {
+        let audit_meta = mutation_audit_meta(&req);
+        let result = self.execute(req).await.map_err(AppError::from_anyhow)?;
+        if let Some((action, object_id)) = audit_meta {
+            emit_audit_event(source.as_str(), action, &object_id, "applied");
+        }
+        Ok(result)
+    }
+
+    /// Previews a mutating `CtlRequest` without persisting state or mutating live services.
+    pub async fn preview_mutation(&self, req: &CtlRequest) -> AppResult {
+        match req {
+            CtlRequest::SetMode { mode } => {
+                let parsed = parse_route_mode(mode).map_err(AppError::from_anyhow)?;
+                Ok(json!({
+                    "dry_run": true,
+                    "action": "set_mode",
+                    "wouldApply": { "routeMode": parsed.as_str() }
+                }))
+            }
+            CtlRequest::ToggleCore { enabled } => Ok(json!({
+                "dry_run": true,
+                "action": "toggle_core",
+                "wouldApply": { "enabled": enabled }
+            })),
+            CtlRequest::ToggleSystemProxy { enabled } => Ok(json!({
+                "dry_run": true,
+                "action": "toggle_system_proxy",
+                "wouldApply": { "enabled": enabled }
+            })),
+            CtlRequest::ToggleTun { enabled } => Ok(json!({
+                "dry_run": true,
+                "action": "toggle_tun",
+                "wouldApply": { "enabled": enabled }
+            })),
+            CtlRequest::SetCaptureMode { mode } => {
+                let parsed = CaptureMode::parse(mode).ok_or_else(|| {
+                    AppError::new(
+                        "INVALID_ARGUMENT",
+                        format!("Invalid capture mode '{mode}': expected off, apps, or tun"),
+                        "Retry with mode set to 'off', 'apps', or 'tun'.",
+                    )
+                })?;
+                Ok(json!({
+                    "dry_run": true,
+                    "action": "set_capture_mode",
+                    "wouldApply": { "captureMode": parsed.as_str() }
+                }))
+            }
+            CtlRequest::SelectNode { node_id } => {
+                let trimmed = node_id.trim();
+                if trimmed.is_empty() {
+                    return Err(AppError::new(
+                        "INVALID_ARGUMENT",
+                        "node_id cannot be empty",
+                        "Call list_nodes / bypax_list_nodes to find a valid node_id.",
+                    ));
+                }
+                let store = self.open_store().map_err(AppError::from_anyhow)?;
+                let exists = if let Some(cid) = trimmed.strip_prefix("chain:") {
+                    store
+                        .list_proxy_chains()
+                        .map_err(AppError::from_anyhow)?
+                        .iter()
+                        .any(|c| c.id == cid)
+                } else {
+                    store
+                        .list_nodes()
+                        .map_err(AppError::from_anyhow)?
+                        .iter()
+                        .any(|n| n.id == trimmed)
+                };
+                if !exists {
+                    return Err(AppError::new(
+                        "NOT_FOUND",
+                        format!("Node or chain '{trimmed}' not found"),
+                        "Call bypax_list_nodes to list configured node IDs.",
+                    ));
+                }
+                Ok(json!({
+                    "dry_run": true,
+                    "action": "select_node",
+                    "wouldApply": { "mainNodeId": trimmed }
+                }))
+            }
+            CtlRequest::TestLatency { node_ids, kind } => Ok(json!({
+                "dry_run": true,
+                "action": "test_latency",
+                "wouldApply": { "kind": kind, "nodeIds": node_ids }
+            })),
+            CtlRequest::RefreshSubscriptions { subscription_id } => Ok(json!({
+                "dry_run": true,
+                "action": "refresh_subscriptions",
+                "wouldApply": { "subscriptionId": subscription_id }
+            })),
+            CtlRequest::AppToggle { enabled } => Ok(json!({
+                "dry_run": true,
+                "action": "app_toggle",
+                "wouldApply": { "enabled": enabled }
+            })),
+            CtlRequest::AppUpsertRule { rule } => {
+                if rule.name.trim().is_empty() {
+                    return Err(AppError::new(
+                        "INVALID_ARGUMENT",
+                        "App proxy rule name cannot be empty",
+                        "Provide a non-empty rule name.",
+                    ));
+                }
+                Ok(json!({
+                    "dry_run": true,
+                    "action": "app_upsert_rule",
+                    "wouldApply": {
+                        "name": rule.name.trim(),
+                        "target": if rule.target.trim().is_empty() { "follow" } else { rule.target.trim() },
+                        "enabled": rule.enabled
+                    }
+                }))
+            }
+            CtlRequest::AppDeleteRule { id } => {
+                let trimmed = id.trim();
+                if trimmed.is_empty() {
+                    return Err(AppError::new(
+                        "INVALID_ARGUMENT",
+                        "Rule id or name cannot be empty",
+                        "Call bypax_app_list_rules to find the rule ID or name.",
+                    ));
+                }
+                let store = self.open_store().map_err(AppError::from_anyhow)?;
+                let rules = store
+                    .list_app_proxy_rules()
+                    .map_err(AppError::from_anyhow)?;
+                let matched = rules
+                    .iter()
+                    .find(|r| r.id == trimmed || r.name.eq_ignore_ascii_case(trimmed))
+                    .ok_or_else(|| {
+                        AppError::new(
+                            "NOT_FOUND",
+                            format!("App proxy rule '{trimmed}' not found"),
+                            "Call bypax_app_list_rules to see existing rules.",
+                        )
+                    })?;
+                Ok(json!({
+                    "dry_run": true,
+                    "action": "app_delete_rule",
+                    "wouldDelete": { "id": matched.id, "name": matched.name }
+                }))
+            }
+            _ => Ok(json!({
+                "dry_run": true,
+                "action": "mutation",
+                "note": "No changes written during dry_run preview"
+            })),
+        }
+    }
+
+    /// Reads the most recent structured daily JSONL log lines (`<profile>/logs/app.jsonl*`).
+    pub async fn tail_logs(&self, lines: usize, min_level: Option<String>) -> AppResult {
+        let cap = lines.clamp(1, 500);
+        let parsed = read_jsonl_log_lines(&self.paths.logs_dir, cap, min_level.as_deref());
+        Ok(json!({
+            "logDir": self.paths.logs_dir.to_string_lossy(),
+            "total": parsed.len(),
+            "lines": parsed
+        }))
+    }
+
+    /// Creates a redacted offline diagnostic ZIP archive containing logs, redacted settings,
+    /// `doctor`, `status`, and version metadata.
+    pub async fn create_debug_bundle(&self, out_path: &Path, source: AuditSource) -> AppResult {
+        if out_path.as_os_str().is_empty() {
+            return Err(AppError::new(
+                "INVALID_ARGUMENT",
+                "output path for debug-bundle cannot be empty",
+                "Pass a destination file path via --out <path.zip>.",
+            ));
+        }
+        if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                AppError::new(
+                    "PERMISSION_DENIED",
+                    format!("cannot create parent directory {}: {e}", parent.display()),
+                    "Choose a writable destination path via --out <path.zip>.",
+                )
+            })?;
+        }
+
+        let doctor = self
+            .execute(CtlRequest::Doctor)
+            .await
+            .unwrap_or_else(|e| json!({ "error": e.to_string() }));
+        let status = self
+            .execute(CtlRequest::Status)
+            .await
+            .unwrap_or_else(|e| json!({ "error": e.to_string() }));
+        let settings_redacted = self
+            .open_store()
+            .and_then(|s| s.load_settings())
+            .map(|s| serde_json::to_value(redact_settings_for_cli(&s)).unwrap_or_else(|_| json!({})))
+            .unwrap_or_else(|e| json!({ "error": e.to_string() }));
+
+        let file = std::fs::File::create(out_path).map_err(|e| {
+            AppError::new(
+                "PERMISSION_DENIED",
+                format!("cannot create debug bundle {}: {e}", out_path.display()),
+                "Choose a writable destination path via --out <path.zip>.",
+            )
+        })?;
+        let mut zip = zip::ZipWriter::new(file);
+        let opts = SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        let mut included = Vec::new();
+
+        let write_entry = |zip: &mut zip::ZipWriter<std::fs::File>,
+                           included: &mut Vec<String>,
+                           name: &str,
+                           body: &str|
+         -> Result<(), AppError> {
+            zip.start_file(name, opts).map_err(|e| {
+                AppError::new("INTERNAL_ERROR", e.to_string(), "Retry writing to a temp path.")
+            })?;
+            let redacted = redact_sensitive_text(body);
+            zip.write_all(redacted.as_bytes()).map_err(|e| {
+                AppError::new("INTERNAL_ERROR", e.to_string(), "Retry writing to a temp path.")
+            })?;
+            included.push(name.to_string());
+            Ok(())
+        };
+
+        let doctor_str = serde_json::to_string_pretty(&doctor).unwrap_or_else(|_| "{}".to_string());
+        write_entry(&mut zip, &mut included, "doctor.json", &doctor_str)?;
+
+        let status_str = serde_json::to_string_pretty(&status).unwrap_or_else(|_| "{}".to_string());
+        write_entry(&mut zip, &mut included, "status.json", &status_str)?;
+
+        let settings_str =
+            serde_json::to_string_pretty(&settings_redacted).unwrap_or_else(|_| "{}".to_string());
+        write_entry(&mut zip, &mut included, "settings-redacted.json", &settings_str)?;
+
+        let mut log_files: Vec<PathBuf> = std::fs::read_dir(&self.paths.logs_dir)
+            .map(|rd| {
+                rd.filter_map(Result::ok)
+                    .map(|e| e.path())
+                    .filter(|p| {
+                        p.is_file()
+                            && p.file_name().and_then(|n| n.to_str()).is_some_and(|name| {
+                                name.starts_with(JSONL_LOG_PREFIX) || name.ends_with(".log")
+                            })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        log_files.sort();
+        for log_path in log_files.into_iter().rev().take(14) {
+            if let (Some(fname), Ok(raw)) = (
+                log_path.file_name().and_then(|n| n.to_str()),
+                std::fs::read_to_string(&log_path),
+            ) {
+                write_entry(&mut zip, &mut included, &format!("logs/{fname}"), &raw)?;
+            }
+        }
+
+        let manifest = json!({
+            "app": "bypax",
+            "version": env!("CARGO_PKG_VERSION"),
+            "platform": std::env::consts::OS,
+            "arch": std::env::consts::ARCH,
+            "createdAt": chrono::Utc::now().to_rfc3339(),
+            "isolatedProfile": self.isolated_profile,
+            "filesIncluded": included,
+        });
+        let manifest_str =
+            serde_json::to_string_pretty(&manifest).unwrap_or_else(|_| "{}".to_string());
+        write_entry(&mut zip, &mut included, "manifest.json", &manifest_str)?;
+
+        zip.finish().map_err(|e| {
+            AppError::new("INTERNAL_ERROR", e.to_string(), "Retry creating debug bundle.")
+        })?;
+
+        let bytes_written = std::fs::metadata(out_path).map(|m| m.len()).unwrap_or(0);
+        emit_audit_event(
+            source.as_str(),
+            "debug_bundle",
+            &out_path.to_string_lossy(),
+            &format!("files={}", included.len()),
+        );
+        Ok(json!({
+            "outPath": out_path.to_string_lossy(),
+            "filesIncluded": included,
+            "bytesWritten": bytes_written
+        }))
     }
 
     async fn execute_remote(&self, base_url: &str, req: CtlRequest) -> Result<Value> {
@@ -310,7 +615,8 @@ impl AgentClient {
 
     async fn offline_status(&self) -> Result<Value> {
         let store = self.open_store()?;
-        let settings = redact_settings_for_cli(&store.load_settings()?);
+        let raw_settings = store.load_settings()?;
+        let settings = redact_settings_for_cli(&raw_settings);
         let nodes = store.list_nodes()?;
         let rules = store.list_rules()?;
         let app_rules = store.list_app_proxy_rules()?;
@@ -345,7 +651,47 @@ impl AgentClient {
             "off"
         };
 
-        Ok(json!({
+        let last_error = read_jsonl_log_lines(&self.paths.logs_dir, 1, Some("ERROR"))
+            .into_iter()
+            .last()
+            .and_then(|v| {
+                v.get("fields")
+                    .and_then(|f| f.get("message"))
+                    .and_then(Value::as_str)
+                    .or_else(|| v.get("raw").and_then(Value::as_str))
+                    .map(str::to_string)
+            });
+
+        let config_summary = json!({
+            "routeMode": settings.route_mode.as_str(),
+            "mixedPort": settings.mixed_port,
+            "controlPort": settings.control_port,
+            "dnsLocalServer": settings.dns_local_server,
+            "dnsRemoteServer": settings.dns_remote_server,
+            "autoStartCore": settings.auto_start_core,
+            "minimizeToTray": settings.minimize_to_tray,
+            "theme": settings.theme,
+            "exitIpProvider": settings.exit_ip_provider,
+            "customExitIpAuthConfigured": raw_settings
+                .exit_ip_custom_auth
+                .as_deref()
+                .is_some_and(|v| !v.trim().is_empty()),
+        });
+        let window_state = json!({
+            "mainWindowCreated": false,
+            "mainWindowVisible": false,
+            "trayPopupVisible": false,
+        });
+        let tray_state = json!({
+            "available": false,
+            "takeoverActive": netguard.is_armed(),
+        });
+
+        let mut payload = json!({
+            "version": env!("CARGO_PKG_VERSION"),
+            "profile": self.paths.root_dir.to_string_lossy(),
+            "isolatedProfile": self.isolated_profile,
+            "logDir": self.paths.logs_dir.to_string_lossy(),
             "controlMode": "offline",
             "appVersion": env!("CARGO_PKG_VERSION"),
             "platform": std::env::consts::OS,
@@ -375,7 +721,14 @@ impl AgentClient {
             "routeRuleCount": rules.len(),
             "appRuleCount": app_rules.len(),
             "enabledAppRuleCount": app_rules.iter().filter(|r| r.enabled).count(),
-        }))
+        });
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("configSummary".to_string(), config_summary);
+            obj.insert("windowState".to_string(), window_state);
+            obj.insert("trayState".to_string(), tray_state);
+            obj.insert("lastError".to_string(), json!(last_error));
+        }
+        Ok(payload)
     }
 
     async fn offline_toggle_core(&self, enabled: bool) -> Result<Value> {
@@ -752,17 +1105,22 @@ impl AgentClient {
         }))
     }
 
-    fn offline_get_logs(&self, _level: Option<String>, _limit: Option<usize>) -> Result<Value> {
+    fn offline_get_logs(&self, level: Option<String>, limit: Option<usize>) -> Result<Value> {
+        let cap = limit.unwrap_or(100).clamp(1, 500);
+        let entries = read_jsonl_log_lines(&self.paths.logs_dir, cap, level.as_deref());
         Ok(json!({
             "controlMode": "offline",
-            "logs": [],
-            "note": "Bypax GUI is closed; live log ring buffer is hosted in the GUI process"
+            "logDir": self.paths.logs_dir.to_string_lossy(),
+            "total": entries.len(),
+            "lines": entries,
+            "logs": entries
         }))
     }
 
     async fn offline_doctor(&self) -> Result<Value> {
         let store = self.open_store()?;
-        let settings = redact_settings_for_cli(&store.load_settings()?);
+        let raw_settings = store.load_settings()?;
+        let settings = redact_settings_for_cli(&raw_settings);
         let nodes = store.list_nodes()?;
         let subs = store.list_subscriptions()?;
         let rules = store.list_rules()?;
@@ -792,7 +1150,90 @@ impl AgentClient {
             probe_windivert(wd_override).to_dto()
         };
 
+        let probe_file = self.paths.root_dir.join(".bypax-doctor-probe");
+        let profile_writable = std::fs::write(&probe_file, b"ok")
+            .and_then(|_| std::fs::remove_file(&probe_file))
+            .is_ok();
+        let logs_writable = self.paths.logs_dir.is_dir();
+        let config_valid =
+            settings.mixed_port > 0 && settings.control_port > 0 && settings.mixed_port != settings.control_port;
+        let loopback_ok = std::net::TcpListener::bind("127.0.0.1:0").is_ok();
+        let updater_ok = is_safe_release_url(RELEASES_PAGE_URL);
+        let core_installed = core_mgr.is_installed();
+        let core_version = core_mgr.detect_version();
+        let permissions_ok = if cfg!(target_os = "windows") {
+            driver.error_kind.as_deref().is_none_or(|k| k == "access_denied")
+        } else {
+            true
+        };
+        let checks = vec![
+            json!({
+                "id": "profile_writable",
+                "ok": profile_writable,
+                "detail": self.paths.root_dir.to_string_lossy(),
+                "hint": "Pass a writable directory via --profile <DIR> or fix directory permissions."
+            }),
+            json!({
+                "id": "storage_sqlite",
+                "ok": true,
+                "detail": self.paths.db_path.to_string_lossy(),
+                "hint": "SQLite WAL database opened cleanly; restore bypax.db from backup if corruption occurs."
+            }),
+            json!({
+                "id": "config_valid",
+                "ok": config_valid,
+                "detail": format!("mixed_port={}, control_port={}, route_mode={}", settings.mixed_port, settings.control_port, settings.route_mode.as_str()),
+                "hint": "Ensure mixed_port and control_port are distinct non-zero ports."
+            }),
+            json!({
+                "id": "logs_dir",
+                "ok": logs_writable,
+                "detail": self.paths.logs_dir.to_string_lossy(),
+                "hint": "Ensure the logs directory is writable for daily app.jsonl.YYYY-MM-DD rotation."
+            }),
+            json!({
+                "id": "permissions",
+                "ok": permissions_ok,
+                "detail": if cfg!(target_os = "macos") {
+                    format!("non-elevated CLI/GUI; launchd service installed={}", os_svc.installed)
+                } else {
+                    format!("elevated={}, driver_loaded={}", driver.elevated, driver.dll_loaded)
+                },
+                "hint": "On macOS install com.bypax.service for TUN/App Proxy; on Windows authorize UAC in GUI when enabling App Proxy/TUN."
+            }),
+            json!({
+                "id": "core_binary",
+                "ok": core_installed,
+                "detail": core_version.clone().unwrap_or_else(|| "not installed".to_string()),
+                "hint": "Download official sing-box in Bypax GUI (Core view) or run scripts/fetch-core.ps1."
+            }),
+            json!({
+                "id": "netguard_state",
+                "ok": !netguard.is_armed(),
+                "detail": if netguard.is_armed() { "armed (snapshot active on disk)" } else { "clean (disarmed)" },
+                "hint": "If system proxy is stuck while GUI is closed, run 'bypax-cli ctl sys-proxy off'."
+            }),
+            json!({
+                "id": "network_loopback",
+                "ok": loopback_ok,
+                "detail": if loopback_ok { "127.0.0.1 loopback bind ok" } else { "127.0.0.1 loopback bind failed" },
+                "hint": "Check local firewall or OS loopback interface settings."
+            }),
+            json!({
+                "id": "updater_channel",
+                "ok": updater_ok,
+                "detail": RELEASES_PAGE_URL,
+                "hint": "Check for updates in Bypax GUI (Settings -> Updates) or download from GitHub Releases."
+            }),
+        ];
+        let healthy = checks
+            .iter()
+            .all(|c| c.get("ok").and_then(Value::as_bool).unwrap_or(false));
+
         Ok(json!({
+            "healthy": healthy,
+            "version": env!("CARGO_PKG_VERSION"),
+            "checks": checks,
             "controlMode": "offline",
             "platform": std::env::consts::OS,
             "appVersion": env!("CARGO_PKG_VERSION"),
@@ -803,11 +1244,12 @@ impl AgentClient {
                 "portableMode": self.paths.portable_mode,
                 "dataDir": self.paths.root_dir.to_string_lossy(),
                 "dbPath": self.paths.db_path.to_string_lossy(),
+                "logsDir": self.paths.logs_dir.to_string_lossy(),
                 "walEnabled": true
             },
             "core": {
-                "installed": core_mgr.is_installed(),
-                "version": core_mgr.detect_version(),
+                "installed": core_installed,
+                "version": core_version,
                 "binaryPath": core_mgr
                     .resolve_binary_path()
                     .unwrap_or_else(|| core_mgr.binary_path())
@@ -1035,6 +1477,54 @@ impl AgentClient {
     }
 }
 
+fn mutation_audit_meta(req: &CtlRequest) -> Option<(&'static str, String)> {
+    match req {
+        CtlRequest::ToggleCore { enabled } => Some(("toggle_core", enabled.to_string())),
+        CtlRequest::SetMode { mode } => Some(("set_mode", mode.clone())),
+        CtlRequest::ToggleSystemProxy { enabled } => {
+            Some(("toggle_system_proxy", enabled.to_string()))
+        }
+        CtlRequest::ToggleTun { enabled } => Some(("toggle_tun", enabled.to_string())),
+        CtlRequest::SetCaptureMode { mode } => Some(("set_capture_mode", mode.clone())),
+        CtlRequest::SelectNode { node_id } => Some(("select_node", node_id.clone())),
+        CtlRequest::RefreshSubscriptions { subscription_id } => Some((
+            "refresh_subscriptions",
+            subscription_id.clone().unwrap_or_else(|| "all".to_string()),
+        )),
+        CtlRequest::AppToggle { enabled } => Some(("app_toggle", enabled.to_string())),
+        CtlRequest::AppUpsertRule { rule } => Some(("app_upsert_rule", rule.name.clone())),
+        CtlRequest::AppDeleteRule { id } => Some(("app_delete_rule", id.clone())),
+        CtlRequest::ImportNodes { group_name, .. } => Some((
+            "import_nodes",
+            group_name.clone().unwrap_or_else(|| "Manual".to_string()),
+        )),
+        CtlRequest::DeleteNode { id } => Some(("delete_node", id.clone())),
+        CtlRequest::UpsertGroup { group } => Some((
+            "upsert_group",
+            group
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or("group")
+                .to_string(),
+        )),
+        CtlRequest::DeleteGroup { id } => Some(("delete_group", id.clone())),
+        CtlRequest::SelectGroupMember { group_id, member } => {
+            Some(("select_group_member", format!("{group_id}:{member}")))
+        }
+        CtlRequest::UpsertPort { port } => Some((
+            "upsert_port",
+            port.get("id")
+                .and_then(Value::as_str)
+                .unwrap_or("port")
+                .to_string(),
+        )),
+        CtlRequest::DeletePort { id } => Some(("delete_port", id.clone())),
+        CtlRequest::ReloadGateway => Some(("reload_gateway", "router".to_string())),
+        CtlRequest::SyncGeo => Some(("sync_geo", "router".to_string())),
+        _ => None,
+    }
+}
+
 pub fn parse_route_mode(raw: &str) -> Result<RouteMode> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "rule" => Ok(RouteMode::Rule),
@@ -1049,8 +1539,14 @@ pub fn capability_schema() -> Value {
     json!({
         "name": "bypax-cli",
         "version": env!("CARGO_PKG_VERSION"),
-        "mcpProtocolVersion": "2024-11-05",
         "mcpServerName": "bypax-mcp",
+        "mcpSdk": "rmcp-3.x",
+        "profileIsolation": {
+            "flag": "--profile <DIR>",
+            "env": bypax_core::storage::PROFILE_ENV_VAR,
+            "logEnv": bypax_core::logging::LOG_FILTER_ENV,
+            "logPattern": "logs/app.jsonl.YYYY-MM-DD"
+        },
         "ipc": {
             "plane1Service": bypax_ipc::default_svc_endpoint(),
             "plane2Control": {
@@ -1059,38 +1555,46 @@ pub fn capability_schema() -> Value {
             }
         },
         "interfaces": {
-            "cliJson": "bypax-cli ctl --json <subcommand>",
-            "mcpStdio": "bypax-cli mcp"
+            "cliJson": "bypax-cli --json [--profile <DIR>] <subcommand>",
+            "mcpStdio": "bypax-cli mcp",
+            "mcpPrintConfig": "bypax-cli mcp --print-config",
+            "debugBundle": "bypax-cli debug-bundle --out <ZIP>"
         },
         "cliCommands": [
+            "status [--json]",
+            "doctor [--json]",
+            "logs [--lines <n>] [--level INFO|WARN|ERROR] [--json]",
+            "debug-bundle --out <path.zip> [--json]",
+            "mcp [--print-config]",
             "ctl --json status",
-            "ctl --json core start|stop",
-            "ctl --json mode rule|global|direct",
-            "ctl --json sys-proxy on|off",
-            "ctl --json tun on|off",
-            "ctl --json capture off|apps|tun",
+            "ctl --json core start|stop [--dry-run]",
+            "ctl --json mode rule|global|direct [--dry-run]",
+            "ctl --json sys-proxy on|off [--dry-run]",
+            "ctl --json tun on|off [--dry-run]",
+            "ctl --json capture off|apps|tun [--dry-run]",
             "ctl --json node list [--group <g>] [--region <r>] [--query <q>]",
-            "ctl --json node select <node_id>",
+            "ctl --json node select <node_id> [--dry-run]",
             "ctl --json node test [--kind real] [--node-id <id>...]",
-            "ctl --json sub refresh [--id <subscription_id>]",
+            "ctl --json sub refresh [--id <subscription_id>] [--dry-run]",
             "ctl --json route list",
             "ctl --json route test --target <host_or_url> [--process <name>]",
             "ctl --json connections [--source <kind>] [--query <text>]",
             "ctl --json logs [--level INFO|WARN|ERROR] [--limit <n>]",
             "ctl --json doctor",
-            "ctl --json app toggle on|off",
+            "ctl --json app toggle on|off [--dry-run]",
             "ctl --json app list-rules",
-            "ctl --json app upsert-rule --name <name> [--target <target>] ...",
-            "ctl --json app delete-rule <id_or_name>",
+            "ctl --json app upsert-rule --name <name> [--target <target>] [--dry-run] ...",
+            "ctl --json app delete-rule <id_or_name> --confirm [--dry-run]",
             "ctl --json app test [--process <name>] [--path <exe>] [--host <host>] [--port 443]",
             "ctl --json ps [--filter <text>]",
             "ctl schema",
-            "mcp",
-            "doctor [--json]",
             "ps [--filter <text>] [--json]",
             "service install|uninstall|cleanup|start|stop|status [--json]"
         ],
         "mcpTools": [
+            "doctor",
+            "status",
+            "tail_logs",
             "bypax_status",
             "bypax_toggle_core",
             "bypax_set_mode",

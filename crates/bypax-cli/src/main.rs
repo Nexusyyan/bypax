@@ -1,28 +1,39 @@
 mod agent;
+mod error;
 mod mcp;
 mod service_cmd;
 
 use crate::agent::{capability_schema, AgentClient};
+use crate::error::{AppError, AppResult, AuditSource};
 use crate::service_cmd::{query_os_service_status, run_service_subcommand, ServiceStatusReport};
 use anyhow::{bail, Result};
+use bypax_core::logging::init_jsonl_tracing;
 use bypax_ipc::{AppProxyRuleWire, CtlRequest, DomainOverrideWire};
 use clap::{Parser, Subcommand};
 use serde_json::{json, Value};
 use std::path::PathBuf;
-use tracing_subscriber::EnvFilter;
+use std::process::ExitCode;
 
 #[derive(Parser, Debug)]
 #[command(
     name = "bypax-cli",
     version,
-    about = "Bypax cross-platform proxy control CLI and 20-tool Stdio MCP server"
+    about = "Bypax cross-platform proxy control CLI and official rmcp Stdio MCP server"
 )]
 struct Cli {
-    /// Override log level (trace, debug, info, warn, error)
+    /// Emit a single machine-readable JSON envelope on stdout: {ok:true,data} or {ok:false,error:{code,message,hint}}
+    #[arg(long, global = true)]
+    json: bool,
+
+    /// Isolated profile directory (data, DB, logs, and IPC endpoints; env: BYPAX_PROFILE)
+    #[arg(long, global = true, env = "BYPAX_PROFILE")]
+    profile: Option<PathBuf>,
+
+    /// Override log level (trace, debug, info, warn, error; env: BYPAX_LOG)
     #[arg(long, global = true)]
     log_level: Option<String>,
 
-    /// Optional Bypax data directory override (for portable or test isolation)
+    /// Legacy alias for --profile (Bypax data directory override)
     #[arg(long, global = true)]
     data_dir: Option<PathBuf>,
 
@@ -48,24 +59,41 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Commands {
+    /// Return read-only runtime status snapshot (live GUI or offline WAL fallback)
+    Status,
+
+    /// Run full environment, profile, storage, config, core, service, and updater diagnostics
+    Doctor,
+
+    /// Tail structured daily JSONL logs from the active profile
+    Logs {
+        /// Number of most recent log lines to return (1-500)
+        #[arg(long, alias = "limit", default_value_t = 50)]
+        lines: usize,
+
+        /// Optional minimum severity filter (TRACE, DEBUG, INFO, WARN, ERROR)
+        #[arg(long)]
+        level: Option<String>,
+    },
+
+    /// Export a redacted offline diagnostic ZIP archive (logs, redacted config, doctor, status)
+    DebugBundle {
+        /// Destination ZIP file path
+        #[arg(long)]
+        out: PathBuf,
+    },
+
     /// Control Bypax via Plane 2 GUI IPC with automatic SQLite WAL + Plane 1 offline fallback
     Ctl {
-        /// Emit structured machine-readable JSON output
-        #[arg(long, global = true)]
-        json: bool,
-
         #[command(subcommand)]
         action: Box<CtlAction>,
     },
 
-    /// Run the zero-external-SDK Stdio JSON-RPC 2.0 MCP server (20 tools)
-    Mcp,
-
-    /// Run full environment, core, storage, service, and driver diagnostics
-    Doctor {
-        /// Emit structured machine-readable JSON output
+    /// Run the official rmcp Stdio MCP server (23 tools)
+    Mcp {
+        /// Print a ready-to-paste mcpServers JSON snippet pointing at this binary and exit
         #[arg(long)]
-        json: bool,
+        print_config: bool,
     },
 
     /// List running OS processes (PID, PPID, name, path, matched rule)
@@ -73,18 +101,10 @@ enum Commands {
         /// Case-insensitive substring filter applied to process name and path
         #[arg(long, short)]
         filter: Option<String>,
-
-        /// Emit structured machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
 
     /// Manage the Bypax privileged service (Windows legacy cleanup / macOS launchd)
     Service {
-        /// Emit structured machine-readable JSON output
-        #[arg(long, global = true)]
-        json: bool,
-
         /// Explicit path to bypax-service executable
         #[arg(long, global = true)]
         service_exe: Option<PathBuf>,
@@ -118,26 +138,41 @@ enum CtlAction {
     Core {
         /// Action: start or stop
         action: String,
+        /// Preview the change without writing or toggling live core
+        #[arg(long)]
+        dry_run: bool,
     },
     /// Set routing mode (rule | global | direct)
     Mode {
         /// Routing mode: rule, global, or direct
         mode: String,
+        /// Preview the mode change without writing
+        #[arg(long)]
+        dry_run: bool,
     },
     /// Toggle OS system proxy (on | off)
     SysProxy {
         /// State: on or off
         state: String,
+        /// Preview without mutating OS proxy
+        #[arg(long)]
+        dry_run: bool,
     },
     /// Toggle Global TUN capture (on | off)
     Tun {
         /// State: on or off
         state: String,
+        /// Preview without mutating TUN
+        #[arg(long)]
+        dry_run: bool,
     },
     /// Set capture mode (off | apps | tun)
     Capture {
         /// Capture mode: off, apps, or tun
         mode: String,
+        /// Preview without mutating capture mode
+        #[arg(long)]
+        dry_run: bool,
     },
     /// Manage proxy nodes (list, select, test, import, delete)
     Node {
@@ -211,7 +246,12 @@ enum NodeAction {
         query: Option<String>,
     },
     /// Select active main exit node by ID
-    Select { node_id: String },
+    Select {
+        node_id: String,
+        /// Validate target without changing active node
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Run batch real-delay latency test across selected or all nodes
     Test {
         #[arg(long, default_value = "real")]
@@ -373,9 +413,20 @@ enum AppAction {
         no_children: bool,
         #[arg(long)]
         disabled: bool,
+        /// Preview without saving rule
+        #[arg(long)]
+        dry_run: bool,
     },
     /// Delete a per-application capture rule by ID or exact name
-    DeleteRule { id: String },
+    DeleteRule {
+        id: String,
+        /// Explicit confirmation required for destructive delete
+        #[arg(long)]
+        confirm: bool,
+        /// Preview which rule would be deleted without removing it
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Dry-run 3-step per-application rule evaluation
     Test {
         #[arg(long)]
@@ -393,104 +444,162 @@ enum AppAction {
     },
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
-    let cli = Cli::parse();
-    let default_level = cli.log_level.as_deref().unwrap_or("warn");
-
-    match cli.command {
-        Commands::Mcp => {
-            // CRITICAL: Route ALL tracing strictly to stderr so stdout carries ONLY JSON-RPC 2.0 lines.
-            init_tracing(default_level, true);
-            let client = AgentClient::new(cli.ctl_endpoint, cli.svc_endpoint, cli.data_dir)?;
-            mcp::run_mcp_stdio(client).await
-        }
-        Commands::Doctor { json: as_json } => {
-            init_tracing(default_level, as_json);
-            let client = AgentClient::new(cli.ctl_endpoint, cli.svc_endpoint, cli.data_dir)?;
-            let data = client.execute(CtlRequest::Doctor).await?;
-            if as_json {
-                println!("{}", serde_json::to_string_pretty(&data)?);
+fn emit_with<F>(json_mode: bool, result: AppResult, print_human: F) -> ExitCode
+where
+    F: FnOnce(&Value),
+{
+    match result {
+        Ok(data) => {
+            if json_mode {
+                let envelope = json!({ "ok": true, "data": data });
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&envelope).unwrap_or_else(|_| "{}".to_string())
+                );
             } else {
-                print_doctor_human(&data);
+                print_human(&data);
             }
-            Ok(())
+            ExitCode::SUCCESS
         }
-        Commands::Ps {
-            filter,
-            json: as_json,
-        } => {
-            init_tracing(default_level, as_json);
-            let client = AgentClient::new(cli.ctl_endpoint, cli.svc_endpoint, cli.data_dir)?;
-            let data = client.execute(CtlRequest::ListProcesses { filter }).await?;
-            if as_json {
-                println!("{}", serde_json::to_string_pretty(&data)?);
+        Err(err) => {
+            if json_mode {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&err.to_json())
+                        .unwrap_or_else(|_| err.to_json().to_string())
+                );
             } else {
-                print_processes_human(&data);
+                eprintln!("error [{}]: {}\nhint: {}", err.code, err.message, err.hint);
             }
-            Ok(())
-        }
-        Commands::Service {
-            json: as_json,
-            service_exe,
-            action,
-        } => {
-            init_tracing(default_level, as_json);
-            handle_service_command(action, service_exe.as_deref(), as_json)
-        }
-        Commands::Ctl {
-            json: as_json,
-            action,
-        } => {
-            init_tracing(default_level, as_json);
-            if matches!(*action, CtlAction::Schema) {
-                println!("{}", serde_json::to_string_pretty(&capability_schema())?);
-                return Ok(());
-            }
-            let remote_url = cli
-                .remote
-                .or_else(|| std::env::var("BYPAX_REMOTE_URL").ok());
-            let remote_token = cli
-                .token
-                .or_else(|| std::env::var("BYPAX_REMOTE_TOKEN").ok());
-            let client = AgentClient::new(cli.ctl_endpoint, cli.svc_endpoint, cli.data_dir)?
-                .with_remote(remote_url, remote_token);
-            let req = ctl_action_to_request(*action)?;
-            let is_doctor = matches!(req, CtlRequest::Doctor);
-            let is_ps = matches!(req, CtlRequest::ListProcesses { .. });
-            let data = client.execute(req).await?;
-            if !as_json && is_doctor {
-                print_doctor_human(&data);
-            } else if !as_json && is_ps {
-                print_processes_human(&data);
-            } else {
-                println!("{}", serde_json::to_string_pretty(&data)?);
-            }
-            Ok(())
+            ExitCode::from(1)
         }
     }
 }
 
-fn init_tracing(level: &str, to_stderr: bool) {
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| {
-        EnvFilter::new(format!(
-            "bypax_cli={level},bypax_core={level},bypax_ipc={level},bypax_appproxy={level},{level}"
-        ))
-    });
-    if to_stderr {
-        let _ = tracing_subscriber::fmt()
-            .with_env_filter(filter)
-            .with_writer(std::io::stderr)
-            .with_ansi(false)
-            .with_target(false)
-            .compact()
-            .try_init();
-    } else {
-        let _ = tracing_subscriber::fmt()
-            .with_env_filter(filter)
-            .with_target(false)
-            .compact()
-            .try_init();
+fn print_value_pretty(data: &Value) {
+    println!(
+        "{}",
+        serde_json::to_string_pretty(data).unwrap_or_else(|_| data.to_string())
+    );
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    let cli = Cli::parse();
+    let profile_override = cli.profile.clone().or_else(|| cli.data_dir.clone());
+
+    if let Commands::Mcp { print_config: true } = cli.command {
+        let cfg = mcp::build_mcp_print_config(profile_override.as_deref());
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&cfg).unwrap_or_else(|_| cfg.to_string())
+        );
+        return ExitCode::SUCCESS;
+    }
+
+    let remote_url = cli
+        .remote
+        .clone()
+        .or_else(|| std::env::var("BYPAX_REMOTE_URL").ok());
+    let remote_token = cli
+        .token
+        .clone()
+        .or_else(|| std::env::var("BYPAX_REMOTE_TOKEN").ok());
+
+    let client = match AgentClient::new(
+        cli.ctl_endpoint.clone(),
+        cli.svc_endpoint.clone(),
+        profile_override,
+    ) {
+        Ok(c) => c.with_remote(remote_url, remote_token),
+        Err(err) => {
+            return emit_with(cli.json, Err(AppError::from_anyhow(err)), print_value_pretty);
+        }
+    };
+
+    // CRITICAL: Daily JSONL logs go to `<profile>/logs/app.jsonl.YYYY-MM-DD`; human WARN+ goes
+    // strictly to `stderr` so `stdout` carries ONLY CLI JSON envelopes or MCP JSON-RPC frames.
+    let _log_guard = init_jsonl_tracing(&client.paths().logs_dir, cli.log_level.as_deref()).ok();
+
+    match cli.command {
+        Commands::Mcp {
+            print_config: false,
+        } => match mcp::run_mcp_stdio(client).await {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                tracing::error!(error = %err, "mcp server failed");
+                ExitCode::from(1)
+            }
+        },
+        Commands::Mcp { print_config: true } => unreachable!(),
+        Commands::Status => {
+            let res = client.execute_audited(CtlRequest::Status, AuditSource::Cli).await;
+            emit_with(cli.json, res, print_value_pretty)
+        }
+        Commands::Doctor => {
+            let res = client.execute_audited(CtlRequest::Doctor, AuditSource::Cli).await;
+            emit_with(cli.json, res, print_doctor_human)
+        }
+        Commands::Logs { lines, level } => {
+            let res = client.tail_logs(lines, level).await;
+            emit_with(cli.json, res, print_value_pretty)
+        }
+        Commands::DebugBundle { out } => {
+            let res = client.create_debug_bundle(&out, AuditSource::Cli).await;
+            emit_with(cli.json, res, print_value_pretty)
+        }
+        Commands::Ps { filter } => {
+            let res = client
+                .execute_audited(CtlRequest::ListProcesses { filter }, AuditSource::Cli)
+                .await;
+            emit_with(cli.json, res, print_processes_human)
+        }
+        Commands::Service {
+            service_exe,
+            action,
+        } => {
+            let res = handle_service_command(action, service_exe.as_deref());
+            emit_with(cli.json, res, |data| {
+                if let Some(msg) = data.get("human").and_then(Value::as_str) {
+                    println!("{msg}");
+                } else {
+                    print_value_pretty(data);
+                }
+            })
+        }
+        Commands::Ctl { action } => {
+            if matches!(*action, CtlAction::Schema) {
+                return emit_with(cli.json, Ok(capability_schema()), print_value_pretty);
+            }
+            let (req, dry_run, needs_confirm) = match ctl_action_to_request(*action) {
+                Ok(v) => v,
+                Err(err) => {
+                    return emit_with(cli.json, Err(AppError::from_anyhow(err)), print_value_pretty);
+                }
+            };
+            let is_doctor = matches!(req, CtlRequest::Doctor);
+            let is_ps = matches!(req, CtlRequest::ListProcesses { .. });
+            let res = if dry_run {
+                client.preview_mutation(&req).await
+            } else if needs_confirm {
+                Err(AppError::new(
+                    "CONFIRMATION_REQUIRED",
+                    "CONFIRMATION_REQUIRED: refusing destructive delete without --confirm",
+                    "Re-run with --confirm to execute deletion, or --dry-run to preview.",
+                ))
+            } else {
+                client.execute_audited(req, AuditSource::Cli).await
+            };
+            emit_with(cli.json, res, |data| {
+                if is_doctor {
+                    print_doctor_human(data);
+                } else if is_ps {
+                    print_processes_human(data);
+                } else {
+                    print_value_pretty(data);
+                }
+            })
+        }
     }
 }
 
@@ -523,20 +632,40 @@ fn parse_cli_domain_override(raw: &str) -> DomainOverrideWire {
     }
 }
 
-fn ctl_action_to_request(action: CtlAction) -> Result<CtlRequest> {
-    Ok(match action {
+fn ctl_action_to_request(action: CtlAction) -> Result<(CtlRequest, bool, bool)> {
+    let mut dry_run = false;
+    let mut needs_confirm = false;
+    let req = match action {
         CtlAction::Status => CtlRequest::Status,
-        CtlAction::Core { action } => CtlRequest::ToggleCore {
-            enabled: parse_toggle_arg(&action)?,
-        },
-        CtlAction::Mode { mode } => CtlRequest::SetMode { mode },
-        CtlAction::SysProxy { state } => CtlRequest::ToggleSystemProxy {
-            enabled: parse_toggle_arg(&state)?,
-        },
-        CtlAction::Tun { state } => CtlRequest::ToggleTun {
-            enabled: parse_toggle_arg(&state)?,
-        },
-        CtlAction::Capture { mode } => CtlRequest::SetCaptureMode { mode },
+        CtlAction::Core {
+            action,
+            dry_run: dr,
+        } => {
+            dry_run = dr;
+            CtlRequest::ToggleCore {
+                enabled: parse_toggle_arg(&action)?,
+            }
+        }
+        CtlAction::Mode { mode, dry_run: dr } => {
+            dry_run = dr;
+            CtlRequest::SetMode { mode }
+        }
+        CtlAction::SysProxy { state, dry_run: dr } => {
+            dry_run = dr;
+            CtlRequest::ToggleSystemProxy {
+                enabled: parse_toggle_arg(&state)?,
+            }
+        }
+        CtlAction::Tun { state, dry_run: dr } => {
+            dry_run = dr;
+            CtlRequest::ToggleTun {
+                enabled: parse_toggle_arg(&state)?,
+            }
+        }
+        CtlAction::Capture { mode, dry_run: dr } => {
+            dry_run = dr;
+            CtlRequest::SetCaptureMode { mode }
+        }
         CtlAction::Node { action } => match action {
             NodeAction::List {
                 group,
@@ -547,7 +676,13 @@ fn ctl_action_to_request(action: CtlAction) -> Result<CtlRequest> {
                 region,
                 query,
             },
-            NodeAction::Select { node_id } => CtlRequest::SelectNode { node_id },
+            NodeAction::Select {
+                node_id,
+                dry_run: dr,
+            } => {
+                dry_run = dr;
+                CtlRequest::SelectNode { node_id }
+            }
             NodeAction::Test { kind, node_ids } => CtlRequest::TestLatency { node_ids, kind },
             NodeAction::Import { file, group } => {
                 let payload = if file == "-" {
@@ -686,30 +821,42 @@ fn ctl_action_to_request(action: CtlAction) -> Result<CtlRequest> {
                 protocols,
                 no_children,
                 disabled,
-            } => CtlRequest::AppUpsertRule {
-                rule: AppProxyRuleWire {
-                    id: id.unwrap_or_default(),
-                    name,
-                    enabled: !disabled,
-                    priority: priority.unwrap_or(0),
-                    preset_id,
-                    process_names,
-                    path_prefixes,
-                    path_contains,
-                    mac_bundle_paths,
-                    ignored_external_children: Vec::new(),
-                    include_children: !no_children,
-                    domains: domains
-                        .iter()
-                        .map(|d| parse_cli_domain_override(d))
-                        .collect(),
-                    dst_cidrs,
-                    dst_ports,
-                    protocols,
-                    target,
-                },
-            },
-            AppAction::DeleteRule { id } => CtlRequest::AppDeleteRule { id },
+                dry_run: dr,
+            } => {
+                dry_run = dr;
+                CtlRequest::AppUpsertRule {
+                    rule: AppProxyRuleWire {
+                        id: id.unwrap_or_default(),
+                        name,
+                        enabled: !disabled,
+                        priority: priority.unwrap_or(0),
+                        preset_id,
+                        process_names,
+                        path_prefixes,
+                        path_contains,
+                        mac_bundle_paths,
+                        ignored_external_children: Vec::new(),
+                        include_children: !no_children,
+                        domains: domains
+                            .iter()
+                            .map(|d| parse_cli_domain_override(d))
+                            .collect(),
+                        dst_cidrs,
+                        dst_ports,
+                        protocols,
+                        target,
+                    },
+                }
+            }
+            AppAction::DeleteRule {
+                id,
+                confirm,
+                dry_run: dr,
+            } => {
+                dry_run = dr;
+                needs_confirm = !confirm;
+                CtlRequest::AppDeleteRule { id }
+            }
             AppAction::Test {
                 process,
                 path,
@@ -728,62 +875,59 @@ fn ctl_action_to_request(action: CtlAction) -> Result<CtlRequest> {
         },
         CtlAction::Ps { filter } => CtlRequest::ListProcesses { filter },
         CtlAction::Schema => unreachable!(),
-    })
+    };
+    Ok((req, dry_run, needs_confirm))
 }
 
 fn handle_service_command(
     action: ServiceAction,
     service_exe: Option<&std::path::Path>,
-    as_json: bool,
-) -> Result<()> {
+) -> AppResult {
     match action {
         ServiceAction::Status => {
             let report = query_os_service_status();
-            if as_json {
-                println!("{}", serde_json::to_string_pretty(&report)?);
-            } else {
-                println!("{}", format_service_status_human(&report));
+            let human = format_service_status_human(&report);
+            let mut val = serde_json::to_value(&report).unwrap_or_else(|_| json!({}));
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert("human".to_string(), Value::String(human));
             }
-            Ok(())
+            Ok(val)
         }
         ServiceAction::Install => {
-            let msg = run_service_subcommand("install", service_exe)?;
-            emit_service_result("install", &msg, as_json)
+            let msg =
+                run_service_subcommand("install", service_exe).map_err(AppError::from_anyhow)?;
+            Ok(build_service_result("install", &msg))
         }
         ServiceAction::Uninstall => {
-            let msg = run_service_subcommand("uninstall", service_exe)?;
-            emit_service_result("uninstall", &msg, as_json)
+            let msg =
+                run_service_subcommand("uninstall", service_exe).map_err(AppError::from_anyhow)?;
+            Ok(build_service_result("uninstall", &msg))
         }
         ServiceAction::Cleanup => {
-            let msg = run_service_subcommand("cleanup", service_exe)?;
-            emit_service_result("cleanup", &msg, as_json)
+            let msg =
+                run_service_subcommand("cleanup", service_exe).map_err(AppError::from_anyhow)?;
+            Ok(build_service_result("cleanup", &msg))
         }
         ServiceAction::Start => {
-            let msg = run_service_subcommand("start", service_exe)?;
-            emit_service_result("start", &msg, as_json)
+            let msg =
+                run_service_subcommand("start", service_exe).map_err(AppError::from_anyhow)?;
+            Ok(build_service_result("start", &msg))
         }
         ServiceAction::Stop => {
-            let msg = run_service_subcommand("stop", service_exe)?;
-            emit_service_result("stop", &msg, as_json)
+            let msg =
+                run_service_subcommand("stop", service_exe).map_err(AppError::from_anyhow)?;
+            Ok(build_service_result("stop", &msg))
         }
     }
 }
 
-fn emit_service_result(action: &str, message: &str, as_json: bool) -> Result<()> {
-    if as_json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&json!({
-                "ok": true,
-                "action": action,
-                "message": message,
-                "status": query_os_service_status()
-            }))?
-        );
-    } else {
-        println!("{message}");
-    }
-    Ok(())
+fn build_service_result(action: &str, message: &str) -> Value {
+    json!({
+        "action": action,
+        "message": message,
+        "human": message,
+        "status": query_os_service_status()
+    })
 }
 
 fn format_service_status_human(report: &ServiceStatusReport) -> String {
