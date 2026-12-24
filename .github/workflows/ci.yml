@@ -236,10 +236,23 @@ jobs:
           shared-key: "bypax-cargo-registry"
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
-      - name: Build frontend bundle for Tauri context
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Verify pure 7-bit ASCII source files
         run: |
-          pnpm install --frozen-lockfile
+          node -e 'const fs=require("fs"),p=require("path"),ex=/\.(rs|ts|tsx|js|jsx|mjs|cjs|py|ps1|yml|yaml|go|sh|c|h)$/,bad=[];(function w(d){for(const e of fs.readdirSync(d,{withFileTypes:true})){if(["target","node_modules","dist",".git"].includes(e.name))continue;const f=p.join(d,e.name);if(e.isDirectory())w(f);else if(ex.test(e.name)&&fs.readFileSync(f).some(b=>b>127))bad.push(f);}})(".");if(bad.length){console.error("Non-ASCII:",bad);process.exit(1);}console.log("OK: pure 7-bit ASCII");'
+
+      - name: Verify repository privacy hygiene and locale key parity
+        run: |
           node scripts/check-privacy.mjs
+          git ls-files --error-unmatch src/features/core/CoreView.tsx >/dev/null
+          node -e 'const fs=require("fs");function fl(o,p=""){const s=new Set();for(const [k,v] of Object.entries(o)){const nk=p?`${p}.${k}`:k;if(v&&typeof v==="object"&&!Array.isArray(v))for(const x of fl(v,nk))s.add(x);else s.add(nk);}return s;}const en=fl(JSON.parse(fs.readFileSync("src/locales/en.json","utf8"))),zh=fl(JSON.parse(fs.readFileSync("src/locales/zh-CN.json","utf8"))),m=[...en].filter(k=>!zh.has(k)),x=[...zh].filter(k=>!en.has(k));if(m.length||x.length){console.error("Locale parity mismatch:",{missingInZh:m,extraInZh:x});process.exit(1);}console.log(`OK: locale key parity verified (${en.size} keys)`);'
+
+      - name: TypeScript typecheck, frontend unit tests, and build
+        run: |
+          pnpm typecheck
+          pnpm test
           pnpm build
 
       - name: Rust Clippy (deny warnings)

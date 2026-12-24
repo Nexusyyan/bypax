@@ -78,37 +78,62 @@ Get-FileHash .\bypax-vX.Y.Z-x86_64-windows-portable.zip -Algorithm SHA256
 shasum -a 256 -c SHA256SUMS.txt --ignore-missing
 ```
 
-## AI Agent CLI 与 20 工具 Stdio MCP 快速接入
+## AI 集成（JSON CLI 与官方 rmcp Stdio MCP Server）
 
-Bypax 随包提供独立控制台程序 `bypax-cli`，同时支持 **20 工具原生 Stdio MCP Server**（`protocolVersion: "2024-11-05"`，`serverInfo.name: "bypax-mcp"`）与结构化 JSON 命令行（`bypax-cli ctl --json`）。桌面端运行时通过 Plane 2 控制通道 0ms 实时热同步 UI；桌面端未启动时自动回退读写 SQLite WAL（`bypax.db`）以支持离线查看、规则编辑及安全停用/清理（启动内核、系统代理、应用代理或 TUN 严格绑定 GUI 生命周期）。`status` 与 `doctor` 同步输出可选 Xray 插件状态字段（`xraySidecarInstalled`、`xraySidecarVersion`、`xraySidecarRunning`），测速命令无缝兼容 Xray 节点与出口 IP 检测，且本地自定义出口 IP 鉴权凭据绝不向 CLI/MCP 暴露。
+Bypax 随包提供独立控制台程序 `bypax-cli`，同时提供官方 **`rmcp` 3.x 23 工具 Stdio MCP Server**（`serverInfo.name: "bypax-mcp"`，内置标准 `doctor`、`status`、`tail_logs` 与全部 20 项 `bypax_*` 领域工具，完整标注工具注解、服务端 `instructions`、变更 `dry_run` 预览与破坏性操作 `confirm: true` 门禁）和结构化 JSON 命令行（`bypax-cli --json` 统一输出 `{"ok":true,"data":...}` / `{"ok":false,"error":{"code","message","hint"}}` 信封，退出码 `0` 成功 / `1` 领域错误 / `2` 参数用法错误）。
 
-将以下配置加入 Antigravity、Claude Code 或 Cursor（亦可在界面 **设置 -> AI 助手集成** 中一键复制含本机绝对路径的配置）：
+桌面端运行时通过 Plane 2 控制通道 0ms 实时热同步 UI；桌面端未启动时自动回退读写 SQLite WAL（`bypax.db`）以支持离线查看、规则编辑及安全停用/清理（启动内核、系统代理、应用代理或 TUN 严格绑定 GUI 生命周期）。CLI 与 GUI 均按日滚动写入结构化 JSONL 日志（`<profile>/logs/app.jsonl.YYYY-MM-DD`，支持 `BYPAX_LOG` 过滤，人类可读 WARN+ 仅输出至 `stderr`）、记录变更 `audit` 审计事件，支持 `--profile <DIR>` / `BYPAX_PROFILE` 沙箱隔离，且所有 CLI、MCP 与 `debug-bundle` 导出均严格脱敏本地自定义出口 IP 鉴权凭据。
+
+随时生成指向当前可执行文件的即贴即用配置：
+
+```bash
+bypax-cli mcp --print-config
+```
+
+**Antigravity（`~/.gemini/config/mcp_config.json`）与 Claude Code（`.mcp.json`）**：
 
 ```json
 {
   "mcpServers": {
     "bypax": {
-      "command": "C:\\path\\to\\bypax\\bypax-cli.exe",
+      "command": "/Applications/Bypax.app/Contents/MacOS/bypax-cli",
       "args": ["mcp"]
     }
   }
 }
 ```
 
-在 macOS 上请将 `command` 指向 `/Applications/Bypax.app/Contents/MacOS/bypax-cli`。
+在 Windows 上将 `command` 指向 `C:\\path\\to\\bypax\\bypax-cli.exe`（亦可在界面 **设置 -> AI 助手集成** 中一键复制含本机绝对路径的配置）。
 
-```powershell
-# 结构化 JSON 命令行示例
-.\bypax-cli.exe ctl --json status
-.\bypax-cli.exe ctl --json node list
-.\bypax-cli.exe ctl --json app test --process Antigravity.exe --host api.github.com --port 443
-.\bypax-cli.exe doctor
-.\bypax-cli.exe ps
-.\bypax-cli.exe service cleanup
-.\bypax-cli.exe ctl schema
+**Claude Code CLI**：
+
+```bash
+claude mcp add bypax -- /Applications/Bypax.app/Contents/MacOS/bypax-cli mcp
 ```
 
-完整 20 项工具定义与排障范式请参阅 [skills/bypax-agent/SKILL.md](skills/bypax-agent/SKILL.md)。
+**Codex（`~/.codex/config.toml`）**：
+
+```toml
+[mcp_servers.bypax]
+command = "/Applications/Bypax.app/Contents/MacOS/bypax-cli"
+args = ["mcp"]
+```
+
+```bash
+# 结构化 JSON 命令行示例（退出码：0 成功，1 领域错误，2 用法错误）
+bypax-cli status --json
+bypax-cli doctor --json
+bypax-cli logs --lines 50 --json
+bypax-cli debug-bundle --out bypax-debug.zip --json
+bypax-cli --profile /tmp/bypax-sandbox doctor --json
+bypax-cli ctl --json node list
+bypax-cli ctl --json app test --process Antigravity.exe --host api.github.com --port 443
+bypax-cli ps --json
+bypax-cli service cleanup
+bypax-cli ctl schema
+```
+
+完整 23 项工具定义与排障范式请参阅 [skills/bypax-agent/SKILL.md](skills/bypax-agent/SKILL.md)。
 
 ## 本地开发与源码编译
 

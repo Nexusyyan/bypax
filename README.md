@@ -78,37 +78,62 @@ Get-FileHash .\bypax-vX.Y.Z-x86_64-windows-portable.zip -Algorithm SHA256
 shasum -a 256 -c SHA256SUMS.txt --ignore-missing
 ```
 
-## AI Agent CLI & 20-Tool Stdio MCP Quickstart
+## AI Integration (CLI & Official rmcp Stdio MCP Server)
 
-Bypax ships a dedicated console binary (`bypax-cli`) exposing both a **20-tool Stdio MCP Server** (`protocolVersion: "2024-11-05"`, `serverInfo.name: "bypax-mcp"`) and structured JSON commands (`bypax-cli ctl --json`). When the GUI is open, mutations hot-sync over Plane 2 IPC (`bypax-ctl-v1`) in real time; when the GUI is closed, `bypax-cli` automatically falls back to SQLite WAL (`bypax.db`) for offline inspection, rule edits, and safe stop/cleanup (active core, System Proxy, App Proxy, and TUN remain strictly bound to the GUI lifecycle). Both `status` and `doctor` report optional Xray sidecar telemetry (`xraySidecarInstalled`, `xraySidecarVersion`, `xraySidecarRunning`), latency probes seamlessly test Xray nodes and Exit IPs when enabled, and local-only custom Exit IP auth headers are strictly redacted from all CLI/MCP payloads.
+Bypax ships a dedicated console binary (`bypax-cli`) exposing both an official **`rmcp` 3.x 23-tool Stdio MCP Server** (`serverInfo.name: "bypax-mcp"`, covering `doctor`, `status`, `tail_logs`, and all 20 `bypax_*` domain tools with MCP tool annotations, server `instructions`, `dry_run` mutation previews, and `confirm: true` destructive gating) and a structured JSON CLI (`bypax-cli --json` emitting unified `{"ok":true,"data":...}` / `{"ok":false,"error":{"code","message","hint"}}` envelopes with exit codes `0`/`1`/`2`).
 
-Add Bypax to Antigravity, Claude Code, or Cursor (or copy the auto-detected config from **Settings -> AI Agent Integration**):
+When the GUI is open, mutations hot-sync over Plane 2 IPC (`bypax-ctl-v1`) in real time; when the GUI is closed, `bypax-cli` automatically falls back to SQLite WAL (`bypax.db`) for offline inspection, rule edits, and safe stop/cleanup (active core, System Proxy, App Proxy, and TUN remain strictly bound to the GUI lifecycle). Both CLI and GUI write daily rolling JSONL logs (`<profile>/logs/app.jsonl.YYYY-MM-DD`, configurable via `BYPAX_LOG`, human WARN+ on `stderr` only) with `audit` events on every mutation, support `--profile <DIR>` / `BYPAX_PROFILE` isolation, and redact local-only custom Exit IP auth headers from all CLI, MCP, and `debug-bundle` outputs.
+
+Generate a ready-to-paste config snippet for your local binary at any time:
+
+```bash
+bypax-cli mcp --print-config
+```
+
+**Antigravity (`~/.gemini/config/mcp_config.json`) & Claude Code (`.mcp.json`)**:
 
 ```json
 {
   "mcpServers": {
     "bypax": {
-      "command": "C:\\path\\to\\bypax\\bypax-cli.exe",
+      "command": "/Applications/Bypax.app/Contents/MacOS/bypax-cli",
       "args": ["mcp"]
     }
   }
 }
 ```
 
-On macOS, point `command` to `/Applications/Bypax.app/Contents/MacOS/bypax-cli`.
+On Windows, set `command` to `C:\\path\\to\\bypax\\bypax-cli.exe` (or copy the auto-detected config from **Settings -> AI Agent Integration**).
 
-```powershell
-# Structured JSON CLI examples
-.\bypax-cli.exe ctl --json status
-.\bypax-cli.exe ctl --json node list
-.\bypax-cli.exe ctl --json app test --process Antigravity.exe --host api.github.com --port 443
-.\bypax-cli.exe doctor
-.\bypax-cli.exe ps
-.\bypax-cli.exe service cleanup
-.\bypax-cli.exe ctl schema
+**Claude Code CLI**:
+
+```bash
+claude mcp add bypax -- /Applications/Bypax.app/Contents/MacOS/bypax-cli mcp
 ```
 
-See [skills/bypax-agent/SKILL.md](skills/bypax-agent/SKILL.md) for the complete 20-tool reference and troubleshooting recipes.
+**Codex (`~/.codex/config.toml`)**:
+
+```toml
+[mcp_servers.bypax]
+command = "/Applications/Bypax.app/Contents/MacOS/bypax-cli"
+args = ["mcp"]
+```
+
+```bash
+# Structured JSON CLI examples (exit 0 ok, 1 domain error, 2 usage)
+bypax-cli status --json
+bypax-cli doctor --json
+bypax-cli logs --lines 50 --json
+bypax-cli debug-bundle --out bypax-debug.zip --json
+bypax-cli --profile /tmp/bypax-sandbox doctor --json
+bypax-cli ctl --json node list
+bypax-cli ctl --json app test --process Antigravity.exe --host api.github.com --port 443
+bypax-cli ps --json
+bypax-cli service cleanup
+bypax-cli ctl schema
+```
+
+See [skills/bypax-agent/SKILL.md](skills/bypax-agent/SKILL.md) for the complete 23-tool reference and troubleshooting recipes.
 
 ## Workspace Architecture
 

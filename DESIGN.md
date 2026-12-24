@@ -1,3 +1,174 @@
+---
+version: alpha
+name: Bypax Studio Slate
+description: Cool-neutral Studio Slate desktop design system for Bypax (Light and Dark themes, L-shaped chrome geometry, tabular telemetry typography, and Rainbow Overpass X brand mark).
+colors:
+  primary: "#0F172A"
+  on-primary: "#FFFFFF"
+  secondary: "#475569"
+  tertiary: "#64748B"
+  neutral: "#F6F7F9"
+  accent-focus: "#0284C7"
+  success: "#15803D"
+  warning: "#B45309"
+  error: "#DC2626"
+  light:
+    bg-chrome: "#F6F7F9"
+    bg-canvas: "#FFFFFF"
+    bg-surface: "#FFFFFF"
+    bg-subtle: "#F8FAFC"
+    bg-track: "#E2E8F0"
+    border-hairline: "rgba(15, 23, 42, 0.07)"
+    border-strong: "rgba(15, 23, 42, 0.12)"
+    border-focus: "#0284C7"
+    text-primary: "#0F172A"
+    text-secondary: "#475569"
+    text-tertiary: "#64748B"
+    accent-primary: "#0F172A"
+    accent-primary-hover: "#1E293B"
+    accent-primary-fg: "#FFFFFF"
+    accent-focus: "#0284C7"
+    accent-soft: "rgba(2, 132, 199, 0.08)"
+    success-text: "#15803D"
+    success-dot: "#10B981"
+    success-bg: "#F0FDF4"
+    warning-text: "#B45309"
+    warning-dot: "#F59E0B"
+    warning-bg: "#FFFBEB"
+    danger-text: "#DC2626"
+    danger-text-on-bg: "#B91C1C"
+    danger-dot: "#EF4444"
+    danger-bg: "#FEF2F2"
+    latency-fast: "#15803D"
+    latency-ok: "#A16207"
+    latency-slow: "#C2410C"
+    latency-bad: "#DC2626"
+  dark:
+    bg-chrome: "#0B1120"
+    bg-canvas: "#0D1117"
+    bg-surface: "#161B22"
+    bg-subtle: "#1C2128"
+    bg-track: "#21262D"
+    border-hairline: "rgba(240, 246, 252, 0.08)"
+    border-strong: "rgba(240, 246, 252, 0.14)"
+    border-focus: "#38BDF8"
+    text-primary: "#E6EDF3"
+    text-secondary: "#8B949E"
+    text-tertiary: "#848D97"
+    accent-primary: "#E6EDF3"
+    accent-primary-hover: "#F0F6FC"
+    accent-primary-fg: "#0D1117"
+    accent-focus: "#38BDF8"
+    accent-soft: "rgba(56, 189, 248, 0.12)"
+    success-text: "#3FB950"
+    success-dot: "#3FB950"
+    success-bg: "rgba(63, 185, 80, 0.12)"
+    warning-text: "#D29922"
+    warning-dot: "#D29922"
+    warning-bg: "rgba(210, 153, 34, 0.10)"
+    danger-text: "#F85149"
+    danger-text-on-bg: "#FF7B72"
+    danger-dot: "#F85149"
+    danger-bg: "rgba(248, 81, 73, 0.12)"
+    latency-fast: "#3FB950"
+    latency-ok: "#D29922"
+    latency-slow: "#F0883E"
+    latency-bad: "#F85149"
+typography:
+  page-title:
+    fontFamily: "Segoe UI Variable Text, -apple-system, BlinkMacSystemFont, SF Pro Text, PingFang SC, Microsoft YaHei UI, system-ui, sans-serif"
+    fontSize: 18px
+    fontWeight: 600
+    lineHeight: 1.3
+    letterSpacing: -0.015em
+  dialog-title:
+    fontFamily: "Segoe UI Variable Text, -apple-system, BlinkMacSystemFont, SF Pro Text, PingFang SC, Microsoft YaHei UI, system-ui, sans-serif"
+    fontSize: 16px
+    fontWeight: 600
+    lineHeight: 1.35
+  section-heading:
+    fontFamily: "Segoe UI Variable Text, -apple-system, BlinkMacSystemFont, SF Pro Text, PingFang SC, Microsoft YaHei UI, system-ui, sans-serif"
+    fontSize: 14px
+    fontWeight: 600
+    lineHeight: 1.4
+  body-md:
+    fontFamily: "Segoe UI Variable Text, -apple-system, BlinkMacSystemFont, SF Pro Text, PingFang SC, Microsoft YaHei UI, system-ui, sans-serif"
+    fontSize: 13px
+    fontWeight: 400
+    lineHeight: 1.5
+  control-label:
+    fontFamily: "Segoe UI Variable Text, -apple-system, BlinkMacSystemFont, SF Pro Text, PingFang SC, Microsoft YaHei UI, system-ui, sans-serif"
+    fontSize: 12.5px
+    fontWeight: 500
+    lineHeight: 1.4
+  meta-caption:
+    fontFamily: "Segoe UI Variable Text, -apple-system, BlinkMacSystemFont, SF Pro Text, PingFang SC, Microsoft YaHei UI, system-ui, sans-serif"
+    fontSize: 11.5px
+    fontWeight: 400
+    lineHeight: 1.4
+  mono-telemetry:
+    fontFamily: "Cascadia Mono, SF Mono, ui-monospace, Menlo, Consolas, monospace"
+    fontSize: 11.5px
+    fontWeight: 500
+    lineHeight: 1.4
+rounded:
+  xs: 6px
+  sm: 9px
+  md: 10px
+  lg: 14px
+  xl: 16px
+  dialog: 18px
+  full: 9999px
+spacing:
+  base: 8px
+  xs: 4px
+  sm: 8px
+  md: 12px
+  lg: 16px
+  xl: 24px
+  titlebar-height: 44px
+  sidebar-full: 212px
+  sidebar-compact: 188px
+  sidebar-rail: 64px
+  tray-width: 304px
+  tray-height: 456px
+motion:
+  segmented-thumb:
+    duration: 200ms
+    delay: 0ms
+    timingFunction: "cubic-bezier(0.34, 1.25, 0.64, 1)"
+  row-action-reveal:
+    duration: 150ms
+    delay: 0ms
+    timingFunction: "ease-out"
+  reduced-motion:
+    duration: 1ms
+    delay: 0ms
+    timingFunction: "linear"
+components:
+  button-primary:
+    backgroundColor: "{colors.light.accent-primary}"
+    textColor: "{colors.light.accent-primary-fg}"
+    rounded: "{rounded.sm}"
+    padding: 10px
+  card-surface:
+    backgroundColor: "{colors.light.bg-surface}"
+    textColor: "{colors.light.text-primary}"
+    rounded: "{rounded.lg}"
+    padding: 16px
+  tray-popover:
+    backgroundColor: "{colors.light.bg-surface}"
+    textColor: "{colors.light.text-primary}"
+    rounded: "{rounded.xl}"
+    width: 304px
+    height: 456px
+  modal-dialog:
+    backgroundColor: "{colors.light.bg-surface}"
+    textColor: "{colors.light.text-primary}"
+    rounded: "{rounded.dialog}"
+    padding: 20px
+---
+
 # Bypax Design System (Track 2 -- Studio Slate)
 
 > Status: LOCKED for Phase 3 implementation and Gate A/B/C acceptance.
