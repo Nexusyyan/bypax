@@ -24,8 +24,7 @@ use bypax_core::updater::{
 use bypax_core::xray_compiler::preflight_check_xray;
 use bypax_core::xray_manager::XrayManager;
 use bypax_ipc::{
-    default_svc_endpoint, generate_session_token, load_ipc_token, resolve_or_create_ipc_token,
-    send_service_request, worker_svc_endpoint, AppProxyLocalConnectionDto, AppProxyRuleWire,
+    generate_session_token, load_ipc_token, resolve_or_create_ipc_token, send_service_request, worker_svc_endpoint, AppProxyLocalConnectionDto, AppProxyRuleWire,
     AppProxyStartConfig, AppProxyStatusDto, DriverProbeDto, FlowOriginDto, ServiceCommand,
     ServiceEnvelope, ServiceResponse,
 };
@@ -371,6 +370,7 @@ impl LocalCoreRuntime for CoreSupervisor {
 
 pub struct AppState {
     pub paths: DataPaths,
+    pub isolated_profile: bool,
     pub updates_dir: PathBuf,
     pub update_result_file: PathBuf,
     pub store: Mutex<Store>,
@@ -381,6 +381,7 @@ pub struct AppState {
     pub supervisor: Mutex<Box<dyn LocalCoreRuntime>>,
     pub xray_supervisor: Mutex<XraySidecarSupervisor>,
     pub logs: Arc<Mutex<LogRing>>,
+    #[allow(dead_code)]
     pub app_log_file: Option<Arc<RotatingLogFile>>,
     pub control_secret: String,
     pub control_http: reqwest::Client,
@@ -407,6 +408,7 @@ pub struct AppState {
     pub speed_test_cancel: Mutex<Option<Arc<AtomicBool>>>,
     pub last_update_result: Mutex<Option<UpdateApplyResult>>,
     pub last_service_error: Mutex<Option<(String, Option<String>)>>,
+    pub last_error: Mutex<Option<String>>,
     pub fallback_watchdog: Arc<FallbackWatchdog>,
     pub group_probe_port: AtomicU16,
     pub active_ui_jobs: AtomicU32,
@@ -425,7 +427,9 @@ impl Drop for UiJobGuard<'_> {
 
 impl AppState {
     pub fn initialize() -> anyhow::Result<Self> {
-        let paths = DataPaths::resolve()?;
+        let cli_args: Vec<String> = std::env::args().skip(1).collect();
+        let profile_override = bypax_core::storage::parse_profile_from_args_or_env(&cli_args);
+        let (paths, isolated_profile) = DataPaths::resolve_with_profile(profile_override)?;
         let updates_dir = paths.runtime_dir.join("updates");
         let update_result_file = paths.runtime_dir.join("last-update-result.json");
         let _ = std::fs::create_dir_all(&updates_dir);
@@ -515,13 +519,14 @@ impl AppState {
         } else {
             (
                 resolve_or_create_ipc_token(Some(&paths.runtime_dir)),
-                default_svc_endpoint(),
+                bypax_ipc::profile_svc_endpoint(&paths.runtime_dir, isolated_profile),
             )
         };
         let process_tracker = Arc::new(SnapshotProcessTracker::new(Duration::from_millis(800)));
 
         Ok(Self {
             paths,
+            isolated_profile,
             updates_dir,
             update_result_file,
             store: Mutex::new(store),
@@ -558,6 +563,7 @@ impl AppState {
             speed_test_cancel: Mutex::new(None),
             last_update_result: Mutex::new(last_update_result),
             last_service_error: Mutex::new(None),
+            last_error: Mutex::new(recovery_error),
             fallback_watchdog: Arc::new(FallbackWatchdog::new()),
             group_probe_port: AtomicU16::new(0),
             active_ui_jobs: AtomicU32::new(0),
@@ -612,9 +618,45 @@ impl AppState {
     }
 
     pub fn push_log(&self, level: &str, msg: impl Into<String>) {
-        if let Ok(mut guard) = self.logs.lock() {
-            guard.push(level, msg);
+        let text = msg.into();
+        let redacted = bypax_core::logging::redact_sensitive_text(&text);
+        match level.trim().to_ascii_uppercase().as_str() {
+            "ERROR" => {
+                self.record_last_error(&redacted);
+                tracing::error!(target: "bypax_gui", "{}", redacted);
+            }
+            "WARN" | "WARNING" => {
+                tracing::warn!(target: "bypax_gui", "{}", redacted);
+            }
+            "DEBUG" => {
+                tracing::debug!(target: "bypax_gui", "{}", redacted);
+            }
+            _ => {
+                tracing::info!(target: "bypax_gui", "{}", redacted);
+            }
         }
+        if let Ok(mut guard) = self.logs.lock() {
+            guard.push(level, redacted);
+        }
+    }
+
+    pub fn record_last_error(&self, err: impl Into<String>) {
+        let clean = bypax_core::logging::redact_sensitive_text(&err.into());
+        if let Ok(mut slot) = self.last_error.lock() {
+            *slot = Some(clean);
+        }
+    }
+
+    pub fn get_last_error(&self) -> Option<String> {
+        if let Ok(slot) = self.last_error.lock() {
+            if let Some(ref msg) = *slot {
+                return Some(msg.clone());
+            }
+        }
+        self.last_service_error
+            .lock()
+            .ok()
+            .and_then(|slot| slot.as_ref().map(|(msg, _)| msg.clone()))
     }
 
     pub fn is_core_running(&self) -> bool {
@@ -1191,10 +1233,10 @@ impl AppState {
             mcp_config_json,
             cli_examples: vec![
                 "bypax-cli status --json".to_string(),
-                "bypax-cli nodes list --region US".to_string(),
-                "bypax-cli app rules list".to_string(),
-                "bypax-cli route test api.openai.com".to_string(),
                 "bypax-cli doctor --json".to_string(),
+                "bypax-cli logs --lines 50 --json".to_string(),
+                "bypax-cli mcp --print-config".to_string(),
+                "bypax-cli debug-bundle --out bypax-debug.zip --json".to_string(),
             ],
         }
     }
@@ -4541,6 +4583,7 @@ mod tests {
 
         AppState {
             paths,
+            isolated_profile: true,
             updates_dir,
             update_result_file,
             store: Mutex::new(store),
@@ -4577,6 +4620,7 @@ mod tests {
             speed_test_cancel: Mutex::new(None),
             last_update_result: Mutex::new(None),
             last_service_error: Mutex::new(None),
+            last_error: Mutex::new(None),
             fallback_watchdog: Arc::new(FallbackWatchdog::new()),
             group_probe_port: AtomicU16::new(0),
             active_ui_jobs: AtomicU32::new(0),

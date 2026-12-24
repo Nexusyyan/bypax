@@ -3,13 +3,16 @@ use crate::tray;
 use bypax_appproxy::{AppRuleTestQuery, ProcessTracker, RuleEngine};
 use bypax_core::compiler::chain_outbound_tag;
 use bypax_core::exit_ip::ExitIpProbeConfig;
+use bypax_core::logging::{emit_audit_event, read_jsonl_log_lines};
 use bypax_core::model::{AppProxyRule, CaptureMode, NodeIR, RouteMode};
 use bypax_core::route_eval::evaluate_route_target_full;
 use bypax_core::storage::redact_settings_for_cli;
 use bypax_core::tester::{batch_real_delay_ext, BatchTestOptions};
-use bypax_core::updater::{fetch_text_via_channels, CURRENT_APP_VERSION};
+use bypax_core::updater::{
+    fetch_text_via_channels, is_safe_release_url, CURRENT_APP_VERSION, RELEASES_PAGE_URL,
+};
 use bypax_ipc::{
-    default_ctl_endpoint, CtlEnvelope, CtlHandler, CtlIpcServer, CtlRequest, CtlResponse,
+    profile_ctl_endpoint, CtlEnvelope, CtlHandler, CtlIpcServer, CtlRequest, CtlResponse,
     ProcessInfoDto,
 };
 use serde_json::{json, Value};
@@ -76,17 +79,46 @@ impl CtlHandler for GuiCtlHandler {
                 return CtlResponse::error(id, "Bypax GUI state is not initialized");
             };
 
+            let req_tag = ctl_request_audit_name(&envelope.request);
             match dispatch_ctl_request(&self.app, &state, envelope.request).await {
                 Ok((data, mutated)) => {
                     if mutated {
+                        emit_audit_event("gui", req_tag, &id, "plane2_ctl_mutation");
                         refresh_tray_status(&self.app, &state);
                         emit_state_sync(&self.app);
                     }
                     CtlResponse::success(id, "ok", Some(data))
                 }
-                Err(err) => CtlResponse::error(id, err),
+                Err(err) => {
+                    state.record_last_error(&err);
+                    CtlResponse::error(id, err)
+                }
             }
         })
+    }
+}
+
+fn ctl_request_audit_name(req: &CtlRequest) -> &'static str {
+    match req {
+        CtlRequest::Status => "status",
+        CtlRequest::ToggleCore { .. } => "toggle_core",
+        CtlRequest::SetMode { .. } => "set_mode",
+        CtlRequest::ToggleSystemProxy { .. } => "toggle_system_proxy",
+        CtlRequest::ToggleTun { .. } => "toggle_tun",
+        CtlRequest::SetCaptureMode { .. } => "set_capture_mode",
+        CtlRequest::SelectNode { .. } => "select_node",
+        CtlRequest::RefreshSubscriptions { .. } => "refresh_subscriptions",
+        CtlRequest::AppToggle { .. } => "app_toggle",
+        CtlRequest::AppUpsertRule { .. } => "app_upsert_rule",
+        CtlRequest::AppDeleteRule { .. } => "app_delete_rule",
+        CtlRequest::ImportNodes { .. } => "import_nodes",
+        CtlRequest::DeleteNode { .. } => "delete_node",
+        CtlRequest::UpsertGroup { .. } => "upsert_group",
+        CtlRequest::DeleteGroup { .. } => "delete_group",
+        CtlRequest::SelectGroupMember { .. } => "select_group_member",
+        CtlRequest::UpsertPort { .. } => "upsert_port",
+        CtlRequest::DeletePort { .. } => "delete_port",
+        _ => "ctl_request",
     }
 }
 
@@ -115,38 +147,83 @@ async fn dispatch_ctl_request(
             let service_status = state.query_service_status().await;
             let app_proxy_status = state.query_app_proxy_status().await;
             let capture_mode = state.current_capture_mode();
+            let main_win = app.get_webview_window(tray::MAIN_WINDOW_LABEL);
+            let main_visible = main_win
+                .as_ref()
+                .and_then(|w| w.is_visible().ok())
+                .unwrap_or(false);
+            let tray_popup_visible = app
+                .get_webview_window(tray::TRAY_POPUP_LABEL)
+                .and_then(|w| w.is_visible().ok())
+                .unwrap_or(false);
+            let tray_available = app.tray_by_id(tray::TRAY_ID).is_some();
+            let takeover_active = core_info.netguard_armed || capture_mode != CaptureMode::Off;
+            let last_error = state.get_last_error();
 
-            Ok((
-                json!({
-                    "controlMode": "live",
-                    "appVersion": CURRENT_APP_VERSION,
-                    "platform": state.platform_name(),
-                    "portableMode": state.paths.portable_mode,
-                    "dataDir": state.paths.root_dir.to_string_lossy(),
-                    "routeMode": settings.route_mode.as_str(),
-                    "captureMode": capture_mode.as_str(),
-                    "mainNodeId": settings.main_node_id,
-                    "mixedPort": settings.mixed_port,
-                    "controlPort": settings.control_port,
-                    "systemProxyEnabled": settings.system_proxy_enabled,
-                    "netguardArmed": core_info.netguard_armed,
-                    "appProxyEnabled": settings.app_proxy_enabled,
-                    "tunEnabled": settings.tun_enabled,
-                    "coreInstalled": core_info.installed,
-                    "coreVersion": core_info.version,
-                    "coreRunning": core_info.running,
-                    "xraySidecarInstalled": xray_info.installed,
-                    "xraySidecarVersion": xray_info.version,
-                    "xraySidecarRunning": xray_info.running,
-                    "appProxyRunning": app_proxy_status.as_ref().map(|s| s.running).unwrap_or(false),
-                    "serviceStatus": service_status,
-                    "nodeCount": node_count,
-                    "routeRuleCount": rule_count,
-                    "appRuleCount": app_rules.len(),
-                    "enabledAppRuleCount": app_rules.iter().filter(|r| r.enabled).count(),
-                }),
-                false,
-            ))
+            let config_summary = json!({
+                "routeMode": settings.route_mode.as_str(),
+                "mixedPort": settings.mixed_port,
+                "controlPort": settings.control_port,
+                "dnsLocalServer": settings.dns_local_server,
+                "dnsRemoteServer": settings.dns_remote_server,
+                "autoStartCore": settings.auto_start_core,
+                "minimizeToTray": settings.minimize_to_tray,
+                "theme": settings.theme,
+                "exitIpProvider": settings.exit_ip_provider,
+                "customExitIpAuthConfigured": raw_settings
+                    .exit_ip_custom_auth
+                    .as_deref()
+                    .is_some_and(|v| !v.trim().is_empty()),
+            });
+            let window_state = json!({
+                "mainWindowCreated": main_win.is_some(),
+                "mainWindowVisible": main_visible,
+                "trayPopupVisible": tray_popup_visible,
+            });
+            let tray_state = json!({
+                "available": tray_available,
+                "takeoverActive": takeover_active,
+            });
+
+            let mut payload = json!({
+                "version": CURRENT_APP_VERSION,
+                "profile": state.paths.root_dir.to_string_lossy(),
+                "isolatedProfile": state.isolated_profile,
+                "logDir": state.paths.logs_dir.to_string_lossy(),
+                "controlMode": "live",
+                "appVersion": CURRENT_APP_VERSION,
+                "platform": state.platform_name(),
+                "portableMode": state.paths.portable_mode,
+                "dataDir": state.paths.root_dir.to_string_lossy(),
+                "routeMode": settings.route_mode.as_str(),
+                "captureMode": capture_mode.as_str(),
+                "mainNodeId": settings.main_node_id,
+                "mixedPort": settings.mixed_port,
+                "controlPort": settings.control_port,
+                "systemProxyEnabled": settings.system_proxy_enabled,
+                "netguardArmed": core_info.netguard_armed,
+                "appProxyEnabled": settings.app_proxy_enabled,
+                "tunEnabled": settings.tun_enabled,
+                "coreInstalled": core_info.installed,
+                "coreVersion": core_info.version,
+                "coreRunning": core_info.running,
+                "xraySidecarInstalled": xray_info.installed,
+                "xraySidecarVersion": xray_info.version,
+                "xraySidecarRunning": xray_info.running,
+                "appProxyRunning": app_proxy_status.as_ref().map(|s| s.running).unwrap_or(false),
+                "serviceStatus": service_status,
+                "nodeCount": node_count,
+                "routeRuleCount": rule_count,
+                "appRuleCount": app_rules.len(),
+                "enabledAppRuleCount": app_rules.iter().filter(|r| r.enabled).count(),
+            });
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert("configSummary".to_string(), config_summary);
+                obj.insert("windowState".to_string(), window_state);
+                obj.insert("trayState".to_string(), tray_state);
+                obj.insert("lastError".to_string(), json!(last_error));
+            }
+            Ok((payload, false))
         }
 
         CtlRequest::ToggleCore { enabled } => {
@@ -677,23 +754,31 @@ async fn dispatch_ctl_request(
                 let start = entries.len() - max_items;
                 entries = entries.split_off(start);
             }
+            let jsonl_lines = read_jsonl_log_lines(
+                &state.paths.logs_dir,
+                max_items.min(500),
+                level.as_deref(),
+            );
             Ok((
                 json!({
                     "controlMode": "live",
+                    "logDir": state.paths.logs_dir.to_string_lossy(),
                     "total": entries.len(),
-                    "logs": entries
+                    "logs": entries,
+                    "lines": jsonl_lines
                 }),
                 false,
             ))
         }
 
         CtlRequest::Doctor => {
-            let (nodes, subs, route_rules, app_rules) = {
+            let (settings_res, nodes, subs, route_rules, app_rules) = {
                 let store = state
                     .store
                     .lock()
                     .map_err(|_| "store lock poisoned".to_string())?;
                 (
+                    store.load_settings(),
                     store.list_nodes().map_err(|e| e.to_string())?.len(),
                     store.list_subscriptions().map_err(|e| e.to_string())?.len(),
                     store.list_rules().map_err(|e| e.to_string())?.len(),
@@ -709,10 +794,64 @@ async fn dispatch_ctl_request(
             let driver = state
                 .probe_windivert_with_service(None, service_status.connected)
                 .await;
-            let ctl_ep = default_ctl_endpoint(&state.paths.runtime_dir);
+            let ctl_ep = profile_ctl_endpoint(&state.paths.runtime_dir, state.isolated_profile);
+
+            let write_probe = state.paths.root_dir.join(".bypax-doctor-probe");
+            let profile_writable = std::fs::write(&write_probe, b"ok")
+                .and_then(|_| std::fs::remove_file(&write_probe))
+                .is_ok();
+            let logs_writable = state.paths.logs_dir.is_dir();
+            let config_valid = settings_res
+                .as_ref()
+                .is_ok_and(|s| s.mixed_port > 0 && s.control_port > 0 && s.mixed_port != s.control_port);
+            let updater_ok = is_safe_release_url(RELEASES_PAGE_URL);
+            let checks = vec![
+                json!({
+                    "id": "profile_writable",
+                    "ok": profile_writable,
+                    "detail": state.paths.root_dir.to_string_lossy(),
+                    "hint": "Ensure the profile directory is writable or pass --profile <DIR>."
+                }),
+                json!({
+                    "id": "storage_sqlite",
+                    "ok": settings_res.is_ok(),
+                    "detail": state.paths.db_path.to_string_lossy(),
+                    "hint": "Check SQLite WAL permissions or restore bypax.db from backup."
+                }),
+                json!({
+                    "id": "config_valid",
+                    "ok": config_valid,
+                    "detail": settings_res.as_ref().map(|s| format!("mixed_port={}, control_port={}", s.mixed_port, s.control_port)).unwrap_or_else(|e| e.to_string()),
+                    "hint": "Use distinct non-zero ports for mixed_port and control_port in Settings."
+                }),
+                json!({
+                    "id": "logs_dir",
+                    "ok": logs_writable,
+                    "detail": state.paths.logs_dir.to_string_lossy(),
+                    "hint": "Ensure the logs directory exists and is writable for daily app.jsonl rotation."
+                }),
+                json!({
+                    "id": "core_binary",
+                    "ok": core_info.installed,
+                    "detail": core_info.version.clone().unwrap_or_else(|| "not installed".to_string()),
+                    "hint": "Install official sing-box via Bypax GUI (Core view) or scripts/fetch-core.ps1."
+                }),
+                json!({
+                    "id": "updater_channel",
+                    "ok": updater_ok,
+                    "detail": RELEASES_PAGE_URL,
+                    "hint": "Verify GitHub Releases reachability in Settings -> Check for Updates."
+                }),
+            ];
+            let healthy = checks
+                .iter()
+                .all(|c| c.get("ok").and_then(Value::as_bool).unwrap_or(false));
 
             Ok((
                 json!({
+                    "healthy": healthy,
+                    "version": CURRENT_APP_VERSION,
+                    "checks": checks,
                     "controlMode": "live",
                     "platform": state.platform_name(),
                     "appVersion": CURRENT_APP_VERSION,
@@ -1147,11 +1286,11 @@ async fn dispatch_ctl_request(
 /// and returns a oneshot shutdown trigger for clean exit teardown.
 pub fn spawn_ctl_server(app: AppHandle) -> oneshot::Sender<()> {
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
-    let runtime_dir = app
+    let (runtime_dir, isolated_profile) = app
         .try_state::<AppState>()
-        .map(|s| s.paths.runtime_dir.clone())
-        .unwrap_or_else(std::env::temp_dir);
-    let endpoint = default_ctl_endpoint(&runtime_dir);
+        .map(|s| (s.paths.runtime_dir.clone(), s.isolated_profile))
+        .unwrap_or_else(|| (std::env::temp_dir(), false));
+    let endpoint = profile_ctl_endpoint(&runtime_dir, isolated_profile);
 
     tauri::async_runtime::spawn(async move {
         let handler = Arc::new(GuiCtlHandler { app: app.clone() });

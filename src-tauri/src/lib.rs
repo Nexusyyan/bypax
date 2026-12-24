@@ -16,13 +16,20 @@ use tauri::{Emitter, Manager, RunEvent, WindowEvent};
 use tokio::sync::oneshot;
 
 struct CtlServerGuard(Mutex<Option<oneshot::Sender<()>>>);
+struct LogGuard(#[allow(dead_code)] Mutex<Option<tracing_appender::non_blocking::WorkerGuard>>);
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let app = tauri::Builder::default()
+    let launch_args: Vec<String> = std::env::args().skip(1).collect();
+    let isolated_profile = bypax_core::storage::parse_profile_from_args_or_env(&launch_args);
+
+    let mut builder = tauri::Builder::default();
+    if isolated_profile.is_none() {
         // Register single-instance FIRST so any duplicate launch exits in plugin setup
         // BEFORE AppState::initialize() touches SQLite, logs, update results, or NetGuard.
-        .plugin(tauri_plugin_single_instance::init(|app, args, cwd| {
+        // Skipped when `--profile <DIR>` / `BYPAX_PROFILE` is set so agents/tests can launch
+        // a sandboxed instance alongside a running desktop Bypax session.
+        builder = builder.plugin(tauri_plugin_single_instance::init(|app, args, cwd| {
             let conflict = std::env::current_exe()
                 .ok()
                 .and_then(|running_exe| detect_instance_path_conflict(&running_exe, &args, &cwd));
@@ -50,9 +57,13 @@ pub fn run() {
                 }
                 let _ = app.emit("bypax-instance-conflict", payload);
             }
-        }))
+        }));
+    }
+
+    let app = builder
         .plugin(tauri_plugin_dialog::init())
         .manage(CtlServerGuard(Mutex::new(None)))
+        .manage(LogGuard(Mutex::new(None)))
         .on_window_event(|window, event| {
             if window.label() == tray::MAIN_WINDOW_LABEL {
                 match event {
@@ -83,21 +94,28 @@ pub fn run() {
         .setup(|app| {
             let app_state = AppState::initialize()?;
 
-            let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
-            if let Some(ref sink) = app_state.app_log_file {
-                let writer_sink = std::sync::Arc::clone(sink);
-                let _ = tracing_subscriber::fmt()
-                    .with_env_filter(env_filter)
-                    .with_ansi(false)
-                    .with_target(true)
-                    .with_writer(move || writer_sink.writer())
-                    .try_init();
-            } else {
-                let _ = tracing_subscriber::fmt()
-                    .with_env_filter(env_filter)
-                    .try_init();
+            match bypax_core::logging::init_jsonl_tracing(&app_state.paths.logs_dir, None) {
+                Ok(guard) => {
+                    if let Some(slot) = app.try_state::<LogGuard>() {
+                        if let Ok(mut g) = slot.0.lock() {
+                            *g = Some(guard);
+                        }
+                    }
+                }
+                Err(err) => {
+                    eprintln!("bypax: failed to initialize daily JSONL logger: {err}");
+                }
             }
+            bypax_core::logging::emit_audit_event(
+                "gui",
+                "app_start",
+                &app_state.paths.root_dir.to_string_lossy(),
+                if app_state.isolated_profile {
+                    "isolated_profile"
+                } else {
+                    "default_profile"
+                },
+            );
 
             app.manage(app_state);
 

@@ -16,6 +16,34 @@ use std::path::{Path, PathBuf};
 
 const MAX_CONNECTION_HISTORY_ROWS: i64 = 20_000;
 
+/// Environment variable selecting an isolated profile directory for CLI, MCP, and GUI runs.
+pub const PROFILE_ENV_VAR: &str = "BYPAX_PROFILE";
+
+/// Parses `--profile <DIR>` or `--profile=<DIR>` from CLI arguments, falling back to `BYPAX_PROFILE`.
+pub fn parse_profile_from_args_or_env(args: &[String]) -> Option<PathBuf> {
+    let mut idx = 0;
+    while idx < args.len() {
+        let arg = args[idx].as_str();
+        if let Some(val) = arg.strip_prefix("--profile=") {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Some(PathBuf::from(trimmed));
+            }
+        } else if arg == "--profile" {
+            if let Some(next) = args.get(idx + 1) {
+                let trimmed = next.trim();
+                if !trimmed.is_empty() {
+                    return Some(PathBuf::from(trimmed));
+                }
+            }
+        }
+        idx += 1;
+    }
+    std::env::var_os(PROFILE_ENV_VAR)
+        .map(PathBuf::from)
+        .filter(|p| !p.to_string_lossy().trim().is_empty())
+}
+
 #[derive(Debug, Clone)]
 pub struct DataPaths {
     pub portable_mode: bool,
@@ -34,6 +62,22 @@ impl DataPaths {
             .and_then(|p| p.parent().map(|d| d.to_path_buf()))
             .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
         Self::resolve_from_exe_dir(&exe_dir)
+    }
+
+    /// Resolves `DataPaths` honoring an explicit `--profile <DIR>` override or `BYPAX_PROFILE`.
+    /// Returns `(paths, is_isolated_profile)`.
+    pub fn resolve_with_profile(profile_override: Option<PathBuf>) -> Result<(Self, bool)> {
+        let override_dir = profile_override
+            .filter(|p| !p.to_string_lossy().trim().is_empty())
+            .or_else(|| {
+                std::env::var_os(PROFILE_ENV_VAR)
+                    .map(PathBuf::from)
+                    .filter(|p| !p.to_string_lossy().trim().is_empty())
+            });
+        if let Some(dir) = override_dir {
+            return Ok((Self::from_root(dir, true)?, true));
+        }
+        Ok((Self::resolve()?, false))
     }
 
     pub fn resolve_from_exe_dir(exe_dir: &Path) -> Result<Self> {
@@ -3813,5 +3857,31 @@ mod connection_history_sort_tests {
             .query_connection_history("", 1, 10)
             .expect("query history");
         assert_eq!(rows[0].rule, "inbound=tun-in (unmatched direct)");
+    }
+
+    #[test]
+    fn parse_profile_and_resolve_with_profile_isolate_data_paths() {
+        let args = vec![
+            "--foo".to_string(),
+            "--profile".to_string(),
+            "/tmp/bypax-p1".to_string(),
+        ];
+        assert_eq!(
+            parse_profile_from_args_or_env(&args),
+            Some(PathBuf::from("/tmp/bypax-p1"))
+        );
+        let eq_args = vec!["--profile=/tmp/bypax-p2".to_string()];
+        assert_eq!(
+            parse_profile_from_args_or_env(&eq_args),
+            Some(PathBuf::from("/tmp/bypax-p2"))
+        );
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (paths, isolated) =
+            DataPaths::resolve_with_profile(Some(tmp.path().to_path_buf())).expect("resolve");
+        assert!(isolated);
+        assert_eq!(paths.root_dir, tmp.path());
+        assert!(paths.logs_dir.is_dir());
+        assert!(paths.runtime_dir.is_dir());
     }
 }

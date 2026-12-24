@@ -8,7 +8,10 @@ use std::path::{Path, PathBuf};
 /// Plane 1 Windows Named Pipe endpoint protected by local-interactive SDDL ACL.
 pub const WINDOWS_SVC_PIPE_NAME: &str = r"\\.\pipe\bypax-svc-v1";
 
-/// Plane 1 Unix Domain Socket endpoint for macOS/Linux privileged daemon.
+/// Plane 1 Unix Domain Socket endpoint for the system-installed macOS/Linux privileged daemon
+/// (`com.bypax.service` LaunchDaemon). Kept fixed for compatibility with the live system daemon;
+/// isolated `--profile` instances use `profile_svc_endpoint(..., true)` under `<profile>/runtime/`
+/// so tests and sandboxed profiles never contact the live system service.
 pub const UNIX_SVC_SOCKET_PATH: &str = "/var/run/bypax-svc.sock";
 
 /// Plane 2 Windows Named Pipe endpoint hosted by the non-elevated desktop GUI for CLI/MCP control.
@@ -75,16 +78,61 @@ pub fn worker_svc_endpoint(runtime_dir: &Path, gui_pid: u32, nonce: &str) -> Str
     }
 }
 
+#[cfg(any(windows, test))]
+fn fnv1a_64_hex(input: &str) -> String {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for byte in input.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("{hash:016x}")
+}
+
 pub fn default_ctl_endpoint(runtime_dir: &Path) -> String {
+    profile_ctl_endpoint(runtime_dir, false)
+}
+
+/// Resolves the Plane 2 control endpoint for a runtime directory.
+/// When `isolated` is true (via `--profile <DIR>` / `BYPAX_PROFILE`), Windows uses a
+/// deterministic profile-scoped named pipe (`\\.\pipe\bypax-ctl-<hash>`) and Unix uses
+/// `<runtime_dir>/bypax-ctl.sock` so sandboxed runs never collide with a live Bypax GUI.
+pub fn profile_ctl_endpoint(runtime_dir: &Path, isolated: bool) -> String {
     #[cfg(windows)]
     {
-        let _ = runtime_dir;
-        WINDOWS_CTL_PIPE_NAME.to_string()
+        if !isolated {
+            return WINDOWS_CTL_PIPE_NAME.to_string();
+        }
+        let canon = std::fs::canonicalize(runtime_dir).unwrap_or_else(|_| runtime_dir.to_path_buf());
+        let tag = fnv1a_64_hex(&canon.to_string_lossy().to_ascii_lowercase());
+        format!(r"\\.\pipe\bypax-ctl-{}", &tag[..12])
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = isolated;
+        runtime_dir
+            .join(UNIX_CTL_SOCKET_NAME)
+            .to_string_lossy()
+            .to_string()
+    }
+}
+
+/// Resolves the Plane 1 privileged helper endpoint.
+/// When `isolated` is true (via `--profile <DIR>` / `BYPAX_PROFILE`), returns a profile-scoped
+/// endpoint inside `<runtime_dir>` so isolated tests never contact a live system `com.bypax.service`.
+pub fn profile_svc_endpoint(runtime_dir: &Path, isolated: bool) -> String {
+    if !isolated {
+        return default_svc_endpoint();
+    }
+    #[cfg(windows)]
+    {
+        let canon = std::fs::canonicalize(runtime_dir).unwrap_or_else(|_| runtime_dir.to_path_buf());
+        let tag = fnv1a_64_hex(&canon.to_string_lossy().to_ascii_lowercase());
+        format!(r"\\.\pipe\bypax-svc-{}", &tag[..12])
     }
     #[cfg(not(windows))]
     {
         runtime_dir
-            .join(UNIX_CTL_SOCKET_NAME)
+            .join("bypax-svc.sock")
             .to_string_lossy()
             .to_string()
     }
@@ -236,5 +284,20 @@ mod tests {
         assert!(ep.contains("4242") && ep.contains("abcd1234"));
         #[cfg(windows)]
         assert_eq!(ep, r"\\.\pipe\bypax-worker-4242-abcd1234");
+    }
+
+    #[test]
+    fn isolated_profile_endpoints_never_touch_live_system_service() {
+        let rt = PathBuf::from("isolated-profile/runtime");
+        let svc = profile_svc_endpoint(&rt, true);
+        assert_ne!(svc, default_svc_endpoint());
+        assert_ne!(svc, UNIX_SVC_SOCKET_PATH);
+        let ctl = profile_ctl_endpoint(&rt, true);
+        #[cfg(not(windows))]
+        assert_eq!(ctl, rt.join(UNIX_CTL_SOCKET_NAME).to_string_lossy());
+        #[cfg(windows)]
+        assert_ne!(ctl, WINDOWS_CTL_PIPE_NAME);
+        assert_eq!(fnv1a_64_hex("profile-a").len(), 16);
+        assert_ne!(fnv1a_64_hex("profile-a"), fnv1a_64_hex("profile-b"));
     }
 }
