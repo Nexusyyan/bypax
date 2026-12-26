@@ -195,7 +195,10 @@ pub fn run() {
                 .unwrap_or(true);
             let skip_main_window_on_boot =
                 launched_via_autostart && minimize_to_tray && !resumed_after_update;
-            if !skip_main_window_on_boot {
+            if skip_main_window_on_boot {
+                #[cfg(target_os = "macos")]
+                tray::set_macos_dock_visible(app.handle(), false);
+            } else {
                 tray::ensure_main_window_on_startup(app.handle(), true);
             }
 

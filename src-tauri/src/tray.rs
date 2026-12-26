@@ -639,6 +639,8 @@ fn schedule_main_reclaim_with_delay(app: AppHandle, kind: MainReclaimKind, delay
         let _ = app.emit_to(MAIN_WINDOW_LABEL, "bypax-window-visibility", false);
         let _ = win.hide();
         let _ = win.destroy();
+        #[cfg(target_os = "macos")]
+        set_macos_dock_visible(&app, false);
     });
 }
 
@@ -813,17 +815,36 @@ pub fn hide_tray_popup(app: &AppHandle) {
     }
 }
 
+#[cfg(target_os = "macos")]
+pub fn set_macos_dock_visible(app: &AppHandle, visible: bool) {
+    let policy = if visible {
+        tauri::ActivationPolicy::Regular
+    } else {
+        tauri::ActivationPolicy::Accessory
+    };
+    if let Err(err) = app.set_activation_policy(policy) {
+        tracing::warn!(visible, error = %err, "failed updating macOS activation policy");
+    }
+}
+
 pub fn hide_main_window(app: &AppHandle) {
     if let Some(win) = app.get_webview_window(MAIN_WINDOW_LABEL) {
         let _ = app.emit_to(MAIN_WINDOW_LABEL, "bypax-window-visibility", false);
         let _ = win.hide();
         schedule_main_reclaim(app, MainReclaimKind::Hidden);
     }
+    #[cfg(target_os = "macos")]
+    set_macos_dock_visible(app, false);
 }
 
 pub fn show_main_window(app: &AppHandle) {
     hide_tray_popup(app);
     cancel_main_reclaim();
+    #[cfg(target_os = "macos")]
+    {
+        set_macos_dock_visible(app, true);
+        let _ = app.show();
+    }
     if let Some(win) = app.get_webview_window(MAIN_WINDOW_LABEL) {
         let _ = app.emit_to(MAIN_WINDOW_LABEL, "bypax-window-visibility", true);
         let _ = win.show();
@@ -847,6 +868,8 @@ pub fn show_main_window(app: &AppHandle) {
         cancel_main_reclaim();
         if let Ok(win) = build_main_window(&handle, true) {
             let _ = handle.emit_to(MAIN_WINDOW_LABEL, "bypax-window-visibility", true);
+            #[cfg(target_os = "macos")]
+            let _ = handle.show();
             let _ = win.show();
             let _ = win.unminimize();
             let _ = win.set_focus();
