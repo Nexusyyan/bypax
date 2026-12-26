@@ -20,6 +20,16 @@ on:
         required: false
         type: boolean
         default: false
+      skip_macos:
+        description: 'Skip hosted macOS build (Plan B hybrid: build & upload macOS locally)'
+        required: false
+        type: boolean
+        default: false
+      draft:
+        description: 'Publish GitHub Release as Draft (forced true when skip_macos=true)'
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -306,6 +316,7 @@ jobs:
   build-macos:
     name: Build macOS DMG (${{ matrix.arch }})
     needs: prepare
+    if: ${{ inputs.skip_macos != true }}
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
@@ -455,12 +466,23 @@ jobs:
           cp LICENSE THIRD_PARTY_NOTICES.md release-stage/dmg/
 
           DMG_NAME="bypax-${RELEASE_TAG}-${ARCH}-macos.dmg"
-          hdiutil create \
-            -volname "Bypax ${RELEASE_TAG}" \
-            -srcfolder release-stage/dmg \
-            -ov \
-            -format ULMO \
-            "release-artifacts/${DMG_NAME}"
+          for attempt in 1 2 3; do
+            rm -f "release-artifacts/${DMG_NAME}"
+            if hdiutil create \
+              -volname "Bypax ${RELEASE_TAG}" \
+              -srcfolder release-stage/dmg \
+              -ov \
+              -format ULMO \
+              "release-artifacts/${DMG_NAME}"; then
+              break
+            fi
+            if [ "${attempt}" -eq 3 ]; then
+              echo "hdiutil create failed after 3 attempts" >&2
+              exit 1
+            fi
+            echo "hdiutil create attempt ${attempt} failed; retrying..."
+            sleep 2
+          done
 
           TAR_NAME="bypax-${RELEASE_TAG}-${ARCH}-macos.app.tar.gz"
           COPYFILE_DISABLE=1 tar -czf "release-artifacts/${TAR_NAME}" -C release-stage/dmg Bypax.app
@@ -478,7 +500,7 @@ jobs:
   publish:
     name: Generate SHA256SUMS & Publish GitHub Release
     needs: [prepare, build-windows, build-macos]
-    if: ${{ inputs.dry_run != true }}
+    if: ${{ always() && !cancelled() && inputs.dry_run != true && needs.prepare.result == 'success' && needs.build-windows.result == 'success' && (needs.build-macos.result == 'success' || needs.build-macos.result == 'skipped') }}
     runs-on: ubuntu-latest
 
     steps:
@@ -496,18 +518,27 @@ jobs:
       - name: Verify expected artifacts and generate SHA256SUMS.txt
         env:
           RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+          SKIP_MACOS: ${{ inputs.skip_macos == true }}
         run: |
           set -euo pipefail
           TAG="$RELEASE_TAG"
-          EXPECTED=(
-            "bypax-${TAG}-x86_64-windows-portable.zip"
-            "bypax-${TAG}-x86_64-windows-nodriver.zip"
-            "bypax-${TAG}-x86_64-windows.exe"
-            "bypax-${TAG}-aarch64-macos.dmg"
-            "bypax-${TAG}-aarch64-macos.app.tar.gz"
-            "bypax-${TAG}-x86_64-macos.dmg"
-            "bypax-${TAG}-x86_64-macos.app.tar.gz"
-          )
+          if [ "$SKIP_MACOS" = "true" ]; then
+            EXPECTED=(
+              "bypax-${TAG}-x86_64-windows-portable.zip"
+              "bypax-${TAG}-x86_64-windows-nodriver.zip"
+              "bypax-${TAG}-x86_64-windows.exe"
+            )
+          else
+            EXPECTED=(
+              "bypax-${TAG}-x86_64-windows-portable.zip"
+              "bypax-${TAG}-x86_64-windows-nodriver.zip"
+              "bypax-${TAG}-x86_64-windows.exe"
+              "bypax-${TAG}-aarch64-macos.dmg"
+              "bypax-${TAG}-aarch64-macos.app.tar.gz"
+              "bypax-${TAG}-x86_64-macos.dmg"
+              "bypax-${TAG}-x86_64-macos.app.tar.gz"
+            )
+          fi
 
           for f in "${EXPECTED[@]}"; do
             if [ ! -f "release-artifacts/$f" ]; then
@@ -534,6 +565,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+          IS_DRAFT: ${{ inputs.draft == true || inputs.skip_macos == true }}
         run: |
           set -euo pipefail
           TAG="$RELEASE_TAG"
@@ -545,7 +577,13 @@ jobs:
           MAC_X64="bypax-${TAG}-x86_64-macos.dmg"
 
           hash_of() {
-            awk -v name="$1" '$2 == name { print $1 }' release-artifacts/SHA256SUMS.txt
+            local h
+            h="$(awk -v name="$1" '$2 == name { print $1 }' release-artifacts/SHA256SUMS.txt)"
+            if [ -n "$h" ]; then
+              printf '%s' "$h"
+            else
+              printf '__SHA256_%s__' "$1"
+            fi
           }
 
           H_WIN_PORTABLE="$(hash_of "$WIN_PORTABLE")"
@@ -688,7 +726,7 @@ jobs:
             gh release upload "$TAG" release-artifacts/* --repo "$GH_REPO" --clobber
             gh release edit "$TAG" --repo "$GH_REPO" --title "${APP_DISPLAY_NAME} ${TAG}" --notes-file release-notes.md
           else
-            echo "Creating GitHub Release $TAG..."
+            echo "Creating GitHub Release $TAG (draft=$IS_DRAFT)..."
             ARGS=(
               release create "$TAG"
               release-artifacts/*
@@ -697,6 +735,9 @@ jobs:
               --notes-file release-notes.md
               --target "$GITHUB_SHA"
             )
+            if [ "$IS_DRAFT" = "true" ]; then
+              ARGS+=(--draft)
+            fi
             if [[ "$TAG" == *-* ]]; then
               ARGS+=(--prerelease)
             fi
