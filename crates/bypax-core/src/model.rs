@@ -778,6 +778,8 @@ pub struct SimpleRoutingRule {
     pub ip_cidrs: Vec<String>,
     #[serde(default)]
     pub process_names: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub protocols: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rule_set: Option<String>,
     pub target: String,
@@ -1157,6 +1159,8 @@ pub struct RouterSettings {
     pub wan_direct_cidrs: Vec<String>,
     #[serde(default)]
     pub direct_domain_suffixes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub direct_src_ports: Vec<u16>,
     #[serde(default = "default_true")]
     pub adblock_enabled: bool,
     #[serde(default)]
@@ -1189,6 +1193,7 @@ impl Default for RouterSettings {
             route_table: default_router_route_table(),
             wan_direct_cidrs: Vec::new(),
             direct_domain_suffixes: Vec::new(),
+            direct_src_ports: Vec::new(),
             adblock_enabled: true,
             persist_connection_history: false,
             export_host: default_router_export_host(),
@@ -1408,6 +1413,7 @@ impl AppSettings {
             s.router.web_port = 0;
             s.router.listen_interfaces.clear();
             s.router.wan_direct_cidrs.clear();
+            s.router.direct_src_ports.clear();
             s.router.proxy_router_self = false;
             s.router.tproxy_mark = 0;
             s.router.route_table = 0;

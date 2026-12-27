@@ -1736,6 +1736,7 @@ pub fn evaluate_route_regression_case(
                     && rule.domain_keywords.is_empty()
                     && rule.ip_cidrs.is_empty()
                     && rule.process_names.is_empty()
+                    && rule.protocols.is_empty()
                 {
                     let reason = format!(
                         "Routing rule '{}' depends on uncached rule-set '{}', which cannot be evaluated offline",
@@ -1952,6 +1953,7 @@ mod tests {
                 domain_keywords: Vec::new(),
                 ip_cidrs: Vec::new(),
                 process_names: Vec::new(),
+                protocols: Vec::new(),
                 rule_set: None,
                 target: "direct".to_string(),
                 enabled: true,
@@ -1966,6 +1968,7 @@ mod tests {
                 domain_keywords: Vec::new(),
                 ip_cidrs: Vec::new(),
                 process_names: Vec::new(),
+                protocols: Vec::new(),
                 rule_set: None,
                 target: "n-us-01".to_string(),
                 enabled: true,
@@ -2366,6 +2369,7 @@ mod tests {
             domain_keywords: Vec::new(),
             ip_cidrs: Vec::new(),
             process_names: Vec::new(),
+            protocols: Vec::new(),
             rule_set: Some("geoip-cn".to_string()),
             target: "direct".to_string(),
             enabled: true,
@@ -2396,6 +2400,7 @@ mod tests {
             domain_keywords: Vec::new(),
             ip_cidrs: Vec::new(),
             process_names: Vec::new(),
+            protocols: Vec::new(),
             rule_set: Some("geosite-custom-org".to_string()),
             target: "direct".to_string(),
             enabled: true,

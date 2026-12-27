@@ -480,6 +480,7 @@ export interface SimpleRoutingRule {
   domainKeywords?: string[];
   ipCidrs?: string[];
   processNames: string[];
+  protocols?: string[];
   ruleSet?: string | null;
   target: string;
   enabled: boolean;
@@ -860,6 +861,7 @@ export interface RouterSettings {
   routeTable: number;
   wanDirectCidrs: string[];
   directDomainSuffixes: string[];
+  directSrcPorts?: number[];
   adblockEnabled: boolean;
   persistConnectionHistory: boolean;
   exportHost: string;

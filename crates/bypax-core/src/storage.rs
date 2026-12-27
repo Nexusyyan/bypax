@@ -3472,6 +3472,7 @@ fn make_srs_rule(
         domain_keywords: Vec::new(),
         ip_cidrs: Vec::new(),
         process_names: Vec::new(),
+        protocols: Vec::new(),
         rule_set: Some(rule_set.to_string()),
         target: target.to_string(),
         enabled: true,

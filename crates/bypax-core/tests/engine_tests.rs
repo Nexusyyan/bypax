@@ -290,6 +290,7 @@ fn test_tree_shaking_2000_nodes_and_dynamic_matcher() {
             domain_keywords: Vec::new(),
             ip_cidrs: Vec::new(),
             process_names: Vec::new(),
+            protocols: Vec::new(),
             rule_set: None,
             target: "auto:US".to_string(),
             enabled: true,
@@ -304,6 +305,7 @@ fn test_tree_shaking_2000_nodes_and_dynamic_matcher() {
             domain_keywords: Vec::new(),
             ip_cidrs: Vec::new(),
             process_names: Vec::new(),
+            protocols: Vec::new(),
             rule_set: None,
             target: "n-bulk-0999".to_string(),
             enabled: true,
@@ -643,6 +645,7 @@ fn test_portable_mode_and_sqlite_store() {
         domain_keywords: Vec::new(),
         ip_cidrs: Vec::new(),
         process_names: Vec::new(),
+        protocols: Vec::new(),
         rule_set: None,
         target: "direct".to_string(),
         enabled: true,
@@ -2005,6 +2008,7 @@ fn test_proxy_chains_compilation_wireguard_tree_shaking_and_fallback() {
             domain_keywords: Vec::new(),
             ip_cidrs: Vec::new(),
             process_names: Vec::new(),
+            protocols: Vec::new(),
             rule_set: None,
             target: "chain:c-hk-jp-wg".to_string(),
             enabled: true,
@@ -2019,6 +2023,7 @@ fn test_proxy_chains_compilation_wireguard_tree_shaking_and_fallback() {
             domain_keywords: Vec::new(),
             ip_cidrs: Vec::new(),
             process_names: Vec::new(),
+            protocols: Vec::new(),
             rule_set: None,
             target: "chain:c-broken".to_string(),
             enabled: true,
@@ -3134,6 +3139,7 @@ fn test_subscription_preview_cancel_commit_undo_and_sibling_isolation() -> Resul
         domain_keywords: Vec::new(),
         ip_cidrs: Vec::new(),
         process_names: Vec::new(),
+        protocols: Vec::new(),
         rule_set: None,
         target: id_changed.clone(),
         enabled: true,
@@ -3804,6 +3810,7 @@ fn test_fallback_group_compilation_app_proxy_binding_and_route_eval() -> anyhow:
         domain_keywords: vec![],
         ip_cidrs: vec![],
         process_names: vec![],
+        protocols: vec![],
         rule_set: None,
         target: "group:edge-au-safe".to_string(),
         enabled: true,
@@ -4912,6 +4919,7 @@ async fn test_live_singbox_mixed_port_app_proxy_find_process_overrides_global_mo
         domain_keywords: vec![],
         ip_cidrs: vec![],
         process_names: vec![],
+        protocols: vec![],
         target: "n-main".to_string(),
     }];
     // Extra port forwards through `n-loop-to-mixed` so the non-root `sing-box` process itself
@@ -5227,4 +5235,68 @@ async fn test_rule_set_sync_progress_fallback_and_cancel() {
     );
 
     server_task.abort();
+}
+
+#[test]
+fn compiles_bittorrent_protocol_rule_to_direct_and_preserves_legacy_json() {
+    let legacy_json = r#"{"id":"classic-cn","title":"CN","titleEn":"CN","description":"cn","patterns":[],"domainKeywords":[],"ipCidrs":[],"processNames":[],"ruleSet":"geosite-cn","target":"direct","enabled":true,"priority":40}"#;
+    let legacy: SimpleRoutingRule =
+        serde_json::from_str(legacy_json).expect("legacy routing rule JSON must deserialize");
+    assert!(legacy.protocols.is_empty());
+
+    let bt_rule = SimpleRoutingRule {
+        id: "r-bittorrent".to_string(),
+        title: "BitTorrent Direct".to_string(),
+        title_en: "BitTorrent Direct".to_string(),
+        description: "protocol:bittorrent".to_string(),
+        patterns: Vec::new(),
+        domain_keywords: Vec::new(),
+        ip_cidrs: Vec::new(),
+        process_names: Vec::new(),
+        protocols: vec![" BitTorrent ".to_string()],
+        rule_set: None,
+        target: "direct".to_string(),
+        enabled: true,
+        priority: 15,
+    };
+
+    let nodes = vec![NodeIR::new(
+        "n-hk-1",
+        Protocol::Vless,
+        "HK",
+        "198.51.100.10",
+        443,
+        "sub",
+    )];
+    let settings = AppSettings {
+        main_node_id: Some("n-hk-1".to_string()),
+        ..Default::default()
+    };
+
+    let compiled = SingBox114Compiler::compile(&CompileInput {
+        nodes: &nodes,
+        chains: &[],
+        groups: &[],
+        rules: &[bt_rule, legacy],
+        app_rules: &[],
+        extra_ports: &[],
+        settings: &settings,
+        control_secret: "secret",
+        cache_db_path: None,
+        rule_cache: None,
+        platform: CompilePlatform::Linux,
+    })
+    .expect("compile bittorrent rule");
+
+    let route_rules = compiled.config["route"]["rules"]
+        .as_array()
+        .expect("route rules array");
+    assert!(
+        route_rules.iter().any(|r| {
+            r.get("protocol") == Some(&serde_json::json!(["bittorrent"]))
+                && r.get("outbound") == Some(&serde_json::json!("direct"))
+        }),
+        "compiled sing-box route must contain protocol:[\"bittorrent\"] -> direct: {:?}",
+        route_rules
+    );
 }

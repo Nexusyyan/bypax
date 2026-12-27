@@ -1816,6 +1816,18 @@ impl SingBox114Compiler {
                 branches.push(b);
             }
 
+            let clean_protocols: Vec<String> = rule
+                .protocols
+                .iter()
+                .map(|p| p.trim().to_ascii_lowercase())
+                .filter(|p| !p.is_empty())
+                .collect();
+            if !clean_protocols.is_empty() {
+                let mut b = Map::new();
+                b.insert("protocol".to_string(), json!(clean_protocols));
+                branches.push(b);
+            }
+
             if branches.is_empty() {
                 continue;
             }

@@ -44,6 +44,7 @@ pub struct FirewallConfig {
     pub route_table: u32,
     pub web_port: u16,
     pub service_ports: Vec<u16>,
+    pub direct_src_ports: Vec<u16>,
     pub direct_v4: Vec<String>,
     pub direct_v6: Vec<String>,
 }
@@ -71,6 +72,13 @@ impl FirewallConfig {
         for p in ports.iter().filter(|p| p.enabled && p.port > 0) {
             service_ports_set.insert(p.port);
         }
+
+        let direct_src_ports_set: BTreeSet<u16> = router
+            .direct_src_ports
+            .iter()
+            .copied()
+            .filter(|&p| p > 0)
+            .collect();
 
         let listen_interfaces: Vec<String> = router
             .listen_interfaces
@@ -124,6 +132,7 @@ impl FirewallConfig {
                 router.web_port
             },
             service_ports: service_ports_set.into_iter().collect(),
+            direct_src_ports: direct_src_ports_set.into_iter().collect(),
             direct_v4,
             direct_v6,
         }
@@ -396,6 +405,16 @@ pub fn render_nft_ruleset(
         out.push_str("    }\n\n");
     }
 
+    if !cfg.direct_src_ports.is_empty() {
+        out.push_str("    set direct_src_ports {\n");
+        out.push_str("        type inet_service\n");
+        out.push_str(&format!(
+            "        elements = {}\n",
+            format_port_set(&cfg.direct_src_ports)
+        ));
+        out.push_str("    }\n\n");
+    }
+
     // Input defense-in-depth: strictly restrict Web UI & dedicated proxy ports to LAN + Mesh VPN + lo.
     out.push_str("    chain input {\n");
     out.push_str("        type filter hook input priority filter - 5; policy accept;\n");
@@ -470,6 +489,8 @@ pub fn render_nft_ruleset(
             "        meta mark {} counter return\n",
             mark_hex
         ));
+        // Never hijack LAN reply packets belonging to inbound WAN->LAN UDP flows (e.g. IPv6 BT/uTP/DHT).
+        out.push_str("        ct direction reply counter return comment \"bypax-inbound-reply\"\n");
         out.push_str("        ip daddr @local_v4 counter return\n");
         if cfg.ipv6_enabled {
             out.push_str("        ip6 daddr @local_v6 counter return\n");
@@ -488,6 +509,11 @@ pub fn render_nft_ruleset(
         if cfg.ipv6_enabled && !china_v6.is_empty() {
             out.push_str(
                 "        ip6 daddr @china_v6 counter return comment \"bypax-china-v6\"\n",
+            );
+        }
+        if !cfg.direct_src_ports.is_empty() {
+            out.push_str(
+                "        tcp sport @direct_src_ports counter return comment \"bypax-direct-sport\"\n",
             );
         }
         out.push_str(&format!(
@@ -510,6 +536,8 @@ pub fn render_nft_ruleset(
             "        meta mark {} counter return\n",
             mark_hex
         ));
+        // Never hijack LAN reply packets belonging to inbound WAN->LAN UDP flows (e.g. IPv6 BT/uTP/DHT).
+        out.push_str("        ct direction reply counter return comment \"bypax-inbound-reply\"\n");
         out.push_str("        ip daddr @local_v4 counter return\n");
         if cfg.ipv6_enabled {
             out.push_str("        ip6 daddr @local_v6 counter return\n");
@@ -528,6 +556,11 @@ pub fn render_nft_ruleset(
         if cfg.ipv6_enabled && !china_v6.is_empty() {
             out.push_str(
                 "        ip6 daddr @china_v6 counter return comment \"bypax-china-v6\"\n",
+            );
+        }
+        if !cfg.direct_src_ports.is_empty() {
+            out.push_str(
+                "        udp sport @direct_src_ports counter return comment \"bypax-direct-sport\"\n",
             );
         }
         out.push_str(&format!(
@@ -829,6 +862,7 @@ mod tests {
             route_table: 100,
             web_port: 8880,
             service_ports: vec![8880, 10801, 10802, 10803, 10808],
+            direct_src_ports: vec![29120],
             direct_v4: vec!["198.51.100.10/32".to_string()],
             direct_v6: Vec::new(),
         };
@@ -841,6 +875,10 @@ mod tests {
         assert!(script.contains("delete table inet bypax"));
         assert!(script.contains("iifname \"wt0\" meta l4proto { udp, tcp } th dport 53 counter redirect to :5333"));
         assert!(script.contains("iifname \"br-lan\" meta nfproto { ipv4, ipv6 } udp dport 53 counter redirect to :53"));
+        assert!(script.contains("ct direction reply counter return comment \"bypax-inbound-reply\""));
+        assert!(script.contains("set direct_src_ports"));
+        assert!(script.contains("tcp sport @direct_src_ports counter return comment \"bypax-direct-sport\""));
+        assert!(script.contains("udp sport @direct_src_ports counter return comment \"bypax-direct-sport\""));
         assert!(script.contains("tproxy ip6 to [::1]:5332"));
         assert!(script.contains("priority mangle + 5"));
         assert!(script.contains("8880, 10801, 10802, 10803, 10808"));
@@ -900,6 +938,7 @@ mod tests {
             route_table: 100,
             web_port: 8880,
             service_ports: vec![7890, 8880],
+            direct_src_ports: Vec::new(),
             direct_v4: vec!["198.51.100.10/32".to_string()],
             direct_v6: Vec::new(),
         };
