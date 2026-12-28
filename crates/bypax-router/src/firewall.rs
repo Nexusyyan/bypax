@@ -2,14 +2,13 @@ use anyhow::{anyhow, Context, Result};
 use bypax_core::model::{InboundPort, NodeIR, RouterSettings};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex, OnceLock};
-use tracing::info;
-#[cfg(target_os = "linux")]
-use tracing::warn;
+use std::time::Duration;
+use tracing::{info, warn};
 
 pub const NFT_TABLE_NAME: &str = "bypax";
 
@@ -56,11 +55,25 @@ impl FirewallConfig {
         ports: &[InboundPort],
         mixed_port: u16,
     ) -> Self {
+        Self::from_state_with_resolved(router, nodes, ports, mixed_port, &HashMap::new())
+    }
+
+    pub fn from_state_with_resolved(
+        router: &RouterSettings,
+        nodes: &[NodeIR],
+        ports: &[InboundPort],
+        mixed_port: u16,
+        resolved_hosts: &HashMap<String, Vec<IpAddr>>,
+    ) -> Self {
         let transparent_enabled = router.enabled
             && router
                 .transparent_mode
                 .eq_ignore_ascii_case("redirect_tproxy");
-        let (direct_v4, direct_v6) = collect_proxy_server_ips(nodes, &router.wan_direct_cidrs);
+        let (direct_v4, direct_v6) = collect_proxy_server_ips_with_resolved(
+            nodes,
+            &router.wan_direct_cidrs,
+            resolved_hosts,
+        );
 
         let mut service_ports_set: BTreeSet<u16> = BTreeSet::new();
         if router.web_port > 0 {
@@ -198,7 +211,8 @@ pub fn is_public_ip(ip: IpAddr) -> bool {
                 || v4.is_broadcast()
                 || v4.is_unspecified()
                 || v4.is_multicast()
-                || (a == 100 && (64..=127).contains(&b)))
+                || (a == 100 && (64..=127).contains(&b))
+                || (a == 198 && (18..=19).contains(&b)))
         }
         IpAddr::V6(v6) => {
             let seg0 = v6.segments()[0];
@@ -211,24 +225,158 @@ pub fn is_public_ip(ip: IpAddr) -> bool {
     }
 }
 
+fn ipv4_in_cidr(ip: Ipv4Addr, net: [u8; 4], prefix: u8) -> bool {
+    let mask = if prefix == 0 {
+        0u32
+    } else {
+        !0u32 << (32 - prefix)
+    };
+    (u32::from(ip) & mask) == (u32::from_be_bytes(net) & mask)
+}
+
+fn ipv6_in_cidr(ip: Ipv6Addr, net: [u16; 8], prefix: u8) -> bool {
+    let mask = if prefix == 0 {
+        0u128
+    } else {
+        !0u128 << (128 - prefix)
+    };
+    let net_ip = Ipv6Addr::new(
+        net[0], net[1], net[2], net[3], net[4], net[5], net[6], net[7],
+    );
+    (u128::from(ip) & mask) == (u128::from(net_ip) & mask)
+}
+
+/// Returns true if `ip` belongs to published shared Anycast CDN proxy pools (currently Cloudflare).
+/// Adding shared Anycast CDN IPs to router-wide `direct_v4`/`direct_v6` would inadvertently bypass
+/// transparent proxying for unrelated blocked websites hosted behind the same edge IP.
+pub fn is_shared_cdn_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            const CF_V4: &[([u8; 4], u8)] = &[
+                ([173, 245, 48, 0], 20),
+                ([103, 21, 244, 0], 22),
+                ([103, 22, 200, 0], 22),
+                ([103, 31, 4, 0], 22),
+                ([141, 101, 64, 0], 18),
+                ([108, 162, 192, 0], 18),
+                ([190, 93, 240, 0], 20),
+                ([188, 114, 96, 0], 20),
+                ([197, 234, 240, 0], 22),
+                ([198, 41, 128, 0], 17),
+                ([162, 158, 0, 0], 15),
+                ([104, 16, 0, 0], 13),
+                ([104, 24, 0, 0], 14),
+                ([172, 64, 0, 0], 13),
+                ([131, 0, 72, 0], 22),
+            ];
+            CF_V4.iter().any(|&(net, pfx)| ipv4_in_cidr(v4, net, pfx))
+        }
+        IpAddr::V6(v6) => {
+            const CF_V6: &[([u16; 8], u8)] = &[
+                ([0x2400, 0xcb00, 0, 0, 0, 0, 0, 0], 32),
+                ([0x2606, 0x4700, 0, 0, 0, 0, 0, 0], 32),
+                ([0x2803, 0xf800, 0, 0, 0, 0, 0, 0], 32),
+                ([0x2405, 0xb500, 0, 0, 0, 0, 0, 0], 32),
+                ([0x2405, 0x8100, 0, 0, 0, 0, 0, 0], 32),
+                ([0x2a06, 0x98c0, 0, 0, 0, 0, 0, 0], 29),
+                ([0x2c0f, 0xf248, 0, 0, 0, 0, 0, 0], 32),
+            ];
+            CF_V6.iter().any(|&(net, pfx)| ipv6_in_cidr(v6, net, pfx))
+        }
+    }
+}
+
+pub fn is_cdn_transport(node: &NodeIR) -> bool {
+    node.transport.as_ref().is_some_and(|tr| {
+        matches!(
+            tr.transport_type.trim().to_ascii_lowercase().as_str(),
+            "ws" | "websocket" | "httpupgrade" | "grpc" | "http" | "h2" | "xhttp" | "splithttp"
+        )
+    })
+}
+
+pub fn normalize_proxy_hostname(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_end_matches('.').to_ascii_lowercase();
+    if trimmed.is_empty() || trimmed.parse::<IpAddr>().is_ok() {
+        return None;
+    }
+    if trimmed == "localhost"
+        || trimmed.ends_with(".local")
+        || trimmed.ends_with(".lan")
+        || trimmed.ends_with(".internal")
+        || trimmed.ends_with(".localhost")
+        || trimmed.ends_with(".home.arpa")
+        || trimmed.ends_with(".netbird.selfhosted")
+        || trimmed.ends_with(".ts.net")
+    {
+        return None;
+    }
+    Some(trimmed)
+}
+
+/// Returns deduplicated `(hostname, is_cdn_only)` pairs for all domain-based proxy nodes.
+/// `is_cdn_only` is true only when every node targeting that hostname uses a CDN-capable transport.
+pub fn collect_resolvable_proxy_hosts(nodes: &[NodeIR]) -> Vec<(String, bool)> {
+    let mut hosts: BTreeMap<String, bool> = BTreeMap::new();
+    for node in nodes {
+        let Some(host) = normalize_proxy_hostname(&node.server) else {
+            continue;
+        };
+        let is_cdn = is_cdn_transport(node);
+        hosts
+            .entry(host)
+            .and_modify(|cdn_only| *cdn_only &= is_cdn)
+            .or_insert(is_cdn);
+    }
+    hosts.into_iter().collect()
+}
+
+fn push_direct_ip(
+    ip: IpAddr,
+    skip_shared_cdn: bool,
+    v4: &mut BTreeSet<String>,
+    v6: &mut BTreeSet<String>,
+) {
+    if !is_public_ip(ip) {
+        return;
+    }
+    if skip_shared_cdn && is_shared_cdn_ip(ip) {
+        return;
+    }
+    match ip {
+        IpAddr::V4(a) => {
+            v4.insert(format!("{}/32", a));
+        }
+        IpAddr::V6(a) => {
+            v6.insert(format!("{}/128", a));
+        }
+    }
+}
+
 pub fn collect_proxy_server_ips(
     nodes: &[NodeIR],
     extra_cidrs: &[String],
+) -> (Vec<String>, Vec<String>) {
+    collect_proxy_server_ips_with_resolved(nodes, extra_cidrs, &HashMap::new())
+}
+
+pub fn collect_proxy_server_ips_with_resolved(
+    nodes: &[NodeIR],
+    extra_cidrs: &[String],
+    resolved_hosts: &HashMap<String, Vec<IpAddr>>,
 ) -> (Vec<String>, Vec<String>) {
     let mut v4: BTreeSet<String> = BTreeSet::new();
     let mut v6: BTreeSet<String> = BTreeSet::new();
 
     for node in nodes {
         if let Ok(ip) = node.server.trim().parse::<IpAddr>() {
-            if is_public_ip(ip) {
-                match ip {
-                    IpAddr::V4(a) => {
-                        v4.insert(format!("{}/32", a));
-                    }
-                    IpAddr::V6(a) => {
-                        v6.insert(format!("{}/128", a));
-                    }
-                }
+            push_direct_ip(ip, is_cdn_transport(node), &mut v4, &mut v6);
+        }
+    }
+    for (host, is_cdn_only) in collect_resolvable_proxy_hosts(nodes) {
+        if let Some(ips) = resolved_hosts.get(&host) {
+            for &ip in ips {
+                push_direct_ip(ip, is_cdn_only, &mut v4, &mut v6);
             }
         }
     }
@@ -240,6 +388,66 @@ pub fn collect_proxy_server_ips(
         }
     }
     (v4.into_iter().collect(), v6.into_iter().collect())
+}
+
+/// Concurrently resolves unique domain-based proxy node hostnames with a bounded per-host timeout.
+/// Preserves last-known-good IPs from `prev_cache` on transient lookup failures and drops removed hosts.
+pub async fn resolve_proxy_server_hosts(
+    nodes: &[NodeIR],
+    prev_cache: &HashMap<String, Vec<IpAddr>>,
+    per_host_timeout: Duration,
+) -> HashMap<String, Vec<IpAddr>> {
+    let targets = collect_resolvable_proxy_hosts(nodes);
+    if targets.is_empty() {
+        return HashMap::new();
+    }
+
+    let futs = targets.into_iter().map(|(host, _is_cdn_only)| {
+        let prev = prev_cache.get(&host).cloned();
+        async move {
+            let resolved = {
+                let lookup = tokio::time::timeout(
+                    per_host_timeout,
+                    tokio::net::lookup_host((host.as_str(), 0)),
+                )
+                .await;
+                match lookup {
+                    Ok(Ok(addrs)) => {
+                        let ips: Vec<IpAddr> = addrs
+                            .map(|sa| sa.ip())
+                            .filter(|&ip| is_public_ip(ip))
+                            .collect::<BTreeSet<_>>()
+                            .into_iter()
+                            .collect();
+                        if !ips.is_empty() {
+                            Some(ips)
+                        } else {
+                            prev
+                        }
+                    }
+                    Ok(Err(err)) => {
+                        warn!(host = %host, error = %err, "failed to resolve proxy host for direct nft bypass");
+                        prev
+                    }
+                    Err(_) => {
+                        warn!(host = %host, timeout_ms = per_host_timeout.as_millis() as u64, "timed out resolving proxy host for direct nft bypass");
+                        prev
+                    }
+                }
+            };
+            (host, resolved)
+        }
+    });
+
+    let mut out = HashMap::new();
+    for (host, ips) in futures::future::join_all(futs).await {
+        if let Some(list) = ips {
+            if !list.is_empty() {
+                out.insert(host, list);
+            }
+        }
+    }
+    out
 }
 
 struct CachedCidrEntry {
@@ -893,10 +1101,153 @@ mod tests {
             NodeIR::new("n2", bypax_core::model::Protocol::Vless, "Splice", "127.0.0.1", 20443, "g"),
             NodeIR::new("n3", bypax_core::model::Protocol::Vless, "Domain", "example.com", 443, "g"),
             NodeIR::new("n4", bypax_core::model::Protocol::Vless, "V6", "2001:db8::1", 443, "g"),
+            NodeIR::new("n5", bypax_core::model::Protocol::Vless, "FakeIP", "198.18.0.5", 443, "g"),
         ];
         let (v4, v6) = collect_proxy_server_ips(&nodes, &["203.0.113.5".to_string()]);
         assert_eq!(v4, vec!["198.51.100.11/32".to_string(), "203.0.113.5/32".to_string()]);
         assert_eq!(v6, vec!["2001:db8::1/128".to_string()]);
+    }
+
+    #[test]
+    fn resolves_domain_nodes_into_direct_sets_while_filtering_shared_cdn_anycast() {
+        let direct_domain = NodeIR::new(
+            "n1",
+            bypax_core::model::Protocol::Hysteria2,
+            "DirectVPS",
+            "vps1.example.net.",
+            8443,
+            "self",
+        );
+        let mut cf_ws = NodeIR::new(
+            "n2",
+            bypax_core::model::Protocol::Vless,
+            "CfWss",
+            "ws-vps1.example.net",
+            443,
+            "self",
+        );
+        cf_ws.transport = Some(bypax_core::model::TransportConfig {
+            transport_type: "ws".to_string(),
+            path: Some("/ws".to_string()),
+            ..Default::default()
+        });
+        let mut dedicated_ws = NodeIR::new(
+            "n3",
+            bypax_core::model::Protocol::Vless,
+            "DedicatedWs",
+            "origin-ws.example.net",
+            443,
+            "self",
+        );
+        dedicated_ws.transport = Some(bypax_core::model::TransportConfig {
+            transport_type: "ws".to_string(),
+            path: Some("/ws".to_string()),
+            ..Default::default()
+        });
+        let literal_v4 = NodeIR::new(
+            "n4",
+            bypax_core::model::Protocol::Vless,
+            "LiteralV4",
+            "203.0.113.10",
+            8443,
+            "self",
+        );
+        let local_host = NodeIR::new(
+            "n5",
+            bypax_core::model::Protocol::Socks,
+            "Local",
+            "router.lan",
+            1080,
+            "mesh",
+        );
+
+        let nodes = vec![direct_domain, cf_ws, dedicated_ws, literal_v4, local_host];
+        let hosts = collect_resolvable_proxy_hosts(&nodes);
+        assert_eq!(
+            hosts,
+            vec![
+                ("origin-ws.example.net".to_string(), true),
+                ("vps1.example.net".to_string(), false),
+                ("ws-vps1.example.net".to_string(), true),
+            ]
+        );
+
+        let mut resolved: HashMap<String, Vec<IpAddr>> = HashMap::new();
+        resolved.insert(
+            "vps1.example.net".to_string(),
+            vec![
+                "198.51.100.42".parse().unwrap(),
+                "2001:db8::42".parse().unwrap(),
+                "198.18.0.9".parse().unwrap(), // FakeIP must be filtered
+                "100.100.10.2".parse().unwrap(), // CGNAT must be filtered
+            ],
+        );
+        resolved.insert(
+            "ws-vps1.example.net".to_string(),
+            vec![
+                "104.21.12.34".parse().unwrap(), // Cloudflare Anycast v4 must be skipped for CDN-only WS node
+                "172.67.150.10".parse().unwrap(), // Cloudflare Anycast v4 must be skipped
+                "2606:4700:3031::ac43:960a".parse().unwrap(), // Cloudflare Anycast v6 must be skipped
+            ],
+        );
+        resolved.insert(
+            "origin-ws.example.net".to_string(),
+            vec!["198.51.100.77".parse().unwrap()], // Non-CDN dedicated IP on WS node is allowed
+        );
+
+        let (v4, v6) = collect_proxy_server_ips_with_resolved(&nodes, &[], &resolved);
+        assert_eq!(
+            v4,
+            vec![
+                "198.51.100.42/32".to_string(),
+                "198.51.100.77/32".to_string(),
+                "203.0.113.10/32".to_string(),
+            ]
+        );
+        assert_eq!(v6, vec!["2001:db8::42/128".to_string()]);
+    }
+
+    #[test]
+    fn shared_cdn_ip_classifier_matches_cloudflare_only() {
+        assert!(is_shared_cdn_ip("104.21.55.12".parse().unwrap()));
+        assert!(is_shared_cdn_ip("172.67.200.1".parse().unwrap()));
+        assert!(is_shared_cdn_ip("162.158.10.1".parse().unwrap()));
+        assert!(is_shared_cdn_ip("2606:4700:4700::1111".parse().unwrap()));
+        assert!(!is_shared_cdn_ip("198.51.100.10".parse().unwrap()));
+        assert!(!is_shared_cdn_ip("104.28.1.1".parse().unwrap()));
+        assert!(!is_shared_cdn_ip("2001:db8::1".parse().unwrap()));
+    }
+
+    #[tokio::test]
+    async fn resolve_proxy_server_hosts_keeps_cached_ips_on_error_and_prunes_removed_hosts() {
+        let active = NodeIR::new(
+            "n1",
+            bypax_core::model::Protocol::Hysteria2,
+            "Unresolvable",
+            "nonexistent.invalid",
+            8443,
+            "self",
+        );
+        let mut prev: HashMap<String, Vec<IpAddr>> = HashMap::new();
+        prev.insert(
+            "nonexistent.invalid".to_string(),
+            vec!["198.51.100.88".parse().unwrap()],
+        );
+        prev.insert(
+            "removed.invalid".to_string(),
+            vec!["198.51.100.99".parse().unwrap()],
+        );
+
+        let next = resolve_proxy_server_hosts(&[active], &prev, Duration::from_secs(1)).await;
+        assert_eq!(
+            next.get("nonexistent.invalid"),
+            Some(&vec!["198.51.100.88".parse::<IpAddr>().unwrap()]),
+            "transient lookup failure must retain last-known-good IP"
+        );
+        assert!(
+            !next.contains_key("removed.invalid"),
+            "hosts no longer present in active nodes must be pruned"
+        );
     }
 
     #[test]

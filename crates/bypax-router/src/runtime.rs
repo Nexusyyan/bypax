@@ -1,7 +1,8 @@
 use crate::export::{build_subscription_url, render_client_subscription};
 use crate::firewall::{
     apply_rendered_firewall, is_firewall_table_active, read_gateway_stats,
-    render_firewall_from_disk, teardown_fail_open, FirewallConfig, GatewayBypassStats,
+    render_firewall_from_disk, resolve_proxy_server_hosts, teardown_fail_open, FirewallConfig,
+    GatewayBypassStats,
 };
 use crate::scheduler::{sync_all_router_geo, GeoSyncReport};
 use anyhow::{anyhow, Context, Result};
@@ -37,6 +38,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
@@ -130,6 +132,7 @@ pub struct RouterRuntime {
     traffic_cursor: Mutex<TrafficCursor>,
     last_config_hash: Mutex<Option<String>>,
     last_firewall_hash: Mutex<Option<String>>,
+    resolved_direct_hosts: Mutex<HashMap<String, Vec<IpAddr>>>,
     core_binary_cache: Mutex<Option<CachedCoreBinaryMeta>>,
     last_error: Mutex<Option<String>>,
     reload_lock: tokio::sync::Mutex<()>,
@@ -221,6 +224,7 @@ impl RouterRuntime {
             traffic_cursor: Mutex::new(TrafficCursor::default()),
             last_config_hash: Mutex::new(None),
             last_firewall_hash: Mutex::new(None),
+            resolved_direct_hosts: Mutex::new(HashMap::new()),
             core_binary_cache: Mutex::new(None),
             last_error: Mutex::new(None),
             reload_lock: tokio::sync::Mutex::new(()),
@@ -479,7 +483,14 @@ impl RouterRuntime {
                     settings.mixed_port,
                 )
             };
-            let fw_cfg = FirewallConfig::from_state(&router_cfg, &nodes, &ports, mixed_port);
+            let resolved = self.resolve_and_cache_direct_hosts(&nodes).await;
+            let fw_cfg = FirewallConfig::from_state_with_resolved(
+                &router_cfg,
+                &nodes,
+                &ports,
+                mixed_port,
+                &resolved,
+            );
             let rendered = render_firewall_from_disk(&fw_cfg, &self.geo_dir);
             let prev_fw_hash = self
                 .last_firewall_hash
@@ -508,6 +519,15 @@ impl RouterRuntime {
                 if let Ok(mut h) = self.last_firewall_hash.lock() {
                     *h = Some(rendered.hash);
                 }
+                self.push_log(
+                    "info",
+                    format!(
+                        "firewall: applied nftables bypass ({} direct_v4, {} direct_v6, {} resolved hosts)",
+                        fw_cfg.direct_v4.len(),
+                        fw_cfg.direct_v6.len(),
+                        resolved.len()
+                    ),
+                );
             }
         }
 
@@ -595,6 +615,92 @@ impl RouterRuntime {
                             .to_string(),
                     ));
                     consecutive_dead = 0;
+                }
+            }
+        })
+    }
+
+    async fn resolve_and_cache_direct_hosts(&self, nodes: &[NodeIR]) -> HashMap<String, Vec<IpAddr>> {
+        let prev = self
+            .resolved_direct_hosts
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let next = resolve_proxy_server_hosts(nodes, &prev, Duration::from_secs(3)).await;
+        if let Ok(mut guard) = self.resolved_direct_hosts.lock() {
+            *guard = next.clone();
+        }
+        next
+    }
+
+    /// Periodically re-resolves domain-based proxy server hostnames so DDNS IP changes
+    /// update `direct_v4`/`direct_v6` atomically without restarting `sing-box`.
+    pub fn spawn_firewall_dns_refresher(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
+        let rt = Arc::clone(self);
+        tokio::spawn(async move {
+            if !rt.manage_firewall {
+                return;
+            }
+            const REFRESH_INTERVAL: Duration = Duration::from_secs(15 * 60);
+            tokio::time::sleep(REFRESH_INTERVAL).await;
+            let mut interval = tokio::time::interval(REFRESH_INTERVAL);
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                interval.tick().await;
+                if !rt.is_core_running() {
+                    continue;
+                }
+                let snapshot = rt.store.lock().ok().and_then(|store| {
+                    let settings = store.load_settings().ok()?;
+                    let nodes = store.list_nodes().ok()?;
+                    let ports = store.list_inbound_ports().ok()?;
+                    Some((settings.router, nodes, ports, settings.mixed_port))
+                });
+                let Some((router_cfg, nodes, ports, mixed_port)) = snapshot else {
+                    continue;
+                };
+                if !router_cfg.enabled {
+                    continue;
+                }
+                let resolved = rt.resolve_and_cache_direct_hosts(&nodes).await;
+                let fw_cfg = FirewallConfig::from_state_with_resolved(
+                    &router_cfg,
+                    &nodes,
+                    &ports,
+                    mixed_port,
+                    &resolved,
+                );
+                let rendered = render_firewall_from_disk(&fw_cfg, &rt.geo_dir);
+                let prev_fw_hash = rt.last_firewall_hash.lock().ok().and_then(|h| h.clone());
+                if prev_fw_hash.as_deref() == Some(rendered.hash.as_str()) {
+                    continue;
+                }
+                let _guard = rt.reload_lock.lock().await;
+                if !rt.is_core_running() {
+                    continue;
+                }
+                match apply_rendered_firewall(&fw_cfg, &rendered, &rt.nft_path) {
+                    Ok(_) => {
+                        if let Ok(mut h) = rt.last_firewall_hash.lock() {
+                            *h = Some(rendered.hash);
+                        }
+                        info!(
+                            direct_v4 = fw_cfg.direct_v4.len(),
+                            direct_v6 = fw_cfg.direct_v6.len(),
+                            "DDNS refresh updated nftables direct proxy bypass sets"
+                        );
+                        rt.push_log(
+                            "info",
+                            format!(
+                                "firewall: DDNS refresh updated bypass sets ({} direct_v4, {} direct_v6)",
+                                fw_cfg.direct_v4.len(),
+                                fw_cfg.direct_v6.len()
+                            ),
+                        );
+                    }
+                    Err(err) => {
+                        warn!(error = %err, "DDNS refresh failed to reapply nftables firewall");
+                    }
                 }
             }
         })

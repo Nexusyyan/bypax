@@ -122,6 +122,7 @@ async fn main() -> Result<()> {
 
     let _watchdog = runtime.spawn_watchdog();
     let _geo_sched = runtime.spawn_geo_scheduler();
+    let _fw_dns_refresher = runtime.spawn_firewall_dns_refresher();
 
     if !args.no_autostart && runtime.core_manager.is_installed() {
         match runtime.start_or_reload_transactional(true).await {
