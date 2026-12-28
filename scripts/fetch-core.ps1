@@ -1,12 +1,12 @@
-# Downloads and verifies the official unmodified sing-box v1.14.4 Windows x64 binary.
+# Downloads and verifies the official unmodified sing-box v1.14.11 Windows x64 binary.
 # Placed under core/ and gitignored so the repository stays pure source.
 
 [CmdletBinding()]
 param(
     [string]$OutDir = "core",
-    [string]$Version = "v1.14.4",
-    [string]$ExpectedZipSha256 = "99185d75d314a07dbba4a130c8ad986cbeb629a07927975636b341ca61f991df",
-    [string]$ExpectedExeSha256 = "8f30682ee198855440d2a7fe070d5d3653793b2d01bb8c85eea88f93bbe7c8b9",
+    [string]$Version = "v1.14.11",
+    [string]$ExpectedZipSha256 = "8cccfc8e6c8f1fe5c52095f62140b86c0b507a94b94010db4281b7dec7c27405",
+    [string]$ExpectedExeSha256 = "221a7ecb4e3caa723f77976ed4e085d625f54d776d1425492aeef4a90cb814d6",
     [string]$Proxy = ""
 )
 

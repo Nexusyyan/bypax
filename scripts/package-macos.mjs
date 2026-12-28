@@ -3,7 +3,7 @@
  * Bypax macOS dual-arch Release Packager (Plan B local Apple Silicon builder).
  *
  * Builds (unless --skip-build) aarch64 and/or x86_64 Bypax.app + bypax-cli +
- * bypax-service, downloads SHA-256-verified official sing-box v1.14.4, checks
+ * bypax-service, downloads SHA-256-verified official sing-box v1.14.11, checks
  * Mach-O exports, signs via scripts/sign_macos_local.sh, and emits:
  *   - bypax-v{version}-aarch64-macos.dmg
  *   - bypax-v{version}-aarch64-macos.app.tar.gz
@@ -23,19 +23,19 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const ROOT = path.resolve(__dirname, "..");
 
-const SINGBOX_VERSION = "v1.14.4";
+const SINGBOX_VERSION = "v1.14.11";
 const ARCH_TARGETS = {
   arm64: {
     arch: "aarch64",
     rustTarget: "aarch64-apple-darwin",
     singboxArch: "darwin-arm64",
-    singboxSha256: "0d8c7f5ed5d587b0f1a5e9772a708ec3bfa4ac4c9329604b01d8d9c2ba406838",
+    singboxSha256: "d0a70b99f597a6c8fdda1e74f3d378f534dea04c2ca43517f25717545b33f01a",
   },
   x64: {
     arch: "x86_64",
     rustTarget: "x86_64-apple-darwin",
     singboxArch: "darwin-amd64",
-    singboxSha256: "eae86b9b033bba50b7c44ab719e4bfac0aca05efd28483390ed3aa510f32db25",
+    singboxSha256: "b279108c39f7ad7c5c949e41abf451277df2ef6b09c5561739d2df63eb53607b",
   },
 };
 

@@ -164,7 +164,7 @@ bypax/
 ### Commands
 
 ```powershell
-# Optional: fetch verified official sing-box v1.14.4 and signed WinDivert 2.2.2-A locally
+# Optional: fetch verified official sing-box v1.14.11 and signed WinDivert 2.2.2-A locally
 pwsh -NoProfile -File scripts/fetch-core.ps1
 pwsh -NoProfile -File scripts/fetch-windivert.ps1
 

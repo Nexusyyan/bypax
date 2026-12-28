@@ -46,7 +46,7 @@ env:
   SCCACHE_GHA_ENABLED: "true"
   APP_DISPLAY_NAME: 'Bypax'
   APP_BIN_NAME: 'bypax'
-  SINGBOX_VERSION: 'v1.14.4'
+  SINGBOX_VERSION: 'v1.14.11'
 
 jobs:
   prepare:
@@ -239,7 +239,7 @@ jobs:
           $coreCache = Join-Path $runtimeDir 'core'
           $wdCache = Join-Path $runtimeDir 'windivert'
 
-          # Fetch verified official unmodified sing-box v1.14.4 and signed WinDivert 2.2.2-A
+          # Fetch verified official unmodified sing-box v1.14.11 and signed WinDivert 2.2.2-A
           pwsh -NoProfile -File 'scripts/fetch-core.ps1' -OutDir $coreCache -Version $env:SINGBOX_VERSION
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
@@ -326,12 +326,12 @@ jobs:
             runner: macos-latest
             rust_target: aarch64-apple-darwin
             singbox_arch: darwin-arm64
-            singbox_sha256: 0d8c7f5ed5d587b0f1a5e9772a708ec3bfa4ac4c9329604b01d8d9c2ba406838
+            singbox_sha256: d0a70b99f597a6c8fdda1e74f3d378f534dea04c2ca43517f25717545b33f01a
           - arch: x86_64
             runner: macos-latest
             rust_target: x86_64-apple-darwin
             singbox_arch: darwin-amd64
-            singbox_sha256: eae86b9b033bba50b7c44ab719e4bfac0aca05efd28483390ed3aa510f32db25
+            singbox_sha256: b279108c39f7ad7c5c949e41abf451277df2ef6b09c5561739d2df63eb53607b
 
     steps:
       - name: Checkout repository

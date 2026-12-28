@@ -12,11 +12,11 @@ use std::process::Command;
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime};
 
-pub const PINNED_CORE_VERSION: &str = "v1.14.4";
+pub const PINNED_CORE_VERSION: &str = "v1.14.11";
 pub const PINNED_WIN_AMD64_ZIP_SHA256: &str =
-    "99185d75d314a07dbba4a130c8ad986cbeb629a07927975636b341ca61f991df";
+    "8cccfc8e6c8f1fe5c52095f62140b86c0b507a94b94010db4281b7dec7c27405";
 pub const PINNED_WIN_AMD64_EXE_SHA256: &str =
-    "8f30682ee198855440d2a7fe070d5d3653793b2d01bb8c85eea88f93bbe7c8b9";
+    "221a7ecb4e3caa723f77976ed4e085d625f54d776d1425492aeef4a90cb814d6";
 
 const SINGBOX_LATEST_API: &str = "https://api.github.com/repos/SagerNet/sing-box/releases/latest";
 const SINGBOX_ALLOWED_PREFIX: &str = "https://github.com/SagerNet/sing-box/releases/download/";
@@ -554,7 +554,7 @@ impl CoreManager {
         });
 
         // Try discovering the latest official SagerNet/sing-box release via proxy/system/direct.
-        // On Windows x64, fall back gracefully to the SHA-256-pinned v1.14.4 release if GitHub API is unreachable.
+        // On Windows x64, fall back gracefully to the SHA-256-pinned v1.14.11 release if GitHub API is unreachable.
         let (tag_name, asset_name, official_url, expected_size, pinned_zip_sha, pinned_exe_sha) =
             match self.fetch_latest_official_release(local_proxy_port).await {
                 Ok(info) => {

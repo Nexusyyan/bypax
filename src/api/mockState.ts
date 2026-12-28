@@ -1388,7 +1388,7 @@ const store: MockStore = {
   coreInfo: {
     installed: true,
     running: true,
-    version: "1.14.4",
+    version: "1.14.11",
     binaryPath: "core/sing-box.exe",
     sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
     portableMode: true,
@@ -1858,7 +1858,7 @@ function buildMockGatewayStatus(): GatewayStatusDto {
   ).length;
   return {
     coreRunning: store.coreInfo.running,
-    coreVersion: store.coreInfo.version ?? "1.14.4",
+    coreVersion: store.coreInfo.version ?? "1.14.11",
     transparentMode: router.transparentMode,
     firewallManaged: true,
     ipv6Enabled: router.ipv6Enabled,
@@ -2369,7 +2369,7 @@ function ensureInit(): void {
   store.coreInfo = {
     installed: sc !== "empty",
     running: sc !== "empty",
-    version: sc === "empty" ? null : "1.14.4",
+    version: sc === "empty" ? null : "1.14.11",
     binaryPath: isRouter
       ? "/etc/bypax/core/sing-box"
       : isMac
@@ -5005,7 +5005,7 @@ export const mockBackend = {
   downloadOfficialCore(): CoreInfo {
     ensureInit();
     store.coreInfo.installed = true;
-    store.coreInfo.version = "1.14.4";
+    store.coreInfo.version = "1.14.11";
     return { ...store.coreInfo };
   },
 
@@ -5013,10 +5013,10 @@ export const mockBackend = {
     ensureInit();
     return {
       installedVersion: store.coreInfo.version,
-      latestVersion: "1.14.4",
-      latestTag: "v1.14.4",
+      latestVersion: "1.14.11",
+      latestTag: "v1.14.11",
       updateAvailable: false,
-      assetName: "sing-box-1.14.4-windows-amd64.zip",
+      assetName: "sing-box-1.14.11-windows-amd64.zip",
       downloadUrl: "https://github.com/SagerNet/sing-box/releases",
       checkedVia: "direct",
     };

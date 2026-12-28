@@ -9,7 +9,7 @@ Bypax keeps strict license boundaries with external runtimes and drivers: it inv
 ### 1. sing-box (Out-of-Process Mere Aggregation)
 - **Project**: https://github.com/SagerNet/sing-box
 - **License**: GNU General Public License v3.0 or later (`GPL-3.0-or-later`) with `name-use-assertion`
-- **Corresponding Source**: Unmodified upstream source code for the exact release version (`v1.14.4` and newer) is publicly available at https://github.com/SagerNet/sing-box/releases.
+- **Corresponding Source**: Unmodified upstream source code for the exact release version (`v1.14.11` and newer) is publicly available at https://github.com/SagerNet/sing-box/releases.
 - **Usage**: Invoked strictly as an unmodified standalone external executable (`core/sing-box.exe` on Windows; `core/sing-box` on macOS/Linux) via out-of-process CLI execution (`sing-box check -c` / `sing-box run -c`). Bypax does **not** link `libbox` or copy proxy core source code. Portable release archives and macOS DMG bundles aggregate the unmodified official executable alongside Bypax as a separate file under GPL-3.0 Section 5 (Mere Aggregation) so first-time users in restricted networks can run immediately. Bypax is an independent third-party desktop client and is not affiliated with or endorsed by the SagerNet project.
 
 ### 2. Xray-core (Optional On-Demand Out-of-Process Outbound Sidecar)

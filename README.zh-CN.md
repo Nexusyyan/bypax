@@ -146,7 +146,7 @@ bypax-cli ctl schema
 ### 常用命令
 
 ```powershell
-# 可选：在本地拉取并校验官方 sing-box v1.14.4 与签名版 WinDivert 2.2.2-A
+# 可选：在本地拉取并校验官方 sing-box v1.14.11 与签名版 WinDivert 2.2.2-A
 pwsh -NoProfile -File scripts/fetch-core.ps1
 pwsh -NoProfile -File scripts/fetch-windivert.ps1
 
