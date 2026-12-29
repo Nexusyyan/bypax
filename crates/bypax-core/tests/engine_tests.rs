@@ -5300,3 +5300,66 @@ fn compiles_bittorrent_protocol_rule_to_direct_and_preserves_legacy_json() {
         route_rules
     );
 }
+
+#[test]
+fn custom_dns_rules_support_dns_system_and_preserve_domains_alongside_rule_set() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let rule_cache = RuleCache::new(tmp.path().to_path_buf());
+    std::fs::write(tmp.path().join("geosite-private.srs"), b"dummy").expect("write dummy srs");
+
+    let nodes = vec![NodeIR::new(
+        "n-1",
+        Protocol::Vless,
+        "AU Node",
+        "198.51.100.20",
+        443,
+        "sub",
+    )];
+    let mut settings = AppSettings {
+        main_node_id: Some("n-1".to_string()),
+        ..Default::default()
+    };
+    settings.dns_custom_rules = vec![bypax_core::model::DnsRuleItem {
+        id: "dr-corp".to_string(),
+        title: "Corp Intranet".to_string(),
+        domains: vec!["corp.internal".to_string()],
+        rule_set: Some("geosite-private".to_string()),
+        server: "dns-system".to_string(),
+        enabled: true,
+    }];
+
+    let compiled = SingBox114Compiler::compile(&CompileInput {
+        nodes: &nodes,
+        chains: &[],
+        groups: &[],
+        rules: &[],
+        app_rules: &[],
+        extra_ports: &[],
+        settings: &settings,
+        control_secret: "secret",
+        cache_db_path: None,
+        rule_cache: Some(&rule_cache),
+        platform: CompilePlatform::MacOs,
+    })
+    .expect("compile dns-system custom rule");
+
+    let dns_rules = compiled.config["dns"]["rules"]
+        .as_array()
+        .expect("dns rules array");
+    assert!(
+        dns_rules.iter().any(|r| {
+            r.get("domain_suffix") == Some(&serde_json::json!(["corp.internal"]))
+                && r.get("server") == Some(&serde_json::json!("dns-system"))
+        }),
+        "expected domain_suffix -> dns-system rule in {:?}",
+        dns_rules
+    );
+    assert!(
+        dns_rules.iter().any(|r| {
+            r.get("rule_set") == Some(&serde_json::json!(["geosite-private"]))
+                && r.get("server") == Some(&serde_json::json!("dns-system"))
+        }),
+        "expected rule_set -> dns-system rule in {:?}",
+        dns_rules
+    );
+}

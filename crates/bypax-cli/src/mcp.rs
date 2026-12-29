@@ -8,7 +8,7 @@
 
 use crate::agent::AgentClient;
 use crate::error::{AppError, AppResult, AuditSource};
-use bypax_ipc::{AppProxyRuleWire, CtlRequest, DomainOverrideWire};
+use bypax_ipc::{AppProxyRuleWire, CtlRequest, DnsConfigPatch, DomainOverrideWire};
 use rmcp::{
     handler::server::{router::tool::ToolRouter, wrapper::Parameters},
     model::{CallToolResult, Implementation, ServerCapabilities, ServerConfig},
@@ -118,9 +118,55 @@ pub struct ListNodesArgs {
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct SelectNodeArgs {
-    /// Node ID or `chain:<id>` to activate as the main exit.
+    /// Node ID, `chain:<id>`, or `group:<id>` to activate as the main exit.
     pub node_id: String,
     /// Validate target existence without changing the active node.
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+pub struct UpdateDnsConfigArgs {
+    /// Local / direct DNS server (e.g. 223.5.5.5 or https://dns.alidns.com/dns-query).
+    #[serde(default)]
+    pub dns_local_server: Option<String>,
+    /// Remote / proxy DNS server (e.g. https://1.1.1.1/dns-query).
+    #[serde(default)]
+    pub dns_remote_server: Option<String>,
+    /// Bootstrap DNS server IP for resolving DoH/DoT hostnames.
+    #[serde(default)]
+    pub dns_bootstrap_server: Option<String>,
+    /// Remote DNS outbound detour: main, direct, auto:<REGION>, group:<id>, chain:<id>, or <node_id>.
+    #[serde(default)]
+    pub dns_remote_detour: Option<String>,
+    /// DNS strategy: prefer_ipv4, ipv4_only, prefer_ipv6, or ipv6_only.
+    #[serde(default)]
+    pub dns_strategy: Option<String>,
+    /// Enable or disable FakeIP mode.
+    #[serde(default)]
+    pub dns_fake_ip: Option<bool>,
+    /// FakeIP IPv4 CIDR range.
+    #[serde(default)]
+    pub dns_fake_ip_inet4: Option<String>,
+    /// FakeIP IPv6 CIDR range.
+    #[serde(default)]
+    pub dns_fake_ip_inet6: Option<String>,
+    /// Disable DNS response cache.
+    #[serde(default)]
+    pub dns_disable_cache: Option<bool>,
+    /// Disable DNS cache TTL expiration.
+    #[serde(default)]
+    pub dns_disable_expire: Option<bool>,
+    /// Enable DNS reverse IP-to-domain mapping.
+    #[serde(default)]
+    pub dns_reverse_mapping: Option<bool>,
+    /// DNS cache capacity (64..=65536).
+    #[serde(default)]
+    pub dns_cache_capacity: Option<u32>,
+    /// EDNS Client Subnet CIDR (pass empty string "" to clear).
+    #[serde(default)]
+    pub dns_client_subnet: Option<String>,
+    /// Preview the DNS change without persisting or reloading.
     #[serde(default)]
     pub dry_run: bool,
 }
@@ -764,6 +810,48 @@ impl BypaxMcp {
                 .await,
         )
     }
+
+    /// Read current DNS upstream servers, remote DNS detour, strategy, FakeIP settings, static hosts, and custom DNS rules.
+    #[tool(annotations(read_only_hint = true, destructive_hint = false, idempotent_hint = true))]
+    async fn bypax_get_dns_config(&self) -> Result<CallToolResult, McpError> {
+        wrap(
+            self.client
+                .execute_audited(CtlRequest::GetDnsConfig, AuditSource::Mcp)
+                .await,
+        )
+    }
+
+    /// Update one or more DNS configuration fields (including remote DNS server, remote DNS detour to direct/main/group/chain/node, bootstrap DNS, strategy, or FakeIP).
+    #[tool(annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true))]
+    async fn bypax_update_dns_config(
+        &self,
+        Parameters(req): Parameters<UpdateDnsConfigArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let patch = DnsConfigPatch {
+            dns_local_server: req.dns_local_server,
+            dns_remote_server: req.dns_remote_server,
+            dns_bootstrap_server: req.dns_bootstrap_server,
+            dns_remote_detour: req.dns_remote_detour,
+            dns_strategy: req.dns_strategy,
+            dns_fake_ip: req.dns_fake_ip,
+            dns_fake_ip_inet4: req.dns_fake_ip_inet4,
+            dns_fake_ip_inet6: req.dns_fake_ip_inet6,
+            dns_disable_cache: req.dns_disable_cache,
+            dns_disable_expire: req.dns_disable_expire,
+            dns_reverse_mapping: req.dns_reverse_mapping,
+            dns_cache_capacity: req.dns_cache_capacity,
+            dns_client_subnet: req.dns_client_subnet,
+        };
+        if patch.is_empty() {
+            return wrap(Err(AppError::new(
+                "INVALID_ARGUMENT",
+                "No DNS fields specified to update",
+                "Provide at least one DNS field (for example dns_remote_detour or dns_remote_server).",
+            )));
+        }
+        self.dispatch_mut(CtlRequest::UpdateDnsConfig { patch }, req.dry_run)
+            .await
+    }
 }
 
 #[tool_handler(router = self.tool_router)]
@@ -835,7 +923,7 @@ mod tests {
         );
 
         let tools = server.tool_router.list_all();
-        assert_eq!(tools.len(), 23, "expected 20 bypax_* + 3 standard AI-First tools");
+        assert_eq!(tools.len(), 25, "expected 22 bypax_* + 3 standard AI-First tools");
         for tool in &tools {
             let ann = tool
                 .annotations

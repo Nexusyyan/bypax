@@ -116,6 +116,9 @@ fn ctl_request_audit_name(req: &CtlRequest) -> &'static str {
         CtlRequest::UpsertGroup { .. } => "upsert_group",
         CtlRequest::DeleteGroup { .. } => "delete_group",
         CtlRequest::SelectGroupMember { .. } => "select_group_member",
+        CtlRequest::ProbeGroupNow { .. } => "probe_group_now",
+        CtlRequest::GetDnsConfig => "get_dns_config",
+        CtlRequest::UpdateDnsConfig { .. } => "update_dns_config",
         CtlRequest::UpsertPort { .. } => "upsert_port",
         CtlRequest::DeletePort { .. } => "delete_port",
         _ => "ctl_request",
@@ -1190,16 +1193,37 @@ async fn dispatch_ctl_request(
         }
 
         CtlRequest::DeleteGroup { id } => {
+            let clean_id = id.trim().to_string();
+            let target_ref = format!("group:{}", clean_id);
             let removed = {
                 let store = state
                     .store
                     .lock()
                     .map_err(|_| "store lock poisoned".to_string())?;
-                store.delete_group(&id).map_err(|e| e.to_string())?
+                let was_main = store
+                    .load_settings()
+                    .ok()
+                    .and_then(|s| s.main_node_id)
+                    .as_deref()
+                    == Some(target_ref.as_str());
+                let deleted = store.delete_group(&clean_id).map_err(|e| e.to_string())?;
+                if deleted && was_main {
+                    if let Ok(mut settings) = store.load_settings() {
+                        let nodes = store.list_nodes().unwrap_or_default();
+                        let xray_ok = state.xray_manager.is_installed();
+                        settings.main_node_id = nodes
+                            .iter()
+                            .find(|n| xray_ok || !n.requires_xray_sidecar())
+                            .or_else(|| nodes.first())
+                            .map(|n| n.id.clone());
+                        let _ = store.save_settings(&settings);
+                    }
+                }
+                deleted
             };
-            state.fallback_watchdog.clear_group(&id);
+            state.fallback_watchdog.clear_group(&clean_id);
             let _ = state.reload_core_if_running_async().await?;
-            Ok((json!({ "deleted": removed, "id": id }), true))
+            Ok((json!({ "deleted": removed, "id": clean_id }), true))
         }
 
         CtlRequest::SelectGroupMember { group_id, member } => {
@@ -1231,6 +1255,90 @@ async fn dispatch_ctl_request(
                 json!({ "groupId": group_id, "outboundTag": tag, "selected": member }),
                 true,
             ))
+        }
+
+        CtlRequest::ProbeGroupNow { group_id } => {
+            if state.is_core_running() {
+                let (control_port, test_url, strip_handshake, group_opt) = {
+                    let store = state
+                        .store
+                        .lock()
+                        .map_err(|_| "store lock poisoned".to_string())?;
+                    let s = store.load_settings().map_err(|e| e.to_string())?;
+                    let g = store
+                        .list_groups()
+                        .map_err(|e| e.to_string())?
+                        .into_iter()
+                        .find(|x| x.id == group_id);
+                    (
+                        s.control_port,
+                        s.latency_test_url,
+                        s.latency_strip_handshake,
+                        g,
+                    )
+                };
+                if let (Some(group), Ok(client)) = (group_opt, state.control_client(control_port)) {
+                    let _ = state
+                        .fallback_watchdog
+                        .probe_group_now(&client, &group, &test_url, strip_handshake)
+                        .await;
+                }
+            }
+            let states = state.query_live_group_states().await;
+            Ok((
+                json!({ "controlMode": "live", "groupId": group_id, "groupStates": states }),
+                false,
+            ))
+        }
+
+        CtlRequest::GetDnsConfig => {
+            let settings = state
+                .store
+                .lock()
+                .map_err(|_| "store lock poisoned".to_string())?
+                .load_settings()
+                .map_err(|e| e.to_string())?;
+            let mut val = settings.dns_config_json();
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert("controlMode".to_string(), json!("live"));
+            }
+            Ok((val, false))
+        }
+
+        CtlRequest::UpdateDnsConfig { patch } => {
+            if patch.is_empty() {
+                return Err("No DNS fields specified to update".to_string());
+            }
+            let updated_json = {
+                let store = state
+                    .store
+                    .lock()
+                    .map_err(|_| "store lock poisoned".to_string())?;
+                let mut settings = store.load_settings().map_err(|e| e.to_string())?;
+                settings.apply_dns_updates(
+                    patch.dns_local_server.as_deref(),
+                    patch.dns_remote_server.as_deref(),
+                    patch.dns_bootstrap_server.as_deref(),
+                    patch.dns_remote_detour.as_deref(),
+                    patch.dns_strategy.as_deref(),
+                    patch.dns_fake_ip,
+                    patch.dns_fake_ip_inet4.as_deref(),
+                    patch.dns_fake_ip_inet6.as_deref(),
+                    patch.dns_disable_cache,
+                    patch.dns_disable_expire,
+                    patch.dns_reverse_mapping,
+                    patch.dns_cache_capacity,
+                    patch.dns_client_subnet.as_deref(),
+                )?;
+                store.save_settings(&settings).map_err(|e| e.to_string())?;
+                let mut val = settings.dns_config_json();
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert("controlMode".to_string(), json!("live"));
+                }
+                val
+            };
+            let _ = state.reload_core_if_running_async().await?;
+            Ok((updated_json, true))
         }
 
         CtlRequest::ListPorts => {

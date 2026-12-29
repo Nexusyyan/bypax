@@ -246,10 +246,10 @@ fn stdio_mcp_e2e_offline_all_23_tools_and_zero_stdout_pollution() {
     assert!(ping["result"].is_object());
     frames.push(ping);
 
-    // 3. tools/list -> all 23 tools with annotations
+    // 3. tools/list -> all 25 tools with annotations
     let list = sess.request(3, "tools/list", json!({}));
     let tools = list["result"]["tools"].as_array().expect("tools array");
-    assert_eq!(tools.len(), 23, "expected 23 MCP tools");
+    assert_eq!(tools.len(), 25, "expected 25 MCP tools");
     let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
     for expected in [
         "doctor",
@@ -275,6 +275,8 @@ fn stdio_mcp_e2e_offline_all_23_tools_and_zero_stdout_pollution() {
         "bypax_app_delete_rule",
         "bypax_app_test_rule",
         "bypax_list_processes",
+        "bypax_get_dns_config",
+        "bypax_update_dns_config",
     ] {
         assert!(names.contains(&expected), "missing tool {expected}");
     }
@@ -412,12 +414,31 @@ fn stdio_mcp_e2e_offline_all_23_tools_and_zero_stdout_pollution() {
         ("bypax_list_connections", json!({})),
         ("bypax_list_processes", json!({ "filter": "bypax" })),
         ("bypax_get_logs", json!({ "limit": 20 })),
+        ("bypax_get_dns_config", json!({})),
     ] {
         let r = sess.call_tool(next_id(), tool, args);
         assert_ne!(r["result"]["isError"], true, "{tool} failed: {r}");
         assert_eq!(tool_envelope(&r)["ok"], true);
         frames.push(r);
     }
+
+    // DNS update dry_run and apply
+    let r_dns_dry = sess.call_tool(
+        next_id(),
+        "bypax_update_dns_config",
+        json!({ "dns_remote_detour": "direct", "dry_run": true }),
+    );
+    assert_eq!(tool_envelope(&r_dns_dry)["data"]["dry_run"], true);
+    frames.push(r_dns_dry);
+
+    let r_dns_apply = sess.call_tool(
+        next_id(),
+        "bypax_update_dns_config",
+        json!({ "dns_remote_detour": "direct" }),
+    );
+    assert_ne!(r_dns_apply["result"]["isError"], true, "dns update failed: {r_dns_apply}");
+    assert_eq!(tool_envelope(&r_dns_apply)["data"]["dnsRemoteDetour"], "direct");
+    frames.push(r_dns_apply);
 
     // dry_run on latency test and subscription refresh
     let r_lat_dry = sess.call_tool(
@@ -640,7 +661,7 @@ fn cli_ctl_json_schema_and_offline_commands_emit_standard_envelope() {
     assert!(out_schema.status.success());
     let schema: Value = serde_json::from_slice(&out_schema.stdout).expect("valid schema json");
     assert_eq!(schema["mcpServerName"], "bypax-mcp");
-    assert_eq!(schema["mcpTools"].as_array().unwrap().len(), 23);
+    assert_eq!(schema["mcpTools"].as_array().unwrap().len(), 25);
 
     let out_rules = Command::new(bin)
         .args([

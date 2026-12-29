@@ -1,6 +1,6 @@
 ---
 name: bypax-agent
-description: Operate and automate Bypax cross-platform proxy routing, per-application capture rules, node selection, latency tests, live traffic monitoring, and diagnostics via the built-in official rmcp 3.x 23-tool Stdio MCP Server (`bypax-cli mcp`) or structured JSON CLI (`bypax-cli --json`).
+description: Operate and automate Bypax cross-platform proxy routing, per-application capture rules, node/policy-group selection, DNS configuration, latency tests, live traffic monitoring, and diagnostics via the built-in official rmcp 3.x 25-tool Stdio MCP Server (`bypax-cli mcp`) or structured JSON CLI (`bypax-cli --json`).
 ---
 
 # Bypax Agent Automation Skill
@@ -11,7 +11,7 @@ Use this skill when the user asks you to inspect or control Bypax, switch proxy 
 
 ### Stdio MCP Server (Preferred)
 
-Register `bypax-cli` as a local Stdio MCP server powered by official `rmcp` 3.x (`serverInfo.name: "bypax-mcp"`, 23 tools with annotations, `instructions`, `dry_run` preview, and `confirm: true` destructive gating). Daily JSONL logs go to `<profile>/logs/app.jsonl.YYYY-MM-DD` and human WARN+ logs go strictly to `stderr` so `stdout` carries only valid JSON-RPC frames.
+Register `bypax-cli` as a local Stdio MCP server powered by official `rmcp` 3.x (`serverInfo.name: "bypax-mcp"`, 25 tools with annotations, `instructions`, `dry_run` preview, and `confirm: true` destructive gating). Daily JSONL logs go to `<profile>/logs/app.jsonl.YYYY-MM-DD` and human WARN+ logs go strictly to `stderr` so `stdout` carries only valid JSON-RPC frames.
 
 Print a ready-to-paste client snippet with:
 
@@ -71,6 +71,10 @@ bypax-cli ctl --json mode rule
 bypax-cli ctl --json node list
 bypax-cli ctl --json node select <node_id>
 bypax-cli ctl --json node test --kind real
+bypax-cli ctl --json group probe <group_id>
+bypax-cli ctl --json dns get
+bypax-cli ctl --json dns set --detour direct --remote-dns https://1.1.1.1/dns-query --dry-run
+bypax-cli ctl --json sub refresh [--id <subscription_id>]
 bypax-cli ctl --json app list-rules
 bypax-cli ctl --json app delete-rule <id_or_name> --confirm
 bypax-cli ctl --json app test --process Cursor.exe --host api.openai.com --port 443
@@ -87,7 +91,7 @@ bypax-cli service cleanup
 - **Live Mode (GUI open)**: `bypax-cli` connects to the non-elevated Bypax GUI over Plane 2 Control IPC (`\\.\pipe\bypax-ctl-v1` on Windows, `<runtime_dir>/bypax-ctl.sock` with mode `0600` on macOS/Linux). Node switches are 0ms hot-switches, and every mutation emits `bypax-state-sync` so the desktop UI refreshes immediately. Enabling System Proxy requires at least one configured node (otherwise returns `NO_NODES_CONFIGURED`).
 - **Offline Fallback (GUI closed)**: If Plane 2 is unavailable, `bypax-cli` automatically falls back to SQLite WAL (`bypax.db` with `busy_timeout = 5000`) for persistent settings, nodes, and rules. **No-GUI, No-Active-Proxy boundary**: offline mode can inspect state, edit nodes/rules, and run stop/disable/cleanup operations, but enabling active core, OS system proxy, App Proxy, or TUN returns `GUI_NOT_RUNNING` until Bypax GUI is open.
 
-## 3. Complete 23-Tool MCP Catalog
+## 3. Complete 25-Tool MCP Catalog
 
 ### Standard AI-First Diagnostics (3 tools)
 
@@ -107,7 +111,7 @@ bypax-cli service cleanup
 | `bypax_toggle_system_proxy` | Enables or disables the OS system proxy via NetGuard (`enabled: boolean`); auto-starts core if stopped. |
 | `bypax_toggle_tun` | Enables or disables Global TUN capture (`enabled: boolean`); mutually exclusive with App Proxy and automatically disarms redundant System Proxy to avoid double-proxy confusion. |
 | `bypax_list_nodes` | Lists proxy nodes (including `exitIp` and XHTTP/ECH transport metadata) with optional `group`, `region`, and `query` filters. |
-| `bypax_select_node` | Selects the active main exit node or `chain:<id>` (`node_id`), hot-switching in 0ms when live (returns `XRAY_NOT_INSTALLED` if an Xray target is selected while running without the optional Xray plugin). |
+| `bypax_select_node` | Selects the active main exit node, `chain:<id>`, or `group:<id>` (`node_id`), hot-switching in 0ms when live (returns `XRAY_NOT_INSTALLED` if an Xray target is selected while running without the optional Xray plugin). |
 | `bypax_test_latency` | Runs batch real-delay latency tests (`kind: "real"`, optional `node_ids`) across native nodes, Xray nodes, and mixed detours, plus integrated post-RTT Exit IP detection when enabled in Settings; failed/timed-out probes persist `-1ms`. |
 | `bypax_refresh_subscriptions` | Refreshes one subscription (`subscription_id`) or all subscriptions and reloads if running. |
 
@@ -131,6 +135,13 @@ bypax-cli service cleanup
 | `bypax_app_delete_rule` | Permanently deletes a per-application rule by `id` or exact `name`. Requires `confirm: true` unless `dry_run: true`. |
 | `bypax_app_test_rule` | Runs the 3-step dry-run trace (L4 process/tree match -> L7 SNI/Host override -> final exit target). |
 | `bypax_list_processes` | Lists running OS processes with PID, PPID, executable path, and currently matched app rule (`filter`). |
+
+### DNS Configuration (2 tools)
+
+| Tool | Purpose |
+| :--- | :--- |
+| `bypax_get_dns_config` | Reads current local/remote/bootstrap DNS servers, remote DNS outbound detour, IP strategy, FakeIP settings, static hosts, and custom DNS rules. |
+| `bypax_update_dns_config` | Updates one or more DNS configuration fields (including `dns_remote_detour` to `direct`, `main`, `group:<id>`, `chain:<id>`, or a node ID, plus `dns_remote_server`, `dns_local_server`, `dns_bootstrap_server`, `dns_strategy`, or `dns_fake_ip`), with `dry_run` preview support. |
 
 ## 4. Per-App Rule Recipes
 

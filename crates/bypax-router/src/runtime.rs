@@ -2043,6 +2043,46 @@ impl RouterRuntime {
                 self.emit_state_sync();
                 Ok(serde_json::to_value(sub)?)
             }
+            "get_dns_config" => {
+                let settings = self
+                    .store
+                    .lock()
+                    .map_err(|_| anyhow!("store lock poisoned"))?
+                    .load_settings()?;
+                Ok(settings.dns_config_json())
+            }
+            "update_dns_config" => {
+                let patch: bypax_ipc::DnsConfigPatch = serde_json::from_value(params.clone())?;
+                let updated_json = {
+                    let store = self
+                        .store
+                        .lock()
+                        .map_err(|_| anyhow!("store lock poisoned"))?;
+                    let mut settings = store.load_settings()?;
+                    settings
+                        .apply_dns_updates(
+                            patch.dns_local_server.as_deref(),
+                            patch.dns_remote_server.as_deref(),
+                            patch.dns_bootstrap_server.as_deref(),
+                            patch.dns_remote_detour.as_deref(),
+                            patch.dns_strategy.as_deref(),
+                            patch.dns_fake_ip,
+                            patch.dns_fake_ip_inet4.as_deref(),
+                            patch.dns_fake_ip_inet6.as_deref(),
+                            patch.dns_disable_cache,
+                            patch.dns_disable_expire,
+                            patch.dns_reverse_mapping,
+                            patch.dns_cache_capacity,
+                            patch.dns_client_subnet.as_deref(),
+                        )
+                        .map_err(|e| anyhow!(e))?;
+                    store.save_settings(&settings)?;
+                    settings.dns_config_json()
+                };
+                let _ = self.reload_if_running().await;
+                self.emit_state_sync();
+                Ok(updated_json)
+            }
             "refresh_subscription" => {
                 let id = params["id"].as_str().ok_or_else(|| anyhow!("missing id"))?;
                 let mut sub = {
@@ -2053,24 +2093,90 @@ impl RouterRuntime {
                     store
                         .list_subscriptions()?
                         .into_iter()
-                        .find(|s| s.id == id)
+                        .find(|s| s.id == id || s.name.eq_ignore_ascii_case(id))
                         .ok_or_else(|| anyhow!("subscription not found: {}", id))?
                 };
                 let body = fetch_subscription_text(&sub.url, sub.user_agent.as_deref()).await?;
-                let summary = parse_payload(&body, &sub.name)?;
-                sub.node_count = summary.nodes.len();
-                sub.last_updated = Some(chrono::Utc::now().to_rfc3339());
-                {
+                let (next_sub, _) = {
                     let mut store = self
                         .store
                         .lock()
                         .map_err(|_| anyhow!("store lock poisoned"))?;
-                    store.replace_group_nodes(&sub.name, &summary.nodes)?;
-                    store.upsert_subscription(&sub)?;
-                }
+                    store.apply_subscription_payload(&sub, &body)?
+                };
+                sub = next_sub;
                 let _ = self.reload_if_running().await;
                 self.emit_state_sync();
                 Ok(serde_json::to_value(sub)?)
+            }
+            "refresh_subscriptions" => {
+                let requested = params
+                    .get("subscriptionId")
+                    .or_else(|| params.get("id"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let subs = {
+                    let store = self
+                        .store
+                        .lock()
+                        .map_err(|_| anyhow!("store lock poisoned"))?;
+                    store.list_subscriptions()?
+                };
+                let targets: Vec<_> = match requested {
+                    Some(ref needle) => {
+                        let by_id: Vec<_> =
+                            subs.iter().filter(|s| s.id == *needle).cloned().collect();
+                        if !by_id.is_empty() {
+                            by_id
+                        } else {
+                            let by_name: Vec<_> = subs
+                                .into_iter()
+                                .filter(|s| s.name.eq_ignore_ascii_case(needle))
+                                .collect();
+                            if by_name.is_empty() {
+                                return Err(anyhow!("subscription not found: {}", needle));
+                            }
+                            by_name
+                        }
+                    }
+                    None => subs,
+                };
+                let mut refreshed = Vec::new();
+                let mut errors = Vec::new();
+                for sub in targets {
+                    match fetch_subscription_text(&sub.url, sub.user_agent.as_deref()).await {
+                        Ok(body) => {
+                            let apply_res = self
+                                .store
+                                .lock()
+                                .map_err(|_| anyhow!("store lock poisoned"))
+                                .and_then(|mut store| {
+                                    store.apply_subscription_payload(&sub, &body)
+                                });
+                            match apply_res {
+                                Ok((next, _)) => refreshed.push(json!({
+                                    "id": next.id,
+                                    "name": next.name,
+                                    "nodeCount": next.node_count,
+                                    "via": "direct"
+                                })),
+                                Err(e) => errors.push(format!("{}: {}", sub.name, e)),
+                            }
+                        }
+                        Err(e) => errors.push(format!("{}: {}", sub.name, e)),
+                    }
+                }
+                if !refreshed.is_empty() {
+                    let _ = self.reload_if_running().await;
+                    self.emit_state_sync();
+                }
+                Ok(json!({
+                    "controlMode": "router",
+                    "refreshed": refreshed,
+                    "errors": errors,
+                }))
             }
             "preview_subscription_refresh" => {
                 let id = params["id"].as_str().ok_or_else(|| anyhow!("missing id"))?;
@@ -2511,6 +2617,22 @@ impl CtlHandler for RouterRuntime {
                     self.execute_rpc(
                         "select_group_member",
                         json!({ "groupId": group_id, "member": member }),
+                    )
+                    .await
+                }
+                CtlRequest::ProbeGroupNow { group_id } => {
+                    self.execute_rpc("probe_group_now", json!({ "groupId": group_id }))
+                        .await
+                }
+                CtlRequest::GetDnsConfig => self.execute_rpc("get_dns_config", json!({})).await,
+                CtlRequest::UpdateDnsConfig { patch } => match serde_json::to_value(patch) {
+                    Ok(v) => self.execute_rpc("update_dns_config", v).await,
+                    Err(e) => Err(e.into()),
+                },
+                CtlRequest::RefreshSubscriptions { subscription_id } => {
+                    self.execute_rpc(
+                        "refresh_subscriptions",
+                        json!({ "subscriptionId": subscription_id }),
                     )
                     .await
                 }

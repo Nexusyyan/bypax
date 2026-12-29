@@ -1969,9 +1969,27 @@ impl SingBox114Compiler {
             }));
         }
 
+        let apply_custom_dns_target = |r_obj: &mut Map<String, Value>, server: &str| {
+            match server {
+                "reject" => {
+                    r_obj.insert("action".to_string(), json!("reject"));
+                }
+                "dns-fakeip" if input.settings.dns_fake_ip => {
+                    r_obj.insert("server".to_string(), json!("dns-fakeip"));
+                }
+                "dns-system" => {
+                    r_obj.insert("server".to_string(), json!("dns-system"));
+                }
+                "dns-local" => {
+                    r_obj.insert("server".to_string(), json!("dns-local"));
+                }
+                _ => {
+                    r_obj.insert("server".to_string(), json!("dns-remote"));
+                }
+            }
+        };
+
         for custom in input.settings.dns_custom_rules.iter().filter(|r| r.enabled) {
-            let mut r_obj = Map::new();
-            let mut matched = false;
             if let Some(ref srs_tag) = custom.rule_set {
                 let tag_clean = srs_tag.trim();
                 if !tag_clean.is_empty() {
@@ -1985,8 +2003,10 @@ impl SingBox114Compiler {
                                     "path": local_path.to_string_lossy(),
                                 }));
                             }
+                            let mut r_obj = Map::new();
                             r_obj.insert("rule_set".to_string(), json!([tag_clean]));
-                            matched = true;
+                            apply_custom_dns_target(&mut r_obj, custom.server.as_str());
+                            dns_rules.push(Value::Object(r_obj));
                         }
                     }
                 }
@@ -1997,28 +2017,12 @@ impl SingBox114Compiler {
                 .map(|d| d.trim().trim_start_matches('.').to_ascii_lowercase())
                 .filter(|d| !d.is_empty())
                 .collect();
-            if !doms.is_empty() && !matched {
+            if !doms.is_empty() {
+                let mut r_obj = Map::new();
                 r_obj.insert("domain_suffix".to_string(), json!(doms));
-                matched = true;
+                apply_custom_dns_target(&mut r_obj, custom.server.as_str());
+                dns_rules.push(Value::Object(r_obj));
             }
-            if !matched {
-                continue;
-            }
-            match custom.server.as_str() {
-                "reject" => {
-                    r_obj.insert("action".to_string(), json!("reject"));
-                }
-                "dns-fakeip" if input.settings.dns_fake_ip => {
-                    r_obj.insert("server".to_string(), json!("dns-fakeip"));
-                }
-                "dns-local" => {
-                    r_obj.insert("server".to_string(), json!("dns-local"));
-                }
-                _ => {
-                    r_obj.insert("server".to_string(), json!("dns-remote"));
-                }
-            }
-            dns_rules.push(Value::Object(r_obj));
         }
 
         dns_rules.push(json!({

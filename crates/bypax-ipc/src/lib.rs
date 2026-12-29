@@ -31,7 +31,7 @@ pub const WINDOWS_PIPE_SDDL: &str = "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)";
 /// and triggers NetGuard rollback.
 pub const HEARTBEAT_TIMEOUT_SECS: u64 = 15;
 
-pub use ctl_proto::{CtlEnvelope, CtlRequest, CtlResponse};
+pub use ctl_proto::{CtlEnvelope, CtlRequest, CtlResponse, DnsConfigPatch};
 pub use service_proto::{
     AppProxyLocalConnectionDto, AppProxyLocalStatsDto, AppProxyRuleWire, AppProxyStartConfig,
     AppProxyStatusDto, AppProxyTargetBinding, CoreStatusDto, DomainOverrideWire, DriverProbeDto,

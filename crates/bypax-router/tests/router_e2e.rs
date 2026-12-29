@@ -338,6 +338,38 @@ async fn router_http_rpc_auth_groups_ports_and_subscription_export_e2e() -> anyh
         .await?;
     assert_eq!(sse_replay.status(), reqwest::StatusCode::UNAUTHORIZED);
 
+    // 11. Verify DNS config RPC and refresh_subscriptions RPC work over Router HTTP API.
+    let dns_get: Value = http
+        .post(format!("{}/api/rpc/get_dns_config", base))
+        .header("Authorization", &auth_header)
+        .json(&json!({}))
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert!(dns_get["dnsRemoteServer"].is_string());
+
+    let dns_update: Value = http
+        .post(format!("{}/api/rpc/update_dns_config", base))
+        .header("Authorization", &auth_header)
+        .json(&json!({ "dnsRemoteDetour": "direct" }))
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(dns_update["dnsRemoteDetour"], "direct");
+
+    let sub_refresh: Value = http
+        .post(format!("{}/api/rpc/refresh_subscriptions", base))
+        .header("Authorization", &auth_header)
+        .json(&json!({}))
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(sub_refresh["controlMode"], "router");
+    assert!(sub_refresh["refreshed"].is_array());
+
     srv.abort();
     Ok(())
 }

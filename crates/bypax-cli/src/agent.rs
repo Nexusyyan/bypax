@@ -205,6 +205,12 @@ impl AgentClient {
                         .map_err(AppError::from_anyhow)?
                         .iter()
                         .any(|c| c.id == cid)
+                } else if let Some(gid) = trimmed.strip_prefix("group:") {
+                    store
+                        .list_groups()
+                        .map_err(AppError::from_anyhow)?
+                        .iter()
+                        .any(|g| g.id == gid)
                 } else {
                     store
                         .list_nodes()
@@ -215,8 +221,8 @@ impl AgentClient {
                 if !exists {
                     return Err(AppError::new(
                         "NOT_FOUND",
-                        format!("Node or chain '{trimmed}' not found"),
-                        "Call bypax_list_nodes to list configured node IDs.",
+                        format!("Node, chain, or group '{trimmed}' not found"),
+                        "Call bypax_list_nodes or list configured groups/chains to find a valid target ID.",
                     ));
                 }
                 Ok(json!({
@@ -285,6 +291,49 @@ impl AgentClient {
                     "dry_run": true,
                     "action": "app_delete_rule",
                     "wouldDelete": { "id": matched.id, "name": matched.name }
+                }))
+            }
+            CtlRequest::UpdateDnsConfig { patch } => {
+                if patch.is_empty() {
+                    return Err(AppError::new(
+                        "INVALID_ARGUMENT",
+                        "No DNS fields specified to update",
+                        "Specify at least one DNS field such as --detour, --remote-dns, --local-dns, --bootstrap-dns, or --fake-ip.",
+                    ));
+                }
+                let mut preview_settings = self
+                    .open_store()
+                    .map_err(AppError::from_anyhow)?
+                    .load_settings()
+                    .map_err(AppError::from_anyhow)?;
+                preview_settings
+                    .apply_dns_updates(
+                        patch.dns_local_server.as_deref(),
+                        patch.dns_remote_server.as_deref(),
+                        patch.dns_bootstrap_server.as_deref(),
+                        patch.dns_remote_detour.as_deref(),
+                        patch.dns_strategy.as_deref(),
+                        patch.dns_fake_ip,
+                        patch.dns_fake_ip_inet4.as_deref(),
+                        patch.dns_fake_ip_inet6.as_deref(),
+                        patch.dns_disable_cache,
+                        patch.dns_disable_expire,
+                        patch.dns_reverse_mapping,
+                        patch.dns_cache_capacity,
+                        patch.dns_client_subnet.as_deref(),
+                    )
+                    .map_err(|msg| {
+                        AppError::new(
+                            "INVALID_ARGUMENT",
+                            msg,
+                            "Check the DNS field format and allowed values.",
+                        )
+                    })?;
+                Ok(json!({
+                    "dry_run": true,
+                    "action": "update_dns_config",
+                    "wouldApply": patch,
+                    "resultingDns": preview_settings.dns_config_json()
                 }))
             }
             _ => Ok(json!({
@@ -463,6 +512,18 @@ impl AgentClient {
                 "select_group_member",
                 json!({ "groupId": group_id, "member": member }),
             ),
+            CtlRequest::ProbeGroupNow { group_id } => (
+                "probe_group_now",
+                json!({ "groupId": group_id }),
+            ),
+            CtlRequest::GetDnsConfig => ("get_dns_config", json!({})),
+            CtlRequest::UpdateDnsConfig { patch } => {
+                ("update_dns_config", serde_json::to_value(patch)?)
+            }
+            CtlRequest::RefreshSubscriptions { subscription_id } => (
+                "refresh_subscriptions",
+                json!({ "subscriptionId": subscription_id }),
+            ),
             CtlRequest::UpsertPort { port } => ("save_inbound_port", json!({ "port": port })),
             CtlRequest::DeletePort { id } => ("delete_inbound_port", json!({ "id": id })),
             CtlRequest::ExportSubscriptionUrl { host, format } => (
@@ -590,6 +651,45 @@ impl AgentClient {
                 let removed = self.open_store()?.delete_group(&id)?;
                 Ok(json!({ "controlMode": "offline", "deleted": removed, "id": id }))
             }
+            CtlRequest::GetDnsConfig => {
+                let settings = self.open_store()?.load_settings()?;
+                let mut val = settings.dns_config_json();
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert("controlMode".to_string(), json!("offline"));
+                }
+                Ok(val)
+            }
+            CtlRequest::UpdateDnsConfig { patch } => {
+                if patch.is_empty() {
+                    bail!("No DNS fields specified to update");
+                }
+                let store = self.open_store()?;
+                let mut settings = store.load_settings()?;
+                settings
+                    .apply_dns_updates(
+                        patch.dns_local_server.as_deref(),
+                        patch.dns_remote_server.as_deref(),
+                        patch.dns_bootstrap_server.as_deref(),
+                        patch.dns_remote_detour.as_deref(),
+                        patch.dns_strategy.as_deref(),
+                        patch.dns_fake_ip,
+                        patch.dns_fake_ip_inet4.as_deref(),
+                        patch.dns_fake_ip_inet6.as_deref(),
+                        patch.dns_disable_cache,
+                        patch.dns_disable_expire,
+                        patch.dns_reverse_mapping,
+                        patch.dns_cache_capacity,
+                        patch.dns_client_subnet.as_deref(),
+                    )
+                    .map_err(|e| anyhow!(e))?;
+                store.save_settings(&settings)?;
+                let mut val = settings.dns_config_json();
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert("controlMode".to_string(), json!("offline"));
+                    obj.insert("persisted".to_string(), json!(true));
+                }
+                Ok(val)
+            }
             CtlRequest::ListPorts => {
                 let ports = self.open_store()?.list_inbound_ports()?;
                 Ok(json!({ "controlMode": "offline", "ports": ports }))
@@ -604,6 +704,7 @@ impl AgentClient {
                 Ok(json!({ "controlMode": "offline", "deleted": removed, "id": id }))
             }
             CtlRequest::SelectGroupMember { .. }
+            | CtlRequest::ProbeGroupNow { .. }
             | CtlRequest::GatewayStatus
             | CtlRequest::ReloadGateway
             | CtlRequest::SyncGeo
@@ -892,6 +993,13 @@ impl AgentClient {
                 .iter()
                 .find(|c| c.id == cid)
                 .ok_or_else(|| anyhow!("Proxy chain '{}' not found", cid))?;
+            matched.name.clone()
+        } else if let Some(gid) = node_id.strip_prefix("group:") {
+            let groups = store.list_groups()?;
+            let matched = groups
+                .iter()
+                .find(|g| g.id == gid)
+                .ok_or_else(|| anyhow!("Outbound group '{}' not found", gid))?;
             matched.name.clone()
         } else {
             let nodes = store.list_nodes()?;
@@ -1511,6 +1619,7 @@ fn mutation_audit_meta(req: &CtlRequest) -> Option<(&'static str, String)> {
         CtlRequest::SelectGroupMember { group_id, member } => {
             Some(("select_group_member", format!("{group_id}:{member}")))
         }
+        CtlRequest::UpdateDnsConfig { .. } => Some(("update_dns_config", "dns".to_string())),
         CtlRequest::UpsertPort { port } => Some((
             "upsert_port",
             port.get("id")
@@ -1576,6 +1685,9 @@ pub fn capability_schema() -> Value {
             "ctl --json node select <node_id> [--dry-run]",
             "ctl --json node test [--kind real] [--node-id <id>...]",
             "ctl --json sub refresh [--id <subscription_id>] [--dry-run]",
+            "ctl --json dns get",
+            "ctl --json dns set [--local-dns <srv>] [--remote-dns <srv>] [--bootstrap-dns <srv>] [--detour <target>] [--strategy <mode>] [--fake-ip on|off] [--dry-run]",
+            "ctl --json group probe <group_id>",
             "ctl --json route list",
             "ctl --json route test --target <host_or_url> [--process <name>]",
             "ctl --json connections [--source <kind>] [--query <text>]",
@@ -1614,7 +1726,9 @@ pub fn capability_schema() -> Value {
             "bypax_app_upsert_rule",
             "bypax_app_delete_rule",
             "bypax_app_test_rule",
-            "bypax_list_processes"
+            "bypax_list_processes",
+            "bypax_get_dns_config",
+            "bypax_update_dns_config"
         ]
     })
 }

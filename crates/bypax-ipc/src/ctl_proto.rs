@@ -16,7 +16,58 @@ pub struct CtlEnvelope {
     pub request: CtlRequest,
 }
 
-/// Full typed control surface covering all 20 CLI / Stdio MCP operations.
+/// Partial DNS configuration update applied via CLI, MCP, Plane 2 IPC, or Router RPC.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DnsConfigPatch {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dns_local_server: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dns_remote_server: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dns_bootstrap_server: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dns_remote_detour: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dns_strategy: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dns_fake_ip: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dns_fake_ip_inet4: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dns_fake_ip_inet6: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dns_disable_cache: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dns_disable_expire: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dns_reverse_mapping: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dns_cache_capacity: Option<u32>,
+    /// `Some("")` clears client subnet; `Some("cidr")` sets it; `None` keeps existing value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dns_client_subnet: Option<String>,
+}
+
+impl DnsConfigPatch {
+    pub fn is_empty(&self) -> bool {
+        self.dns_local_server.is_none()
+            && self.dns_remote_server.is_none()
+            && self.dns_bootstrap_server.is_none()
+            && self.dns_remote_detour.is_none()
+            && self.dns_strategy.is_none()
+            && self.dns_fake_ip.is_none()
+            && self.dns_fake_ip_inet4.is_none()
+            && self.dns_fake_ip_inet6.is_none()
+            && self.dns_disable_cache.is_none()
+            && self.dns_disable_expire.is_none()
+            && self.dns_reverse_mapping.is_none()
+            && self.dns_cache_capacity.is_none()
+            && self.dns_client_subnet.is_none()
+    }
+}
+
+/// Full typed control surface covering all CLI / Stdio MCP operations.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "method", content = "params", rename_all = "snake_case")]
 pub enum CtlRequest {
@@ -129,6 +180,13 @@ pub enum CtlRequest {
     SelectGroupMember {
         group_id: String,
         member: String,
+    },
+    ProbeGroupNow {
+        group_id: String,
+    },
+    GetDnsConfig,
+    UpdateDnsConfig {
+        patch: DnsConfigPatch,
     },
     ListPorts,
     UpsertPort {

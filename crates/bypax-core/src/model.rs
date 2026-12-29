@@ -1389,6 +1389,133 @@ pub struct AppSettings {
 }
 
 impl AppSettings {
+    /// Returns a structured JSON view of all user-configurable DNS settings.
+    pub fn dns_config_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "dnsLocalServer": self.dns_local_server,
+            "dnsRemoteServer": self.dns_remote_server,
+            "dnsBootstrapServer": self.dns_bootstrap_server,
+            "dnsRemoteDetour": self.dns_remote_detour,
+            "dnsStrategy": self.dns_strategy,
+            "dnsFakeIp": self.dns_fake_ip,
+            "dnsFakeIpInet4": self.dns_fake_ip_inet4,
+            "dnsFakeIpInet6": self.dns_fake_ip_inet6,
+            "dnsDisableCache": self.dns_disable_cache,
+            "dnsDisableExpire": self.dns_disable_expire,
+            "dnsReverseMapping": self.dns_reverse_mapping,
+            "dnsCacheCapacity": self.dns_cache_capacity,
+            "dnsClientSubnet": self.dns_client_subnet,
+            "dnsCustomRules": self.dns_custom_rules,
+            "dnsHosts": self.dns_hosts,
+        })
+    }
+
+    /// Validates and applies partial DNS updates in place.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_dns_updates(
+        &mut self,
+        dns_local_server: Option<&str>,
+        dns_remote_server: Option<&str>,
+        dns_bootstrap_server: Option<&str>,
+        dns_remote_detour: Option<&str>,
+        dns_strategy: Option<&str>,
+        dns_fake_ip: Option<bool>,
+        dns_fake_ip_inet4: Option<&str>,
+        dns_fake_ip_inet6: Option<&str>,
+        dns_disable_cache: Option<bool>,
+        dns_disable_expire: Option<bool>,
+        dns_reverse_mapping: Option<bool>,
+        dns_cache_capacity: Option<u32>,
+        dns_client_subnet: Option<&str>,
+    ) -> Result<(), String> {
+        if let Some(v) = dns_local_server {
+            let trimmed = v.trim();
+            if trimmed.is_empty() {
+                return Err("dnsLocalServer cannot be empty".to_string());
+            }
+            self.dns_local_server = trimmed.to_string();
+        }
+        if let Some(v) = dns_remote_server {
+            let trimmed = v.trim();
+            if trimmed.is_empty() {
+                return Err("dnsRemoteServer cannot be empty".to_string());
+            }
+            self.dns_remote_server = trimmed.to_string();
+        }
+        if let Some(v) = dns_bootstrap_server {
+            let trimmed = v.trim();
+            if trimmed.is_empty() {
+                return Err("dnsBootstrapServer cannot be empty".to_string());
+            }
+            self.dns_bootstrap_server = trimmed.to_string();
+        }
+        if let Some(v) = dns_remote_detour {
+            let trimmed = v.trim();
+            if trimmed.is_empty() {
+                return Err("dnsRemoteDetour cannot be empty".to_string());
+            }
+            self.dns_remote_detour = trimmed.to_string();
+        }
+        if let Some(v) = dns_strategy {
+            let trimmed = v.trim();
+            match trimmed {
+                "prefer_ipv4" | "ipv4_only" | "prefer_ipv6" | "ipv6_only" => {
+                    self.dns_strategy = trimmed.to_string();
+                }
+                _ => {
+                    return Err(format!(
+                        "Invalid dnsStrategy '{}': expected prefer_ipv4, ipv4_only, prefer_ipv6, or ipv6_only",
+                        trimmed
+                    ));
+                }
+            }
+        }
+        if let Some(v) = dns_fake_ip {
+            self.dns_fake_ip = v;
+        }
+        if let Some(v) = dns_fake_ip_inet4 {
+            let trimmed = v.trim();
+            if trimmed.is_empty() {
+                return Err("dnsFakeIpInet4 cannot be empty".to_string());
+            }
+            self.dns_fake_ip_inet4 = trimmed.to_string();
+        }
+        if let Some(v) = dns_fake_ip_inet6 {
+            let trimmed = v.trim();
+            if trimmed.is_empty() {
+                return Err("dnsFakeIpInet6 cannot be empty".to_string());
+            }
+            self.dns_fake_ip_inet6 = trimmed.to_string();
+        }
+        if let Some(v) = dns_disable_cache {
+            self.dns_disable_cache = v;
+        }
+        if let Some(v) = dns_disable_expire {
+            self.dns_disable_expire = v;
+        }
+        if let Some(v) = dns_reverse_mapping {
+            self.dns_reverse_mapping = v;
+        }
+        if let Some(cap) = dns_cache_capacity {
+            if !(64..=65536).contains(&cap) {
+                return Err(format!(
+                    "Invalid dnsCacheCapacity {}: expected 64..=65536",
+                    cap
+                ));
+            }
+            self.dns_cache_capacity = cap;
+        }
+        if let Some(v) = dns_client_subnet {
+            let trimmed = v.trim();
+            self.dns_client_subnet = if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            };
+        }
+        Ok(())
+    }
+
     /// Returns `true` if changing from `self` to `other` alters any field consumed by
     /// `SingBox114Compiler::compile`. Pure UI/host/WinDivert preferences (theme, locale,
     /// tray, autostart, update check, handshake strip, system proxy, etc.) return `false`

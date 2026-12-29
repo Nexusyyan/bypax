@@ -2852,7 +2852,22 @@ impl Store {
         if let Some(chain_id) = target_id.strip_prefix("chain:") {
             return self.update_chain_speed_test(chain_id, info);
         }
-        if target_id == "direct" || target_id == "active" || target_id.starts_with("group:") {
+        if let Some(group_id) = target_id.strip_prefix("group:") {
+            let resolved = self
+                .list_groups()?
+                .into_iter()
+                .find(|g| g.id == group_id)
+                .and_then(|g| g.default_member.or_else(|| g.members.into_iter().next()));
+            if let Some(member) = resolved {
+                if let Some(cid) = member.strip_prefix("chain:") {
+                    return self.update_chain_speed_test(cid, info);
+                }
+                let clean = member.strip_prefix("node:").unwrap_or(&member);
+                return self.update_node_speed_test(clean, info);
+            }
+            return Ok(());
+        }
+        if target_id == "direct" || target_id == "active" {
             return Ok(());
         }
         let clean = target_id.strip_prefix("node:").unwrap_or(target_id);
@@ -2925,9 +2940,30 @@ impl Store {
     }
 
     pub fn delete_group(&self, id: &str) -> Result<bool> {
+        let clean_id = id.trim();
         let changed = self
             .conn
-            .execute("DELETE FROM outbound_groups WHERE id = ?1", params![id])?;
+            .execute("DELETE FROM outbound_groups WHERE id = ?1", params![clean_id])?;
+        if changed > 0 {
+            let target_ref = format!("group:{}", clean_id);
+            if let Ok(mut settings) = self.load_settings() {
+                let mut dirty = false;
+                if settings.dns_remote_detour.trim() == target_ref {
+                    settings.dns_remote_detour = "main".to_string();
+                    dirty = true;
+                }
+                if settings.main_node_id.as_deref() == Some(target_ref.as_str()) {
+                    settings.main_node_id = self
+                        .list_nodes()
+                        .ok()
+                        .and_then(|list| list.into_iter().next().map(|n| n.id));
+                    dirty = true;
+                }
+                if dirty {
+                    let _ = self.save_settings(&settings);
+                }
+            }
+        }
         Ok(changed > 0)
     }
 
@@ -3884,5 +3920,97 @@ mod connection_history_sort_tests {
         assert_eq!(paths.root_dir, tmp.path());
         assert!(paths.logs_dir.is_dir());
         assert!(paths.runtime_dir.is_dir());
+    }
+
+    #[test]
+    fn delete_group_cleans_dangling_dns_detour_and_main_node_id() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut store = Store::open(&tmp.path().join("bypax.db")).expect("open store");
+        let node = NodeIR::new(
+            "n-1",
+            crate::model::Protocol::Vless,
+            "US Node",
+            "1.2.3.4",
+            443,
+            "Default",
+        );
+        store.upsert_nodes(&[node]).expect("upsert node");
+        let group = OutboundGroup {
+            id: "grp-test".to_string(),
+            name: "Test Failover".to_string(),
+            kind: crate::model::OutboundGroupKind::Fallback,
+            members: vec!["n-1".to_string()],
+            default_member: Some("n-1".to_string()),
+            machine_id: None,
+            lane: None,
+            region: Some("US".to_string()),
+            urltest_url: None,
+            interval: Some("30s".to_string()),
+            tolerance: None,
+            auto_failback: true,
+            managed_by: None,
+        };
+        store.upsert_group(&group).expect("upsert group");
+
+        let mut settings = store.load_settings().expect("load settings");
+        settings.main_node_id = Some("group:grp-test".to_string());
+        settings.dns_remote_detour = "group:grp-test".to_string();
+        store.save_settings(&settings).expect("save settings");
+
+        assert!(store.delete_group("grp-test").expect("delete group"));
+        let reloaded = store.load_settings().expect("reload settings");
+        assert_eq!(reloaded.dns_remote_detour, "main");
+        assert_eq!(reloaded.main_node_id.as_deref(), Some("n-1"));
+    }
+
+    #[test]
+    fn record_speed_test_for_group_persists_to_default_member() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut store = Store::open(&tmp.path().join("bypax.db")).expect("open store");
+        let node = NodeIR::new(
+            "n-speed",
+            crate::model::Protocol::Vless,
+            "AU Node",
+            "2.3.4.5",
+            443,
+            "Default",
+        );
+        store.upsert_nodes(&[node]).expect("upsert node");
+        let group = OutboundGroup {
+            id: "grp-au".to_string(),
+            name: "AU Pool".to_string(),
+            kind: crate::model::OutboundGroupKind::Fallback,
+            members: vec!["n-speed".to_string()],
+            default_member: Some("n-speed".to_string()),
+            machine_id: None,
+            lane: None,
+            region: Some("AU".to_string()),
+            urltest_url: None,
+            interval: Some("30s".to_string()),
+            tolerance: None,
+            auto_failback: true,
+            managed_by: None,
+        };
+        store.upsert_group(&group).expect("upsert group");
+
+        let info = crate::model::SpeedTestInfo {
+            down_mbps: Some(128.5),
+            up_mbps: Some(42.0),
+            peak_down_mbps: Some(150.0),
+            peak_up_mbps: Some(50.0),
+            ping_ms: Some(180),
+            jitter_ms: Some(3.2),
+            down_bytes: 10_000_000,
+            up_bytes: 2_000_000,
+            provider: "cloudflare".to_string(),
+            colo: Some("SYD".to_string()),
+            upload_skipped: false,
+            tested_at: 1_700_000_000,
+        };
+        store
+            .record_speed_test("group:grp-au", &info)
+            .expect("record group speed test");
+        let nodes = store.list_nodes().expect("list nodes");
+        assert_eq!(nodes[0].speed_test.as_ref().and_then(|s| s.down_mbps), Some(128.5));
     }
 }

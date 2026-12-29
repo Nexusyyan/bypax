@@ -8,7 +8,7 @@ use crate::error::{AppError, AppResult, AuditSource};
 use crate::service_cmd::{query_os_service_status, run_service_subcommand, ServiceStatusReport};
 use anyhow::{bail, Result};
 use bypax_core::logging::init_jsonl_tracing;
-use bypax_ipc::{AppProxyRuleWire, CtlRequest, DomainOverrideWire};
+use bypax_ipc::{AppProxyRuleWire, CtlRequest, DnsConfigPatch, DomainOverrideWire};
 use clap::{Parser, Subcommand};
 use serde_json::{json, Value};
 use std::path::PathBuf;
@@ -199,6 +199,11 @@ enum CtlAction {
         #[command(subcommand)]
         action: SubAction,
     },
+    /// Inspect and update DNS resolver settings
+    Dns {
+        #[command(subcommand)]
+        action: DnsAction,
+    },
     /// Inspect and dry-run traffic routing rules
     Route {
         #[command(subcommand)]
@@ -297,6 +302,8 @@ enum GroupAction {
     Delete { id: String },
     /// Hot-switch active member inside a selector OutboundGroup in 0ms
     Select { group_id: String, member: String },
+    /// Trigger an immediate health probe on an OutboundGroup
+    Probe { group_id: String },
 }
 
 #[derive(Subcommand, Debug)]
@@ -359,7 +366,64 @@ enum SubAction {
     Refresh {
         #[arg(long)]
         id: Option<String>,
+        /// Preview without fetching remote subscription payloads
+        #[arg(long)]
+        dry_run: bool,
     },
+}
+
+#[derive(Subcommand, Debug)]
+enum DnsAction {
+    /// Print current DNS servers, detour, strategy, FakeIP, hosts, and custom rules
+    Get,
+    /// Update one or more DNS configuration fields
+    Set(Box<DnsSetArgs>),
+}
+
+#[derive(clap::Args, Debug)]
+struct DnsSetArgs {
+    /// Local / direct DNS server (e.g. 223.5.5.5 or https://dns.alidns.com/dns-query)
+    #[arg(long = "local-dns", alias = "local")]
+    local_dns: Option<String>,
+    /// Remote / proxy DNS server (e.g. https://1.1.1.1/dns-query)
+    #[arg(long = "remote-dns")]
+    remote_dns: Option<String>,
+    /// Bootstrap DNS IP for resolving DoH/DoT hostnames (e.g. 223.5.5.5)
+    #[arg(long = "bootstrap-dns", alias = "bootstrap")]
+    bootstrap_dns: Option<String>,
+    /// Remote DNS outbound detour: main, direct, auto:<REGION>, group:<id>, chain:<id>, or <node_id>
+    #[arg(long)]
+    detour: Option<String>,
+    /// IP resolution strategy: prefer_ipv4, ipv4_only, prefer_ipv6, or ipv6_only
+    #[arg(long)]
+    strategy: Option<String>,
+    /// Enable or disable FakeIP (on | off)
+    #[arg(long)]
+    fake_ip: Option<String>,
+    /// FakeIP IPv4 CIDR range
+    #[arg(long)]
+    fake_ip4: Option<String>,
+    /// FakeIP IPv6 CIDR range
+    #[arg(long)]
+    fake_ip6: Option<String>,
+    /// Disable DNS cache (on | off)
+    #[arg(long)]
+    disable_cache: Option<String>,
+    /// Disable DNS cache expiration (on | off)
+    #[arg(long)]
+    disable_expire: Option<String>,
+    /// Enable DNS reverse mapping (on | off)
+    #[arg(long)]
+    reverse_mapping: Option<String>,
+    /// DNS cache entry capacity (64..=65536)
+    #[arg(long)]
+    cache_capacity: Option<u32>,
+    /// EDNS Client Subnet CIDR (pass empty string "" to clear)
+    #[arg(long)]
+    client_subnet: Option<String>,
+    /// Preview DNS changes without saving or reloading
+    #[arg(long)]
+    dry_run: bool,
 }
 
 #[derive(Subcommand, Debug)]
@@ -727,6 +791,7 @@ fn ctl_action_to_request(action: CtlAction) -> Result<(CtlRequest, bool, bool)> 
             GroupAction::Select { group_id, member } => {
                 CtlRequest::SelectGroupMember { group_id, member }
             }
+            GroupAction::Probe { group_id } => CtlRequest::ProbeGroupNow { group_id },
         },
         CtlAction::Port { action } => match action {
             PortAction::List => CtlRequest::ListPorts,
@@ -783,9 +848,59 @@ fn ctl_action_to_request(action: CtlAction) -> Result<(CtlRequest, bool, bool)> 
             GatewayAction::SyncGeo => CtlRequest::SyncGeo,
         },
         CtlAction::Sub { action } => match action {
-            SubAction::Refresh { id } => CtlRequest::RefreshSubscriptions {
-                subscription_id: id,
-            },
+            SubAction::Refresh { id, dry_run: dr } => {
+                dry_run = dr;
+                CtlRequest::RefreshSubscriptions {
+                    subscription_id: id,
+                }
+            }
+        },
+        CtlAction::Dns { action } => match action {
+            DnsAction::Get => CtlRequest::GetDnsConfig,
+            DnsAction::Set(args) => {
+                let DnsSetArgs {
+                    local_dns,
+                    remote_dns,
+                    bootstrap_dns,
+                    detour,
+                    strategy,
+                    fake_ip,
+                    fake_ip4,
+                    fake_ip6,
+                    disable_cache,
+                    disable_expire,
+                    reverse_mapping,
+                    cache_capacity,
+                    client_subnet,
+                    dry_run: dr,
+                } = *args;
+                dry_run = dr;
+                let patch = DnsConfigPatch {
+                    dns_local_server: local_dns,
+                    dns_remote_server: remote_dns,
+                    dns_bootstrap_server: bootstrap_dns,
+                    dns_remote_detour: detour,
+                    dns_strategy: strategy,
+                    dns_fake_ip: fake_ip.as_deref().map(parse_toggle_arg).transpose()?,
+                    dns_fake_ip_inet4: fake_ip4,
+                    dns_fake_ip_inet6: fake_ip6,
+                    dns_disable_cache: disable_cache.as_deref().map(parse_toggle_arg).transpose()?,
+                    dns_disable_expire: disable_expire
+                        .as_deref()
+                        .map(parse_toggle_arg)
+                        .transpose()?,
+                    dns_reverse_mapping: reverse_mapping
+                        .as_deref()
+                        .map(parse_toggle_arg)
+                        .transpose()?,
+                    dns_cache_capacity: cache_capacity,
+                    dns_client_subnet: client_subnet,
+                };
+                if patch.is_empty() {
+                    bail!("No DNS fields specified to update; pass at least one flag such as --detour or --remote-dns");
+                }
+                CtlRequest::UpdateDnsConfig { patch }
+            }
         },
         CtlAction::Route { action } => match action {
             RouteAction::List => CtlRequest::ListRouteRules,
@@ -1382,5 +1497,38 @@ mod tests {
             format_service_status_human(&mac),
             "Service 'com.bypax.service' (macos): installed=true running=true state=running"
         );
+    }
+
+    #[test]
+    fn ctl_dns_set_remote_dns_flag_does_not_collide_with_global_remote_router_flag() {
+        let parsed = Cli::try_parse_from([
+            "bypax-cli",
+            "--remote",
+            "http://198.51.100.10:9091",
+            "ctl",
+            "dns",
+            "set",
+            "--remote-dns",
+            "https://example.com/doh/dns-query",
+            "--detour",
+            "direct",
+        ])
+        .expect("parse cli with both --remote and --remote-dns");
+        assert_eq!(parsed.remote.as_deref(), Some("http://198.51.100.10:9091"));
+        match parsed.command {
+            Commands::Ctl { action } => match *action {
+                CtlAction::Dns {
+                    action: DnsAction::Set(args),
+                } => {
+                    assert_eq!(
+                        args.remote_dns.as_deref(),
+                        Some("https://example.com/doh/dns-query")
+                    );
+                    assert_eq!(args.detour.as_deref(), Some("direct"));
+                }
+                other => panic!("unexpected ctl action: {:?}", other),
+            },
+            other => panic!("unexpected command: {:?}", other),
+        }
     }
 }

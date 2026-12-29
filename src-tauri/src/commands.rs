@@ -3500,7 +3500,7 @@ pub async fn probe_single_exit_ip(
         .core_manager
         .resolve_binary_path()
         .unwrap_or_else(|| state.core_manager.binary_path());
-    let (settings, all_nodes, all_chains) = {
+    let (settings, all_nodes, all_chains, all_groups) = {
         let store = state
             .store
             .lock()
@@ -3509,7 +3509,54 @@ pub async fn probe_single_exit_ip(
             store.load_settings().map_err(|e| e.to_string())?,
             store.list_nodes().map_err(|e| e.to_string())?,
             store.list_proxy_chains().map_err(|e| e.to_string())?,
+            store.list_groups().map_err(|e| e.to_string())?,
         )
+    };
+
+    let effective_target = if let Some(group_id) = target_id.strip_prefix("group:") {
+        let group = all_groups
+            .iter()
+            .find(|g| g.id == group_id)
+            .ok_or_else(|| format!("Outbound group '{}' not found", group_id))?;
+        let live_member = if state.is_core_running() {
+            state
+                .query_live_group_states()
+                .await
+                .into_iter()
+                .find(|st| st.group_id == group_id)
+                .and_then(|st| {
+                    let active = st.active_member?;
+                    if active.starts_with("auto-") {
+                        st.auto_winner
+                    } else {
+                        Some(active)
+                    }
+                })
+        } else {
+            None
+        };
+        let member = live_member
+            .and_then(|tag| {
+                if let Some(cid) = tag.strip_prefix("chain-") {
+                    all_chains
+                        .iter()
+                        .find(|c| {
+                            bypax_core::compiler::chain_outbound_tag(&c.id) == tag
+                                || c.id == cid
+                        })
+                        .map(|c| format!("chain:{}", c.id))
+                } else if all_nodes.iter().any(|n| n.id == tag) {
+                    Some(tag)
+                } else {
+                    None
+                }
+            })
+            .or_else(|| group.default_member.clone())
+            .or_else(|| group.members.first().cloned())
+            .ok_or_else(|| format!("Outbound group '{}' has no members", group.name))?;
+        member
+    } else {
+        target_id.clone()
     };
 
     let exit_ip_cfg = ExitIpProbeConfig::from_settings(&settings).unwrap_or_else(|| {
@@ -3523,7 +3570,7 @@ pub async fn probe_single_exit_ip(
     let info = probe_single_target_exit_ip(
         &sing_box_path,
         xray_path.as_deref(),
-        &target_id,
+        &effective_target,
         &all_nodes,
         &all_chains,
         &exit_ip_cfg,
@@ -3545,12 +3592,14 @@ pub async fn probe_single_exit_ip(
             .store
             .lock()
             .map_err(|_| "store lock poisoned".to_string())?;
-        if let Some(chain_id) = target_id.strip_prefix("chain:") {
+        if let Some(chain_id) = effective_target.strip_prefix("chain:") {
             store
                 .update_chain_latency_and_exit_ip(chain_id, None, Some(&info))
                 .map_err(|e| e.to_string())?;
         } else {
-            let clean_id = target_id.strip_prefix("node:").unwrap_or(&target_id);
+            let clean_id = effective_target
+                .strip_prefix("node:")
+                .unwrap_or(&effective_target);
             store
                 .update_node_latency_and_exit_ip(clean_id, None, Some(&info))
                 .map_err(|e| e.to_string())?;
@@ -3866,9 +3915,15 @@ pub async fn delete_group(
             .store
             .lock()
             .map_err(|_| "store lock poisoned".to_string())?;
+        let was_main = store
+            .load_settings()
+            .ok()
+            .and_then(|s| s.main_node_id)
+            .as_deref()
+            == Some(target_ref.as_str());
         store.delete_group(&clean_id).map_err(|e| e.to_string())?;
-        if let Ok(mut settings) = store.load_settings() {
-            if settings.main_node_id.as_deref() == Some(target_ref.as_str()) {
+        if was_main {
+            if let Ok(mut settings) = store.load_settings() {
                 let nodes = store.list_nodes().unwrap_or_default();
                 settings.main_node_id =
                     pick_fallback_main_node_id(&nodes, state.xray_manager.is_installed());
