@@ -38,6 +38,14 @@ interface PopoverRect {
   openUpward: boolean;
 }
 
+function estimateDisplayUnits(text: string): number {
+  let units = 0;
+  for (const ch of text) {
+    units += ch.charCodeAt(0) > 127 ? 1.75 : 1;
+  }
+  return units;
+}
+
 export function CustomSelect({
   value,
   groups,
@@ -91,13 +99,19 @@ export function CustomSelect({
     const box = el.getBoundingClientRect();
     const spaceBelow = window.innerHeight - box.bottom - 12;
     const spaceAbove = box.top - 12;
-    const desired = 280;
+    const desired = 340;
     const openUpward = spaceBelow < 190 && spaceAbove > spaceBelow;
     const avail = openUpward ? spaceAbove : spaceBelow;
     const maxHeight = Math.max(140, Math.min(desired, avail));
+    const contentDesired = flatOptions.reduce((max, o) => {
+      const labelPx = estimateDisplayUnits(o.label) * 7.2;
+      const metaPx = o.meta ? Math.min(136, estimateDisplayUnits(o.meta) * 6.8) + 14 : 0;
+      const iconPx = o.icon ? 22 : 0;
+      return Math.max(max, Math.ceil(labelPx + metaPx + iconPx + 52));
+    }, menuMinWidth);
     const width = Math.min(
       Math.max(180, window.innerWidth - 16),
-      Math.max(box.width, menuMinWidth)
+      Math.min(500, Math.max(box.width, menuMinWidth, contentDesired))
     );
     const left = Math.min(
       Math.max(8, box.left),
@@ -282,22 +296,24 @@ export function CustomSelect({
                                   : "var(--text-primary)",
                             }}
                           >
-                            <span className="flex min-w-0 items-center gap-1.5 truncate">
+                            <span className="flex min-w-0 flex-1 items-center gap-1.5">
                               {opt.icon}
-                              <span className="min-w-0 truncate">{opt.label}</span>
+                              <span className="min-w-0 break-words leading-snug">{opt.label}</span>
                             </span>
                             <span className="flex shrink-0 items-center gap-1.5">
                               {opt.meta && (
-                                <span className="max-w-[128px] truncate font-mono text-[11.5px] num-tabular text-[var(--text-secondary)]">
+                                <span className="max-w-[140px] truncate font-mono text-[11.5px] num-tabular text-[var(--text-secondary)]">
                                   {opt.meta}
                                 </span>
                               )}
-                              {active && (
-                                <Check
-                                  className="h-3.5 w-3.5 text-[var(--text-primary)]"
-                                  strokeWidth={1.7}
-                                />
-                              )}
+                              <span className="inline-flex w-3.5 shrink-0 items-center justify-center">
+                                {active && (
+                                  <Check
+                                    className="h-3.5 w-3.5 text-[var(--text-primary)]"
+                                    strokeWidth={1.7}
+                                  />
+                                )}
+                              </span>
                             </span>
                           </button>
                         );

@@ -493,15 +493,19 @@ export function NodesView({
       return;
     }
     const rect = e.currentTarget.getBoundingClientRect();
-    const popW = 336;
-    const popH = 340;
     const pad = 12;
+    const popW = Math.min(520, Math.max(360, window.innerWidth - pad * 2));
+    const popH = Math.min(460, Math.max(260, window.innerHeight - pad * 2));
     const x = Math.max(
       pad,
       Math.min(rect.left + rect.width / 2 - popW / 2, window.innerWidth - popW - pad),
     );
-    const placeAbove = rect.bottom + popH + pad > window.innerHeight && rect.top - popH - pad > 0;
-    const y = placeAbove ? rect.top - 6 : rect.bottom + 6;
+    const spaceBelow = window.innerHeight - rect.bottom - pad;
+    const spaceAbove = rect.top - pad;
+    const placeAbove = spaceBelow < popH && spaceAbove > spaceBelow;
+    const y = placeAbove
+      ? Math.max(pad + 120, rect.top - 6)
+      : Math.min(window.innerHeight - pad - 120, rect.bottom + 6);
     setContextMenu(null);
     setHeaderMenu(null);
     setSubTabMenu(null);
@@ -1519,9 +1523,9 @@ export function NodesView({
       return;
     }
     const rect = e.currentTarget.getBoundingClientRect();
-    const popW = 292;
-    const popH = 264;
     const pad = 12;
+    const popW = Math.min(344, window.innerWidth - pad * 2);
+    const popH = 280;
     const x = Math.max(pad, Math.min(rect.left + rect.width / 2 - popW / 2, window.innerWidth - popW - pad));
     const placeAbove = rect.bottom + popH + pad > window.innerHeight && rect.top - popH - pad > 0;
     const y = placeAbove ? rect.top - 6 : rect.bottom + 6;
@@ -4325,7 +4329,7 @@ export function NodesView({
       {/* Floating Hover Popover for Overflowing Rule Tags */}
       {hoveredTags && (
         <div
-          className="ui-popover pointer-events-none fixed z-50 w-max max-w-[260px] p-2.5"
+          className="ui-popover pointer-events-none fixed z-50 w-max max-w-[380px] p-2.5"
           style={{
             left: `${hoveredTags.x}px`,
             top: `${hoveredTags.y}px`,
@@ -5205,7 +5209,7 @@ export function NodesView({
               ref={exitPopoverRef}
               role="dialog"
               aria-label={dict.nodes.exitPopoverTitle}
-              className="ui-popover fixed z-50 w-[292px] space-y-3 p-3.5 text-[12px]"
+              className="ui-popover fixed z-50 w-[min(344px,calc(100vw-24px))] space-y-3 p-3.5 text-[12px]"
               style={{
                 left: `${exitPopover.x}px`,
                 top: `${exitPopover.y}px`,
@@ -5218,11 +5222,11 @@ export function NodesView({
                 <div className="flex min-w-0 items-center gap-2">
                   <RegionFlag code={verifiedIso ?? exitIp.countryCode ?? "UN"} size="md" />
                   <div className="min-w-0">
-                    <div className="truncate font-semibold text-[var(--text-primary)]" title={locationText}>
+                    <div className="break-words font-semibold leading-snug text-[var(--text-primary)]" title={locationText}>
                       {locationText}
                     </div>
                     <div
-                      className="truncate text-[11px] text-[var(--text-secondary)]"
+                      className="break-words text-[11px] leading-snug text-[var(--text-secondary)]"
                       title={activeExitPopoverTarget.name}
                     >
                       {activeExitPopoverTarget.name}
@@ -5536,7 +5540,7 @@ export function NodesView({
               ref={groupMembersPopoverRef}
               role="dialog"
               aria-label={dict.nodes.groupMembersTitle}
-              className="ui-popover fixed z-50 w-[336px] space-y-2.5 p-3 text-[12px]"
+              className="ui-popover fixed z-50 w-[min(520px,calc(100vw-24px))] space-y-2.5 p-3 text-[12px]"
               style={{
                 left: `${groupMembersPopover.x}px`,
                 top: `${groupMembersPopover.y}px`,
@@ -5604,7 +5608,7 @@ export function NodesView({
                 </div>
               </div>
 
-              <div className="max-h-[240px] space-y-1 overflow-y-auto overscroll-contain pr-0.5">
+              <div className="max-h-[min(380px,calc(100dvh-160px))] space-y-1 overflow-y-auto overscroll-contain pr-0.5">
                 {grp.kind === "auto_selector" && canSelect && onSelectGroupMember && (
                   <button
                     type="button"
@@ -5637,6 +5641,7 @@ export function NodesView({
                       key={`${m.raw}-${idx}`}
                       type="button"
                       disabled={!canSelect || switchingGroupKey !== null}
+                      title={`${m.info.label} | ${m.info.proto} | ${formatLatency(m.effectiveDelay)}`}
                       onClick={async () => {
                         if (!canSelect || !onSelectGroupMember) return;
                         setSwitchingGroupKey(key);
@@ -5646,7 +5651,7 @@ export function NodesView({
                           setSwitchingGroupKey(null);
                         }
                       }}
-                      className={`flex w-full items-center justify-between gap-2 rounded-[8px] border px-2.5 py-1.5 text-left text-[11.5px] transition-colors ${
+                      className={`flex w-full items-center justify-between gap-3 rounded-[8px] border px-2.5 py-1.5 text-left text-[11.5px] transition-colors ${
                         canSelect ? "cursor-pointer" : "cursor-default"
                       } ${
                         m.isActive
@@ -5656,7 +5661,7 @@ export function NodesView({
                             : "border-[var(--border-hairline)] bg-[var(--bg-subtle)] text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
                       }`}
                     >
-                      <span className="flex min-w-0 items-center gap-1.5">
+                      <span className="flex min-w-0 flex-1 items-center gap-1.5">
                         {grp.kind === "fallback" && (
                           <span className="w-5 shrink-0 font-mono text-[10px] text-[var(--text-secondary)] num-tabular">
                             #{idx + 1}
@@ -5682,14 +5687,18 @@ export function NodesView({
                         ) : m.info.region ? (
                           <RegionFlag code={m.info.region} size="xs" />
                         ) : null}
-                        <span className={`truncate ${m.isUnhealthy ? "line-through" : ""}`}>
+                        <span
+                          className={`min-w-0 break-words leading-snug ${m.isUnhealthy ? "line-through" : ""}`}
+                        >
                           {m.info.label}
                         </span>
                       </span>
                       <span className="flex shrink-0 items-center gap-1.5 font-mono text-[10.5px] num-tabular">
-                        <span className="text-[var(--text-secondary)]">{m.info.proto}</span>
+                        <span className="min-w-[44px] text-right text-[var(--text-secondary)]">
+                          {m.info.proto}
+                        </span>
                         <span
-                          className="min-w-[40px] text-right font-medium"
+                          className="min-w-[46px] text-right font-medium"
                           style={{
                             color: m.isUnhealthy
                               ? "var(--danger-text-on-bg)"
@@ -5698,9 +5707,11 @@ export function NodesView({
                         >
                           {formatLatency(m.effectiveDelay)}
                         </span>
-                        {m.isActive && (
-                          <Check className="h-3 w-3 text-[var(--accent-focus)]" strokeWidth={2} />
-                        )}
+                        <span className="inline-flex w-3.5 shrink-0 items-center justify-center">
+                          {m.isActive && (
+                            <Check className="h-3 w-3 text-[var(--accent-focus)]" strokeWidth={2} />
+                          )}
+                        </span>
                       </span>
                     </button>
                   );

@@ -1291,7 +1291,10 @@ export function GatewayView({
                               {activeNode && (
                                 <>
                                   <span>{"\u00b7"}</span>
-                                  <span className="max-w-[160px] truncate text-[var(--text-primary)]">
+                                  <span
+                                    className="break-words text-[var(--text-primary)]"
+                                    title={activeNode.remark}
+                                  >
                                     {activeNode.remark}
                                   </span>
                                 </>
@@ -1570,7 +1573,7 @@ export function GatewayView({
           onClick={() => setGroupModalOpen(false)}
         >
           <div
-            className="ui-modal flex h-[min(84dvh,720px)] w-full max-w-[820px] flex-col overflow-hidden"
+            className="ui-modal flex h-[min(84dvh,720px)] w-full max-w-[980px] flex-col overflow-hidden"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="visually-hidden" role="status" aria-live="polite" aria-atomic="true">
@@ -1667,7 +1670,7 @@ export function GatewayView({
                 </div>
               </div>
 
-              <div className="grid min-h-0 flex-1 grid-cols-1 gap-3 md:grid-cols-2">
+              <div className="grid min-h-0 flex-1 grid-cols-1 gap-3 md:grid-cols-[1.12fr_0.88fr]">
                 {/* Left: Ordered Selected Members with Drag-and-Drop */}
                 <div className="flex min-h-[200px] flex-col gap-1.5 md:min-h-0">
                   <div className="flex shrink-0 items-center justify-between gap-2">
@@ -1714,91 +1717,107 @@ export function GatewayView({
                           <div
                             key={mid}
                             {...itemProps}
-                            className="ui-reorder-item flex items-center justify-between gap-1.5 px-2 py-1.5 hover:bg-[var(--bg-hover)]"
+                            title={node?.remark ?? mid}
+                            className="ui-reorder-item px-2 py-1.5 hover:bg-[var(--bg-hover)]"
                           >
-                            <div className="flex min-w-0 items-center gap-1.5">
-                              <button
-                                type="button"
-                                aria-label={`${node?.remark ?? mid} - ${dict.routing.groupDragHint}`}
-                                title={dict.routing.groupDragHint}
-                                data-dragging={gwMemberReorder.dragIndex === idx ? "true" : "false"}
-                                onKeyDown={(e) => {
-                                  if (e.altKey && e.key === "ArrowUp" && idx > 0) {
-                                    e.preventDefault();
-                                    setGroupMembersDraft((prev) => reorderList(prev, idx, idx - 1));
-                                  } else if (
-                                    e.altKey &&
-                                    e.key === "ArrowDown" &&
-                                    idx < groupMembersDraft.length - 1
-                                  ) {
-                                    e.preventDefault();
-                                    setGroupMembersDraft((prev) => reorderList(prev, idx, idx + 1));
+                            <div className="flex items-start justify-between gap-2">
+                              <div className="flex min-w-0 flex-1 items-start gap-1.5">
+                                <button
+                                  type="button"
+                                  aria-label={`${node?.remark ?? mid} - ${dict.routing.groupDragHint}`}
+                                  title={dict.routing.groupDragHint}
+                                  data-dragging={gwMemberReorder.dragIndex === idx ? "true" : "false"}
+                                  onKeyDown={(e) => {
+                                    if (e.altKey && e.key === "ArrowUp" && idx > 0) {
+                                      e.preventDefault();
+                                      setGroupMembersDraft((prev) => reorderList(prev, idx, idx - 1));
+                                    } else if (
+                                      e.altKey &&
+                                      e.key === "ArrowDown" &&
+                                      idx < groupMembersDraft.length - 1
+                                    ) {
+                                      e.preventDefault();
+                                      setGroupMembersDraft((prev) => reorderList(prev, idx, idx + 1));
+                                    }
+                                  }}
+                                  {...handleProps}
+                                  className="ui-reorder-handle flex h-5 w-5 shrink-0 items-center justify-center rounded-[5px] text-[var(--text-tertiary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                                >
+                                  <GripVertical className="h-3.5 w-3.5" strokeWidth={1.6} />
+                                </button>
+                                <span className="inline-flex h-5 min-w-[24px] shrink-0 items-center justify-center rounded-[5px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1 font-mono text-[10px] font-medium text-[var(--text-secondary)] num-tabular">
+                                  #{idx + 1}
+                                </span>
+                                <div className="min-w-0 flex-1">
+                                  <div className="flex items-start gap-1.5">
+                                    {node?.region && node.region !== "OTHER" && (
+                                      <span className="mt-0.5 shrink-0">
+                                        <RegionFlag code={node.region} size="xs" />
+                                      </span>
+                                    )}
+                                    <span className="min-w-0 break-words font-medium leading-snug text-[var(--text-primary)]">
+                                      {node?.remark ?? mid}
+                                    </span>
+                                  </div>
+                                  <div className="mt-0.5 flex items-center gap-1.5 font-mono text-[10.5px] num-tabular">
+                                    {node && (
+                                      <span className="rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1 py-0.2 text-[10px] text-[var(--text-secondary)]">
+                                        {PROTO_BADGES[node.protocol]}
+                                      </span>
+                                    )}
+                                    <span
+                                      className="font-medium"
+                                      style={{ color: delayColorVar(delay) }}
+                                    >
+                                      {formatLatency(delay)}
+                                    </span>
+                                  </div>
+                                </div>
+                              </div>
+                              <div className="flex shrink-0 items-center gap-0.5">
+                                <button
+                                  type="button"
+                                  disabled={idx === 0}
+                                  onClick={() =>
+                                    setGroupMembersDraft((prev) => reorderList(prev, idx, 0))
                                   }
-                                }}
-                                {...handleProps}
-                                className="ui-reorder-handle flex h-6 w-5 shrink-0 items-center justify-center rounded-[5px] text-[var(--text-tertiary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                              >
-                                <GripVertical className="h-3.5 w-3.5" strokeWidth={1.6} />
-                              </button>
-                              <span className="inline-flex h-5 min-w-[24px] shrink-0 items-center justify-center rounded-[5px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1 font-mono text-[10px] font-medium text-[var(--text-secondary)] num-tabular">
-                                #{idx + 1}
-                              </span>
-                              {node?.region && node.region !== "OTHER" && (
-                                <RegionFlag code={node.region} size="xs" />
-                              )}
-                              <span className="truncate font-medium text-[var(--text-primary)]">
-                                {node?.remark ?? mid}
-                              </span>
-                            </div>
-                            <div className="flex shrink-0 items-center gap-1">
-                              <span
-                                className="min-w-[42px] text-right font-mono text-[10.5px] font-medium num-tabular"
-                                style={{ color: delayColorVar(delay) }}
-                              >
-                                {formatLatency(delay)}
-                              </span>
-                              <button
-                                type="button"
-                                disabled={idx === 0}
-                                onClick={() =>
-                                  setGroupMembersDraft((prev) => reorderList(prev, idx, 0))
-                                }
-                                title={dict.routing.groupPinTop}
-                                className="ui-btn-ghost h-6 w-6 p-0 disabled:opacity-30"
-                              >
-                                <ArrowUpToLine className="h-3 w-3" strokeWidth={1.6} />
-                              </button>
-                              <button
-                                type="button"
-                                disabled={idx === 0}
-                                onClick={() =>
-                                  setGroupMembersDraft((prev) => reorderList(prev, idx, idx - 1))
-                                }
-                                title={dict.routing.regressionMoveUp}
-                                className="ui-btn-ghost h-6 w-6 p-0 disabled:opacity-30"
-                              >
-                                <ArrowUp className="h-3 w-3" strokeWidth={1.6} />
-                              </button>
-                              <button
-                                type="button"
-                                disabled={idx === groupMembersDraft.length - 1}
-                                onClick={() =>
-                                  setGroupMembersDraft((prev) => reorderList(prev, idx, idx + 1))
-                                }
-                                title={dict.routing.regressionMoveDown}
-                                className="ui-btn-ghost h-6 w-6 p-0 disabled:opacity-30"
-                              >
-                                <ArrowDown className="h-3 w-3" strokeWidth={1.6} />
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  setGroupMembersDraft((prev) => prev.filter((x) => x !== mid))
-                                }
-                                className="ui-btn-danger-ghost h-6 w-6 p-0"
-                              >
-                                <X className="h-3 w-3" strokeWidth={1.6} />
-                              </button>
+                                  title={dict.routing.groupPinTop}
+                                  className="ui-btn-ghost h-6 w-6 p-0 disabled:opacity-30"
+                                >
+                                  <ArrowUpToLine className="h-3 w-3" strokeWidth={1.6} />
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={idx === 0}
+                                  onClick={() =>
+                                    setGroupMembersDraft((prev) => reorderList(prev, idx, idx - 1))
+                                  }
+                                  title={dict.routing.regressionMoveUp}
+                                  className="ui-btn-ghost h-6 w-6 p-0 disabled:opacity-30"
+                                >
+                                  <ArrowUp className="h-3 w-3" strokeWidth={1.6} />
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={idx === groupMembersDraft.length - 1}
+                                  onClick={() =>
+                                    setGroupMembersDraft((prev) => reorderList(prev, idx, idx + 1))
+                                  }
+                                  title={dict.routing.regressionMoveDown}
+                                  className="ui-btn-ghost h-6 w-6 p-0 disabled:opacity-30"
+                                >
+                                  <ArrowDown className="h-3 w-3" strokeWidth={1.6} />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setGroupMembersDraft((prev) => prev.filter((x) => x !== mid))
+                                  }
+                                  className="ui-btn-danger-ghost h-6 w-6 p-0"
+                                >
+                                  <X className="h-3 w-3" strokeWidth={1.6} />
+                                </button>
+                              </div>
                             </div>
                           </div>
                         );
@@ -1864,7 +1883,10 @@ export function GatewayView({
                             {n.region && n.region !== "OTHER" && (
                               <RegionFlag code={n.region} size="xs" />
                             )}
-                            <span className="truncate text-[12px] text-[var(--text-primary)]">
+                            <span
+                              className="min-w-0 break-words text-[12px] leading-snug text-[var(--text-primary)]"
+                              title={n.remark}
+                            >
                               {n.remark}
                             </span>
                             {checked && (

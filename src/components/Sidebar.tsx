@@ -166,8 +166,8 @@ export function Sidebar({
       return;
     }
     const rect = e.currentTarget.getBoundingClientRect();
-    const popW = 288;
     const pad = 12;
+    const popW = Math.min(360, window.innerWidth - pad * 2);
     const x = Math.min(rect.right + 10, window.innerWidth - popW - pad);
     const bottom = Math.max(pad, window.innerHeight - rect.bottom);
     setRefsPopover({ x: Math.max(pad, x), bottom });
@@ -666,7 +666,7 @@ export function Sidebar({
           ref={refsPopoverRef}
           role="dialog"
           aria-label={dict.nav.mainRefsTitle}
-          className="ui-popover fixed z-50 w-[288px] space-y-2.5 p-3 text-[12px]"
+          className="ui-popover fixed z-50 w-[min(360px,calc(100vw-24px))] space-y-2.5 p-3 text-[12px]"
           style={{ left: `${refsPopover.x}px`, bottom: `${refsPopover.bottom}px` }}
         >
           <div className="flex items-center justify-between gap-2 border-b border-[var(--border-hairline)] pb-2">
@@ -717,13 +717,14 @@ export function Sidebar({
                       <button
                         key={`${item.kind}:${item.id}`}
                         type="button"
+                        title={item.label}
                         onClick={() => {
                           onSelectTab(item.tab);
                           setRefsPopover(null);
                         }}
                         className="flex w-full items-center justify-between gap-2 rounded-[7px] border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2 py-1 text-left text-[11.5px] text-[var(--text-primary)] transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)] cursor-pointer"
                       >
-                        <span className="truncate">{item.label}</span>
+                        <span className="min-w-0 break-words leading-snug">{item.label}</span>
                         <span className="flex shrink-0 items-center gap-1">
                           {item.via !== "implicit" && (
                             <span className="rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1 py-0.2 text-[10px] text-[var(--text-secondary)]">
