@@ -9,6 +9,7 @@ export interface NodeSubGroupSection {
   entries: NodesListEntry[];
   nodeIds: string[];
   chainIds: string[];
+  groupIds?: string[];
   bestDelayMs: number | null;
 }
 
@@ -421,6 +422,7 @@ export function groupEntriesByDimension(
     regionNames: Record<string, string>;
     otherLabel: string;
     chainsLabel: string;
+    groupsLabel?: string;
   },
 ): GroupingResult {
   if (mode === "none" || entries.length === 0) {
@@ -447,6 +449,7 @@ export function groupEntriesByDimension(
       entries: [],
       nodeIds: [],
       chainIds: [],
+      groupIds: [],
       bestDelayMs: null,
     };
     map.set(key, sec);
@@ -455,6 +458,13 @@ export function groupEntriesByDimension(
   };
 
   for (const entry of entries) {
+    if (entry.kind === "group") {
+      const sec = ensureSection("groups", options.groupsLabel ?? "Policy Groups");
+      sec.entries.push(entry);
+      sec.groupIds = sec.groupIds ?? [];
+      sec.groupIds.push(entry.group.id);
+      continue;
+    }
     if (entry.kind === "chain") {
       const sec = ensureSection("chains", options.chainsLabel);
       sec.entries.push(entry);
@@ -513,10 +523,12 @@ export function groupEntriesByDimension(
     }
   }
 
-  // Keep chains section first if present, other section last, preserve stable order otherwise
+  // Keep policy groups and chains sections first if present, other section last
   const sections = order
     .map((k) => map.get(k)!)
     .sort((a, b) => {
+      if (a.key === "groups") return -1;
+      if (b.key === "groups") return 1;
       if (a.key === "chains") return -1;
       if (b.key === "chains") return 1;
       if (a.key === "custom:__other__" || a.key === "reg:OTHER") return 1;

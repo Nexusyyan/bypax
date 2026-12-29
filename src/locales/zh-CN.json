@@ -406,7 +406,20 @@
     "disconnectProxy": "断开代理",
     "copyLocalPort": "点击复制本地代理地址",
     "openTakeoverMenu": "点击调整流量接管方式",
-    "speedTestMainBtn": "测主出口上下行速度"
+    "speedTestMainBtn": "测主出口上下行速度",
+    "mainRefsTitle": "规则引用",
+    "mainRefsEmpty": "暂无规则引用主出口",
+    "mainRefsDefaultFallback": "未命中默认兜底",
+    "mainRefsGlobalMode": "全局模式接管",
+    "mainRefsSecFallback": "模式与兜底",
+    "mainRefsSecRules": "分流规则",
+    "mainRefsSecApps": "应用分流",
+    "mainRefsSecPorts": "本地端口",
+    "mainRefsSecDns": "代理 DNS",
+    "mainRefsViaFollow": "跟随",
+    "mainRefsViaDirect": "直指",
+    "mainRefsManageBtn": "管理引用...",
+    "mainRefsOpenRouting": "查看分流"
   },
   "chains": {
     "title": "链式代理",
@@ -708,7 +721,23 @@
     "testMenuDirectTitle": "本机直连带宽基准",
     "testMenuDirectDesc": "不经代理直连测速，用于对比节点真实带宽",
     "testSelectedLatencyBtn": "测所选延迟 ({count})",
-    "lastSpeedTooltip": "最近测速：下载 {down} · 上传 {up}"
+    "lastSpeedTooltip": "最近测速：下载 {down} · 上传 {up}",
+    "groupPolicyGroups": "策略组",
+    "groupAddBtn": "新建策略组",
+    "groupKindShortFallback": "主备",
+    "groupKindShortUrltest": "测速",
+    "groupKindShortAutoSelector": "自选",
+    "groupKindShortSelector": "手选",
+    "groupRefPrefix": "策略组",
+    "dnsRefTag": "代理 DNS",
+    "groupMissingMember": "缺失成员",
+    "groupSwitchMemberHint": "点击切换当前成员",
+    "groupMembersTitle": "策略组成员",
+    "groupCoreStoppedHint": "启动内核后可 0ms 切换成员",
+    "ctxSwitchMember": "切换成员...",
+    "ctxProbeGroup": "立即探测全组",
+    "ctxEditGroup": "编辑策略组",
+    "ctxDeleteGroup": "删除策略组"
   },
   "routing": {
     "title": "分流",
@@ -1092,7 +1121,12 @@
     "flowCustom": "自定义 DNS 规则",
     "flowDirect": "直连模式 / 国内域名",
     "flowFakeIp": "FakeIP 虚拟池",
-    "flowFinal": "默认远端 DNS"
+    "flowFinal": "默认远端 DNS",
+    "flowBootstrap": "引导 DNS",
+    "flowSystem": "局域网 / Mesh 系统 DNS",
+    "ruleEditSave": "保存",
+    "ruleEditCancel": "取消",
+    "ruleEditBtn": "编辑 DNS 规则"
   },
   "monitor": {
     "title": "监控",

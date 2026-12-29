@@ -406,7 +406,20 @@
     "disconnectProxy": "Disconnect",
     "copyLocalPort": "Click to copy local proxy URL",
     "openTakeoverMenu": "Click to configure traffic takeover",
-    "speedTestMainBtn": "Test main exit bandwidth"
+    "speedTestMainBtn": "Test main exit bandwidth",
+    "mainRefsTitle": "Rule References",
+    "mainRefsEmpty": "No rules reference Main Exit",
+    "mainRefsDefaultFallback": "Default Fallback",
+    "mainRefsGlobalMode": "Global Mode",
+    "mainRefsSecFallback": "Mode / Fallback",
+    "mainRefsSecRules": "Routing Rules",
+    "mainRefsSecApps": "App Proxy",
+    "mainRefsSecPorts": "Inbound Ports",
+    "mainRefsSecDns": "Remote DNS",
+    "mainRefsViaFollow": "Follow",
+    "mainRefsViaDirect": "Direct",
+    "mainRefsManageBtn": "Assign Rules...",
+    "mainRefsOpenRouting": "Open Routing"
   },
   "chains": {
     "title": "Proxy Chains",
@@ -708,7 +721,23 @@
     "testMenuDirectTitle": "Direct ISP Benchmark",
     "testMenuDirectDesc": "Measure raw ISP bandwidth without proxy for comparison",
     "testSelectedLatencyBtn": "Test Selected ({count})",
-    "lastSpeedTooltip": "Last speed: Down {down} · Up {up}"
+    "lastSpeedTooltip": "Last speed: Down {down} · Up {up}",
+    "groupPolicyGroups": "Policy Groups",
+    "groupAddBtn": "New Group",
+    "groupKindShortFallback": "FB",
+    "groupKindShortUrltest": "AUTO",
+    "groupKindShortAutoSelector": "A+S",
+    "groupKindShortSelector": "SEL",
+    "groupRefPrefix": "Group",
+    "dnsRefTag": "Remote DNS",
+    "groupMissingMember": "Missing member",
+    "groupSwitchMemberHint": "Click to switch active member",
+    "groupMembersTitle": "Group Members",
+    "groupCoreStoppedHint": "Start core to hot-switch members",
+    "ctxSwitchMember": "Switch Member...",
+    "ctxProbeGroup": "Probe Group Now",
+    "ctxEditGroup": "Edit Policy Group",
+    "ctxDeleteGroup": "Delete Policy Group"
   },
   "routing": {
     "title": "Routing",
@@ -1092,7 +1121,12 @@
     "flowCustom": "Custom DNS Rules",
     "flowDirect": "Direct Mode / CN Domains",
     "flowFakeIp": "FakeIP Pool",
-    "flowFinal": "Fallback Remote DNS"
+    "flowFinal": "Fallback Remote DNS",
+    "flowBootstrap": "Bootstrap DNS",
+    "flowSystem": "LAN / Mesh System DNS",
+    "ruleEditSave": "Save",
+    "ruleEditCancel": "Cancel",
+    "ruleEditBtn": "Edit DNS rule"
   },
   "monitor": {
     "title": "Monitor",

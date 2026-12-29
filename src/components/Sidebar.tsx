@@ -1,7 +1,8 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
   AppWindow,
+  ChevronRight,
   Code2,
   GitBranch,
   Globe,
@@ -9,7 +10,9 @@ import {
   Network,
   Server,
   Settings,
+  Split,
   Waypoints,
+  X,
   Zap,
 } from "lucide-react";
 import type { Dict } from "../i18n";
@@ -23,7 +26,12 @@ import type {
   RuntimeKind,
 } from "../types";
 import { useActiveConnectionCount } from "../utils/liveTrafficStore";
-import { delayColorVar, formatLatency, PROTO_BADGES } from "../utils/nodes";
+import {
+  delayColorVar,
+  formatLatency,
+  PROTO_BADGES,
+  type MainExitRefItem,
+} from "../utils/nodes";
 import { NodeLabel } from "./RegionFlag";
 import { SignalBars } from "./SignalBars";
 
@@ -46,6 +54,8 @@ interface SidebarProps {
   mainGroup?: OutboundGroup | null;
   mainGroupState?: LiveGroupStatus | null;
   mainGroupActiveLabel?: string | null;
+  mainExitRefs?: MainExitRefItem[];
+  onManageMainRefs?: () => void;
   mainNodeTesting: boolean;
   onRetestMainNode: () => void;
   onSpeedTestMain?: () => void;
@@ -101,6 +111,8 @@ export function Sidebar({
   mainGroup = null,
   mainGroupState = null,
   mainGroupActiveLabel = null,
+  mainExitRefs = [],
+  onManageMainRefs,
   mainNodeTesting,
   onRetestMainNode,
   onSpeedTestMain,
@@ -110,13 +122,75 @@ export function Sidebar({
   onCopyProxyAddress,
 }: SidebarProps) {
   const [mode, setMode] = useState<SidebarMode>(computeSidebarMode);
+  const [refsPopover, setRefsPopover] = useState<{ x: number; bottom: number } | null>(null);
+  const refsPopoverRef = useRef<HTMLDivElement | null>(null);
+  const refsTriggerRef = useRef<HTMLButtonElement | null>(null);
   const isRouter = runtimeKind === "router";
 
   useEffect(() => {
-    const onResize = () => setMode(computeSidebarMode());
+    const onResize = () => {
+      setMode(computeSidebarMode());
+      setRefsPopover(null);
+    };
     window.addEventListener("resize", onResize);
     return () => window.removeEventListener("resize", onResize);
   }, []);
+
+  useEffect(() => {
+    if (!refsPopover) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setRefsPopover(null);
+    };
+    const onPointer = (e: MouseEvent) => {
+      const target = e.target as Node;
+      if (
+        refsPopoverRef.current &&
+        !refsPopoverRef.current.contains(target) &&
+        (!refsTriggerRef.current || !refsTriggerRef.current.contains(target))
+      ) {
+        setRefsPopover(null);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    window.addEventListener("mousedown", onPointer);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      window.removeEventListener("mousedown", onPointer);
+    };
+  }, [refsPopover]);
+
+  const toggleRefsPopover = (e: React.MouseEvent<HTMLButtonElement>) => {
+    e.stopPropagation();
+    if (refsPopover) {
+      setRefsPopover(null);
+      return;
+    }
+    const rect = e.currentTarget.getBoundingClientRect();
+    const popW = 288;
+    const pad = 12;
+    const x = Math.min(rect.right + 10, window.innerWidth - popW - pad);
+    const bottom = Math.max(pad, window.innerHeight - rect.bottom);
+    setRefsPopover({ x: Math.max(pad, x), bottom });
+  };
+
+  const groupedMainRefs = useMemo(() => {
+    const sections: Array<{
+      kind: MainExitRefItem["kind"];
+      title: string;
+      items: MainExitRefItem[];
+    }> = [
+      { kind: "fallback", title: dict.nav.mainRefsSecFallback, items: [] },
+      { kind: "rule", title: dict.nav.mainRefsSecRules, items: [] },
+      { kind: "app", title: dict.nav.mainRefsSecApps, items: [] },
+      { kind: "port", title: dict.nav.mainRefsSecPorts, items: [] },
+      { kind: "dns", title: dict.nav.mainRefsSecDns, items: [] },
+    ];
+    const byKind = new Map(sections.map((s) => [s.kind, s]));
+    for (const ref of mainExitRefs) {
+      byKind.get(ref.kind)?.items.push(ref);
+    }
+    return sections.filter((s) => s.items.length > 0);
+  }, [dict.nav, mainExitRefs]);
 
   const primaryGroup: NavItemDef[] = isRouter
     ? [
@@ -367,6 +441,28 @@ export function Sidebar({
               <Globe className="h-3.5 w-3.5" strokeWidth={1.6} />
             </button>
           )}
+          {hasActiveExit && (
+            <button
+              ref={refsTriggerRef}
+              type="button"
+              onClick={toggleRefsPopover}
+              title={`${dict.nav.mainRefsTitle} (${mainExitRefs.length})`}
+              aria-label={dict.nav.mainRefsTitle}
+              aria-expanded={Boolean(refsPopover)}
+              className={`relative ui-btn-ghost h-7 w-7 p-0 ${
+                refsPopover
+                  ? "bg-[var(--accent-soft)] text-[var(--accent-focus)]"
+                  : "text-[var(--text-secondary)] hover:text-[var(--accent-focus)]"
+              }`}
+            >
+              <Split className="h-3.5 w-3.5" strokeWidth={1.6} />
+              {mainExitRefs.length > 0 && (
+                <span className="absolute -right-0.5 -top-0.5 flex h-3.5 min-w-[14px] items-center justify-center rounded-full bg-[var(--accent-primary)] px-1 font-mono text-[9px] font-semibold text-[var(--accent-primary-fg)] num-tabular">
+                  {mainExitRefs.length}
+                </span>
+              )}
+            </button>
+          )}
         </div>
       ) : (
         <div className="ui-card space-y-2 p-3">
@@ -500,6 +596,180 @@ export function Sidebar({
               </button>
             </div>
           )}
+
+          {/* Compact Main Exit Rule References Sub-Card */}
+          {hasActiveExit && (
+            <div className="border-t border-[var(--border-hairline)] pt-2">
+              <button
+                ref={refsTriggerRef}
+                type="button"
+                onClick={toggleRefsPopover}
+                aria-expanded={Boolean(refsPopover)}
+                className={`w-full space-y-1.5 rounded-[8px] border px-2 py-1.5 text-left transition-colors cursor-pointer ${
+                  refsPopover
+                    ? "border-[var(--accent-focus)] bg-[var(--accent-soft)]"
+                    : "border-[var(--border-hairline)] bg-[var(--bg-subtle)] hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)]"
+                }`}
+              >
+                <div className="flex items-center justify-between gap-1.5">
+                  <span className="inline-flex min-w-0 items-center gap-1.5 text-[10.5px] font-medium text-[var(--text-secondary)]">
+                    <Split
+                      className="h-3 w-3 shrink-0 text-[var(--accent-focus)]"
+                      strokeWidth={1.6}
+                    />
+                    <span className="truncate">{dict.nav.mainRefsTitle}</span>
+                  </span>
+                  <span className="inline-flex shrink-0 items-center gap-1">
+                    <span className="rounded-[5px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 py-0.2 font-mono text-[10px] font-medium text-[var(--text-primary)] num-tabular">
+                      {mainExitRefs.length}
+                    </span>
+                    <ChevronRight
+                      className={`h-3 w-3 text-[var(--text-tertiary)] transition-transform ${
+                        refsPopover ? "rotate-90 text-[var(--accent-focus)]" : ""
+                      }`}
+                      strokeWidth={1.7}
+                    />
+                  </span>
+                </div>
+
+                {mainExitRefs.length > 0 ? (
+                  <div className="flex items-center gap-1 overflow-hidden">
+                    {mainExitRefs.slice(0, 2).map((ref) => (
+                      <span
+                        key={`${ref.kind}:${ref.id}`}
+                        title={ref.label}
+                        className="max-w-[78px] truncate rounded-[5px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 py-0.2 text-[10px] text-[var(--text-secondary)]"
+                      >
+                        {ref.label}
+                      </span>
+                    ))}
+                    {mainExitRefs.length > 2 && (
+                      <span className="shrink-0 rounded-[5px] border border-[var(--border-strong)] bg-[var(--bg-surface)] px-1 py-0.2 font-mono text-[10px] font-medium text-[var(--text-primary)] num-tabular">
+                        +{mainExitRefs.length - 2}
+                      </span>
+                    )}
+                  </div>
+                ) : (
+                  <div className="truncate text-[10.5px] text-[var(--text-tertiary)]">
+                    {dict.nav.mainRefsEmpty}
+                  </div>
+                )}
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Floating Main Exit Rule References Detail Card */}
+      {refsPopover && hasActiveExit && (
+        <div
+          ref={refsPopoverRef}
+          role="dialog"
+          aria-label={dict.nav.mainRefsTitle}
+          className="ui-popover fixed z-50 w-[288px] space-y-2.5 p-3 text-[12px]"
+          style={{ left: `${refsPopover.x}px`, bottom: `${refsPopover.bottom}px` }}
+        >
+          <div className="flex items-center justify-between gap-2 border-b border-[var(--border-hairline)] pb-2">
+            <div className="min-w-0">
+              <div className="flex items-center gap-1.5">
+                <Split
+                  className="h-3.5 w-3.5 shrink-0 text-[var(--accent-focus)]"
+                  strokeWidth={1.6}
+                />
+                <span className="font-semibold text-[var(--text-primary)]">
+                  {dict.nav.mainRefsTitle}
+                </span>
+                <span className="rounded-[5px] border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-1.5 py-0.2 font-mono text-[10.5px] text-[var(--text-secondary)] num-tabular">
+                  {mainExitRefs.length}
+                </span>
+              </div>
+              <div
+                className="mt-0.5 truncate text-[11px] text-[var(--text-secondary)]"
+                title={activeExitName}
+              >
+                {activeExitName}
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => setRefsPopover(null)}
+              aria-label={dict.nodes.cancel}
+              className="ui-btn-ghost h-6 w-6 shrink-0 p-0 text-[var(--text-secondary)]"
+            >
+              <X className="h-3.5 w-3.5" strokeWidth={1.6} />
+            </button>
+          </div>
+
+          {groupedMainRefs.length === 0 ? (
+            <div className="rounded-[8px] border border-dashed border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-3 py-4 text-center text-[11.5px] text-[var(--text-secondary)]">
+              {dict.nav.mainRefsEmpty}
+            </div>
+          ) : (
+            <div className="max-h-[260px] space-y-2.5 overflow-y-auto overscroll-contain pr-0.5">
+              {groupedMainRefs.map((sec) => (
+                <div key={sec.kind} className="space-y-1">
+                  <div className="flex items-center justify-between text-[10.5px] font-medium text-[var(--text-secondary)]">
+                    <span>{sec.title}</span>
+                    <span className="font-mono num-tabular">{sec.items.length}</span>
+                  </div>
+                  <div className="space-y-1">
+                    {sec.items.map((item) => (
+                      <button
+                        key={`${item.kind}:${item.id}`}
+                        type="button"
+                        onClick={() => {
+                          onSelectTab(item.tab);
+                          setRefsPopover(null);
+                        }}
+                        className="flex w-full items-center justify-between gap-2 rounded-[7px] border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2 py-1 text-left text-[11.5px] text-[var(--text-primary)] transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)] cursor-pointer"
+                      >
+                        <span className="truncate">{item.label}</span>
+                        <span className="flex shrink-0 items-center gap-1">
+                          {item.via !== "implicit" && (
+                            <span className="rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1 py-0.2 text-[10px] text-[var(--text-secondary)]">
+                              {item.via === "follow"
+                                ? dict.nav.mainRefsViaFollow
+                                : dict.nav.mainRefsViaDirect}
+                            </span>
+                          )}
+                          <ChevronRight
+                            className="h-3 w-3 text-[var(--text-tertiary)]"
+                            strokeWidth={1.6}
+                          />
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+
+          <div className="flex items-center justify-between gap-2 border-t border-[var(--border-hairline)] pt-2">
+            <button
+              type="button"
+              onClick={() => {
+                onSelectTab("routing");
+                setRefsPopover(null);
+              }}
+              className="ui-btn-ghost h-7 px-2 text-[11.5px] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+            >
+              {dict.nav.mainRefsOpenRouting}
+            </button>
+            {onManageMainRefs && (
+              <button
+                type="button"
+                onClick={() => {
+                  setRefsPopover(null);
+                  onManageMainRefs();
+                }}
+                className="ui-btn-primary h-7 px-2.5 text-[11.5px]"
+              >
+                <Split className="h-3 w-3" strokeWidth={1.7} />
+                {dict.nav.mainRefsManageBtn}
+              </button>
+            )}
+          </div>
         </div>
       )}
     </aside>

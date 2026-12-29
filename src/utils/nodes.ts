@@ -4,6 +4,8 @@ import type {
   CaptureMode,
   DriverProbeDto,
   InboundPort,
+  LiveGroupStatus,
+  NavTab,
   NodeIR,
   OutboundGroup,
   PrivilegedServiceStatus,
@@ -83,11 +85,201 @@ export function formatRelativeCheckedAt(
   return labels.daysAgo.replace("{n}", String(diffDays));
 }
 
+export const GROUPS_GROUP_ID = "__GROUPS__";
 export const CHAINS_GROUP_ID = "__CHAINS__";
 
 export type NodesListEntry =
+  | { kind: "group"; group: OutboundGroup }
   | { kind: "chain"; chain: ProxyChain }
   | { kind: "node"; node: NodeIR };
+
+export interface MainExitRefItem {
+  kind: "fallback" | "rule" | "app" | "port" | "dns";
+  id: string;
+  label: string;
+  via: "implicit" | "follow" | "direct";
+  tab: NavTab;
+}
+
+export function resolveEffectiveMainTargetId(
+  mainNodeId: string | null | undefined,
+  nodes: NodeIR[],
+  chains: ProxyChain[],
+  groups: OutboundGroup[],
+): string | null {
+  if (mainNodeId) {
+    if (mainNodeId.startsWith("group:")) {
+      const gid = mainNodeId.slice("group:".length);
+      if (groups.some((g) => g.id === gid)) return mainNodeId;
+    } else if (mainNodeId.startsWith("chain:")) {
+      const cid = mainNodeId.slice("chain:".length);
+      if (chains.some((c) => c.id === cid)) return mainNodeId;
+    } else if (nodes.some((n) => n.id === mainNodeId)) {
+      return mainNodeId;
+    }
+  }
+  return nodes[0]?.id ?? null;
+}
+
+export function computeMainExitReferences(input: {
+  mainNodeId: string | null | undefined;
+  routeMode: RouteMode;
+  nodes: NodeIR[];
+  chains: ProxyChain[];
+  groups: OutboundGroup[];
+  rules: SimpleRoutingRule[];
+  appRules: AppProxyRule[];
+  extraPorts: InboundPort[];
+  dnsRemoteDetour: string;
+  isRouter?: boolean;
+  presetTitles: Record<string, string>;
+  labels: {
+    defaultFallback: string;
+    globalTakeover: string;
+    appRefPrefix: string;
+    portRefPrefix: string;
+    dnsRefLabel: string;
+  };
+}): MainExitRefItem[] {
+  const {
+    mainNodeId,
+    routeMode,
+    nodes,
+    chains,
+    groups,
+    rules,
+    appRules,
+    extraPorts,
+    dnsRemoteDetour,
+    isRouter = false,
+    presetTitles,
+    labels,
+  } = input;
+
+  const effectiveMainId = resolveEffectiveMainTargetId(mainNodeId, nodes, chains, groups);
+  if (!effectiveMainId) return [];
+
+  const items: MainExitRefItem[] = [];
+  const seen = new Set<string>();
+  const push = (item: MainExitRefItem) => {
+    const key = `${item.kind}:${item.id}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    items.push(item);
+  };
+
+  const matchesDirectTarget = (raw: string): boolean => {
+    const t = raw.trim();
+    if (!t || t === "main" || t === "follow" || t === "direct" || t === "reject") {
+      return false;
+    }
+    if (effectiveMainId.startsWith("group:") || effectiveMainId.startsWith("chain:")) {
+      return t === effectiveMainId;
+    }
+    return t === effectiveMainId || t === `node:${effectiveMainId}`;
+  };
+
+  if (routeMode === "rule") {
+    push({
+      kind: "fallback",
+      id: "default-fallback",
+      label: labels.defaultFallback,
+      via: "implicit",
+      tab: "routing",
+    });
+  } else if (routeMode === "global") {
+    push({
+      kind: "fallback",
+      id: "global-mode",
+      label: labels.globalTakeover,
+      via: "implicit",
+      tab: "routing",
+    });
+  }
+
+  for (const r of rules) {
+    if (!r.enabled) continue;
+    if (r.target === "main") {
+      push({
+        kind: "rule",
+        id: r.id,
+        label: presetTitles[r.id] ?? r.title,
+        via: "follow",
+        tab: "routing",
+      });
+    } else if (matchesDirectTarget(r.target)) {
+      push({
+        kind: "rule",
+        id: r.id,
+        label: presetTitles[r.id] ?? r.title,
+        via: "direct",
+        tab: "routing",
+      });
+    }
+  }
+
+  for (const a of appRules) {
+    if (!a.enabled) continue;
+    if (a.target === "follow" || a.target === "main") {
+      push({
+        kind: "app",
+        id: a.id,
+        label: `${labels.appRefPrefix}: ${a.name}`,
+        via: "follow",
+        tab: "apps",
+      });
+    } else if (matchesDirectTarget(a.target)) {
+      push({
+        kind: "app",
+        id: a.id,
+        label: `${labels.appRefPrefix}: ${a.name}`,
+        via: "direct",
+        tab: "apps",
+      });
+    }
+  }
+
+  for (const p of extraPorts) {
+    if (!p.enabled) continue;
+    if (p.target === "main") {
+      push({
+        kind: "port",
+        id: p.id,
+        label: `${labels.portRefPrefix}: :${p.port}`,
+        via: "follow",
+        tab: isRouter ? "gateway" : "routing",
+      });
+    } else if (matchesDirectTarget(p.target)) {
+      push({
+        kind: "port",
+        id: p.id,
+        label: `${labels.portRefPrefix}: :${p.port}`,
+        via: "direct",
+        tab: isRouter ? "gateway" : "routing",
+      });
+    }
+  }
+
+  if (dnsRemoteDetour === "main") {
+    push({
+      kind: "dns",
+      id: "dns-remote",
+      label: labels.dnsRefLabel,
+      via: "follow",
+      tab: "dns",
+    });
+  } else if (matchesDirectTarget(dnsRemoteDetour)) {
+    push({
+      kind: "dns",
+      id: "dns-remote",
+      label: labels.dnsRefLabel,
+      via: "direct",
+      tab: "dns",
+    });
+  }
+
+  return items;
+}
 
 export interface ChainHopSummary {
   entryRegion: string | null;
@@ -313,12 +505,65 @@ export function filterAndSortNodesAndChains(
   query: string,
   sortMode: NodeSortMode,
   sortDirection: SortDirection = "asc",
+  outboundGroups: OutboundGroup[] = [],
+  groupStateById?: Map<string, LiveGroupStatus>,
 ): NodesListEntry[] {
   const q = query.trim().toLowerCase();
   const nodeById = new Map(nodes.map((n) => [n.id, n]));
+  const chainById = new Map(chains.map((c) => [c.id, c]));
 
+  const includeGroups = group === "ALL" || group === GROUPS_GROUP_ID;
   const includeChains = group === "ALL" || group === CHAINS_GROUP_ID;
-  const includeNodes = group !== CHAINS_GROUP_ID;
+  const includeNodes = group !== CHAINS_GROUP_ID && group !== GROUPS_GROUP_ID;
+
+  const groupDelayForSort = (g: OutboundGroup): number | null => {
+    const live = groupStateById?.get(g.id);
+    if (live?.delayMs != null && live.delayMs > 0) return live.delayMs;
+    let best: number | null = null;
+    for (const raw of g.members) {
+      const clean = raw.startsWith("node:") ? raw.slice("node:".length) : raw;
+      const ms = clean.startsWith("chain:")
+        ? chainById.get(clean.slice("chain:".length))?.realDelayMs ?? null
+        : nodeById.get(clean)?.realDelayMs ?? null;
+      if (ms != null && ms > 0 && (best === null || ms < best)) {
+        best = ms;
+      }
+    }
+    return best;
+  };
+
+  const matchedGroups: NodesListEntry[] = includeGroups
+    ? outboundGroups
+        .filter((g) => {
+          if (!q) return true;
+          if (
+            g.name.toLowerCase().includes(q) ||
+            g.id.toLowerCase().includes(q) ||
+            g.kind.toLowerCase().includes(q) ||
+            "group".includes(q) ||
+            (g.region ?? "").toLowerCase().includes(q)
+          ) {
+            return true;
+          }
+          return g.members.some((raw) => {
+            const clean = raw.startsWith("node:") ? raw.slice("node:".length) : raw;
+            if (clean.startsWith("chain:")) {
+              const c = chainById.get(clean.slice("chain:".length));
+              return c ? c.name.toLowerCase().includes(q) : clean.toLowerCase().includes(q);
+            }
+            const n = nodeById.get(clean);
+            if (!n) return clean.toLowerCase().includes(q);
+            return (
+              n.remark.toLowerCase().includes(q) ||
+              n.server.toLowerCase().includes(q) ||
+              n.protocol.toLowerCase().includes(q) ||
+              PROTO_BADGES[n.protocol].toLowerCase().includes(q) ||
+              n.region.toLowerCase().includes(q)
+            );
+          });
+        })
+        .map((g) => ({ kind: "group", group: g }))
+    : [];
 
   const matchedChains: NodesListEntry[] = includeChains
     ? chains
@@ -372,12 +617,25 @@ export function filterAndSortNodesAndChains(
         }))
     : [];
 
-  const combined = [...matchedChains, ...matchedNodes];
+  const combined = [...matchedGroups, ...matchedChains, ...matchedNodes];
+
+  const entryDelay = (e: NodesListEntry): number | null | undefined => {
+    if (e.kind === "group") return groupDelayForSort(e.group);
+    if (e.kind === "chain") return e.chain.realDelayMs;
+    return e.node.realDelayMs;
+  };
+  const entryName = (e: NodesListEntry): string => {
+    if (e.kind === "group") return e.group.name;
+    if (e.kind === "chain") return e.chain.name;
+    return e.node.remark;
+  };
+  const kindOrder = (k: NodesListEntry["kind"]): number =>
+    k === "group" ? 0 : k === "chain" ? 1 : 2;
 
   if (sortMode === "delay") {
     return combined.slice().sort((a, b) => {
-      const aDelay = a.kind === "chain" ? a.chain.realDelayMs : a.node.realDelayMs;
-      const bDelay = b.kind === "chain" ? b.chain.realDelayMs : b.node.realDelayMs;
+      const aDelay = entryDelay(a);
+      const bDelay = entryDelay(b);
       const aValid = aDelay != null && aDelay > 0;
       const bValid = bDelay != null && bDelay > 0;
       if (aValid && bValid) {
@@ -387,20 +645,14 @@ export function filterAndSortNodesAndChains(
         const diff = latencySortKey(aDelay) - latencySortKey(bDelay);
         if (diff !== 0) return diff;
       }
-      if (a.kind !== b.kind) return a.kind === "chain" ? -1 : 1;
-      const aName = a.kind === "chain" ? a.chain.name : a.node.remark;
-      const bName = b.kind === "chain" ? b.chain.name : b.node.remark;
-      return NATURAL_COLLATOR.compare(aName, bName);
+      if (a.kind !== b.kind) return kindOrder(a.kind) - kindOrder(b.kind);
+      return NATURAL_COLLATOR.compare(entryName(a), entryName(b));
     });
   }
 
   if (sortMode === "name") {
     const dir = sortDirection === "desc" ? -1 : 1;
-    return combined.slice().sort((a, b) => {
-      const aName = a.kind === "chain" ? a.chain.name : a.node.remark;
-      const bName = b.kind === "chain" ? b.chain.name : b.node.remark;
-      return dir * NATURAL_COLLATOR.compare(aName, bName);
-    });
+    return combined.slice().sort((a, b) => dir * NATURAL_COLLATOR.compare(entryName(a), entryName(b)));
   }
 
   return combined;

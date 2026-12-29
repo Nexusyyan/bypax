@@ -47,7 +47,6 @@ import {
   resolveTargetExit,
 } from "../../utils/nodes";
 import { reorderList, usePointerReorder } from "../../utils/usePointerReorder";
-import { OutboundGroupsPanel } from "./OutboundGroupsPanel";
 import {
   RouteRegressionPanel,
   type RouteRegressionDraftSeed,
@@ -98,11 +97,6 @@ interface RoutingViewProps {
   onSaveRule: (rule: SimpleRoutingRule) => void;
   onBatchSaveRules: (rules: SimpleRoutingRule[]) => void;
   onDeleteRule: (id: string) => void;
-  onSaveGroup?: (group: OutboundGroup) => Promise<void>;
-  onDeleteGroup?: (id: string) => Promise<void>;
-  onSelectGroupMember?: (groupId: string, member: string) => Promise<void>;
-  onProbeGroupNow?: (groupId: string) => Promise<void>;
-  onSelectMainNode?: (id: string) => void;
   onSyncRuleSets: (tags: string[]) => Promise<void>;
   onCloseRuleSetSyncModal: () => void;
   onCancelRuleSetSync: () => Promise<void>;
@@ -146,11 +140,6 @@ export function RoutingView({
   onSaveRule,
   onBatchSaveRules,
   onDeleteRule,
-  onSaveGroup,
-  onDeleteGroup,
-  onSelectGroupMember,
-  onProbeGroupNow,
-  onSelectMainNode,
   onSyncRuleSets,
   onCloseRuleSetSyncModal,
   onCancelRuleSetSync,
@@ -928,25 +917,6 @@ export function RoutingView({
             </div>
           </div>
         </div>
-
-        {/* Custom Outbound Policy & Failover Groups */}
-        {onSaveGroup && onDeleteGroup && onSelectGroupMember && onProbeGroupNow && onSelectMainNode && (
-          <OutboundGroupsPanel
-            dict={dict}
-            nodes={nodes}
-            chains={chains}
-            groups={outboundGroups}
-            groupStates={groupStates}
-            rules={rules}
-            mainNodeId={mainNodeId}
-            coreRunning={coreRunning}
-            onSaveGroup={onSaveGroup}
-            onDeleteGroup={onDeleteGroup}
-            onSelectGroupMember={onSelectGroupMember}
-            onProbeGroupNow={onProbeGroupNow}
-            onSelectMainNode={onSelectMainNode}
-          />
-        )}
 
         {/* Savable Offline Route Regression Cases */}
         <RouteRegressionPanel

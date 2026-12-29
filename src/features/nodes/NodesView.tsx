@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import {
+  Activity,
   AlertCircle,
   AlertTriangle,
   ArrowRight,
@@ -29,7 +30,9 @@ import {
   RotateCcw,
   Search,
   Settings2,
+  ShieldAlert,
   SlidersHorizontal,
+  Sparkles,
   Split,
   Trash2,
   Waypoints,
@@ -49,10 +52,13 @@ import type {
   ImportSummary,
   InboundPort,
   LatencyProgressEvent,
+  LiveGroupStatus,
   NodeIR,
   NodeSubGroupMode,
   OutboundGroup,
+  OutboundGroupKind,
   ProxyChain,
+  RouteMode,
   SimpleRoutingRule,
   SubscriptionCommitResult,
   SubscriptionGroup,
@@ -73,7 +79,9 @@ import {
 } from "../../utils/nodeGrouping";
 import {
   CHAINS_GROUP_ID,
+  GROUPS_GROUP_ID,
   chainRequiresXraySidecar,
+  computeMainExitReferences,
   delayColorVar,
   filterAndSortNodesAndChains,
   formatLatency,
@@ -81,6 +89,7 @@ import {
   nodeRequiresXraySidecar,
   nodeXrayMicroTags,
   PROTO_BADGES,
+  resolveEffectiveMainTargetId,
   resolveTargetExit,
   SAMPLE_SHARE_URIS,
   summarizeChainHops,
@@ -88,6 +97,11 @@ import {
   type NodesListEntry,
   type SortDirection,
 } from "../../utils/nodes";
+import {
+  autoGroupTag,
+  cleanGroupMemberId,
+  resolveOutboundGroupSummary,
+} from "../../utils/outboundGroups";
 import {
   buildNodesGridTemplate,
   clampFixedWidthsToBudget,
@@ -104,6 +118,11 @@ import {
 } from "../../utils/tableColumnFit";
 import { NodeParamForm } from "./NodeParamForm";
 import { NodeRoutingAssignModal } from "./NodeRoutingAssignModal";
+import {
+  OutboundGroupEditorModal,
+  buildMachineQuickFillBuckets,
+  type MachineQuickFillBucket,
+} from "./OutboundGroupEditorModal";
 import { SubscriptionPreviewModal } from "./SubscriptionPreviewModal";
 import { SubscriptionsDialog } from "./SubscriptionsDialog";
 
@@ -178,11 +197,15 @@ function writeLocalGroupPrefs(prefs: Record<string, StoredGroupPref>) {
 
 interface NodesViewProps {
   dict: Dict;
+  routeMode?: RouteMode;
+  isRouter?: boolean;
   coreInfo: CoreInfo;
   xrayInfo: XraySidecarInfo;
   nodes: NodeIR[];
   chains: ProxyChain[];
   outboundGroups?: OutboundGroup[];
+  groupStates?: LiveGroupStatus[];
+  coreRunning?: boolean;
   subscriptions: SubscriptionGroup[];
   subscriptionUndos: SubscriptionUndoInfo[];
   rules: SimpleRoutingRule[];
@@ -207,6 +230,10 @@ interface NodesViewProps {
   onDeleteChain: (id: string) => void;
   onEditChain: (id: string) => void;
   onTestChainDelay: (id: string) => void;
+  onSaveGroup?: (group: OutboundGroup) => Promise<void>;
+  onDeleteGroup?: (id: string) => Promise<void>;
+  onSelectGroupMember?: (groupId: string, member: string) => Promise<void>;
+  onProbeGroupNow?: (groupId: string) => Promise<void>;
   onProbeSingleExitIp: (targetId: string) => Promise<void>;
   onOpenCoreView: () => void;
   onOpenExitIpSettings: () => void;
@@ -275,11 +302,15 @@ function formatExitProviderLabel(provider: string, customLabel: string): string 
 
 export function NodesView({
   dict,
+  routeMode = "rule",
+  isRouter = false,
   coreInfo,
   xrayInfo,
   nodes,
   chains,
   outboundGroups = [],
+  groupStates = [],
+  coreRunning = false,
   subscriptions,
   subscriptionUndos,
   rules,
@@ -304,6 +335,10 @@ export function NodesView({
   onDeleteChain,
   onEditChain,
   onTestChainDelay,
+  onSaveGroup,
+  onDeleteGroup,
+  onSelectGroupMember,
+  onProbeGroupNow,
   onProbeSingleExitIp,
   onOpenCoreView,
   onOpenExitIpSettings,
@@ -409,6 +444,71 @@ export function NodesView({
   // Multi-select routing assignment modal state
   const [assignTarget, setAssignTarget] = useState<NodesListEntry | null>(null);
 
+  // Policy group create/edit modal & inline member switcher popover state
+  const [groupModalOpen, setGroupModalOpen] = useState(false);
+  const [editingGroup, setEditingGroup] = useState<OutboundGroup | null>(null);
+  const [seedGroupMachine, setSeedGroupMachine] = useState<MachineQuickFillBucket | null>(null);
+  const [probingGroupId, setProbingGroupId] = useState<string | null>(null);
+  const [switchingGroupKey, setSwitchingGroupKey] = useState<string | null>(null);
+  const [groupMembersPopover, setGroupMembersPopover] = useState<{
+    groupId: string;
+    x: number;
+    y: number;
+    placeAbove: boolean;
+  } | null>(null);
+  const groupMembersPopoverRef = useRef<HTMLDivElement | null>(null);
+
+  const openCreateGroupModal = (seedMachine?: MachineQuickFillBucket) => {
+    setEditingGroup(null);
+    setSeedGroupMachine(seedMachine ?? null);
+    setGroupModalOpen(true);
+  };
+
+  const openEditGroupModal = (group: OutboundGroup) => {
+    setEditingGroup(group);
+    setSeedGroupMachine(null);
+    setGroupModalOpen(true);
+  };
+
+  const handleProbeGroup = useCallback(
+    async (groupId: string) => {
+      if (!onProbeGroupNow) return;
+      setProbingGroupId(groupId);
+      try {
+        await onProbeGroupNow(groupId);
+      } finally {
+        setProbingGroupId((cur) => (cur === groupId ? null : cur));
+      }
+    },
+    [onProbeGroupNow],
+  );
+
+  const openGroupMembersPopover = (
+    e: React.MouseEvent<HTMLElement>,
+    groupId: string,
+  ) => {
+    e.stopPropagation();
+    if (groupMembersPopover?.groupId === groupId) {
+      setGroupMembersPopover(null);
+      return;
+    }
+    const rect = e.currentTarget.getBoundingClientRect();
+    const popW = 336;
+    const popH = 340;
+    const pad = 12;
+    const x = Math.max(
+      pad,
+      Math.min(rect.left + rect.width / 2 - popW / 2, window.innerWidth - popW - pad),
+    );
+    const placeAbove = rect.bottom + popH + pad > window.innerHeight && rect.top - popH - pad > 0;
+    const y = placeAbove ? rect.top - 6 : rect.bottom + 6;
+    setContextMenu(null);
+    setHeaderMenu(null);
+    setSubTabMenu(null);
+    setExitPopover(null);
+    setGroupMembersPopover({ groupId, x, y, placeAbove });
+  };
+
   const [hoveredTags, setHoveredTags] = useState<{
     tags: string[];
     x: number;
@@ -502,6 +602,7 @@ export function NodesView({
         setHeaderMenu(null);
         setSubTabMenu(null);
         setExitPopover(null);
+        setGroupMembersPopover(null);
       }
     };
     const onPointer = (e: MouseEvent) => {
@@ -518,12 +619,20 @@ export function NodesView({
       if (exitPopover && exitPopoverRef.current && !exitPopoverRef.current.contains(target)) {
         setExitPopover(null);
       }
+      if (
+        groupMembersPopover &&
+        groupMembersPopoverRef.current &&
+        !groupMembersPopoverRef.current.contains(target)
+      ) {
+        setGroupMembersPopover(null);
+      }
     };
     const onWindowBlurOrResize = () => {
       setContextMenu(null);
       setHeaderMenu(null);
       setSubTabMenu(null);
       setExitPopover(null);
+      setGroupMembersPopover(null);
     };
     window.addEventListener("keydown", onKey);
     window.addEventListener("mousedown", onPointer);
@@ -535,11 +644,11 @@ export function NodesView({
       window.removeEventListener("resize", onWindowBlurOrResize);
       window.removeEventListener("blur", onWindowBlurOrResize);
     };
-  }, [contextMenu, headerMenu, subTabMenu, exitPopover]);
+  }, [contextMenu, headerMenu, subTabMenu, exitPopover, groupMembersPopover]);
 
   const openEntryContextMenuAt = (clientX: number, clientY: number, entry: NodesListEntry) => {
     const menuWidth = 236;
-    const menuHeight = entry.kind === "chain" ? 304 : 332;
+    const menuHeight = entry.kind === "group" ? 344 : entry.kind === "chain" ? 304 : 332;
     const pad = 10;
     const x = Math.max(pad, Math.min(clientX, window.innerWidth - menuWidth - pad));
     const y = Math.max(pad, Math.min(clientY, window.innerHeight - menuHeight - pad));
@@ -547,6 +656,7 @@ export function NodesView({
     setHeaderMenu(null);
     setSubTabMenu(null);
     setExitPopover(null);
+    setGroupMembersPopover(null);
     setContextMenu({ entry, x, y });
   };
 
@@ -557,6 +667,37 @@ export function NodesView({
   };
 
   const nodeById = useMemo(() => new Map(nodes.map((n) => [n.id, n])), [nodes]);
+  const chainById = useMemo(() => new Map(chains.map((c) => [c.id, c])), [chains]);
+  const groupStateById = useMemo(
+    () => new Map(groupStates.map((s) => [s.groupId, s])),
+    [groupStates],
+  );
+  const groupKindShortLabels = useMemo<Record<OutboundGroupKind, string>>(
+    () => ({
+      fallback: dict.nodes.groupKindShortFallback,
+      urltest: dict.nodes.groupKindShortUrltest,
+      auto_selector: dict.nodes.groupKindShortAutoSelector,
+      selector: dict.nodes.groupKindShortSelector,
+    }),
+    [dict.nodes],
+  );
+  const groupKindFullLabels = useMemo<Record<OutboundGroupKind, string>>(
+    () => ({
+      fallback: dict.routing.groupKindFallback,
+      urltest: dict.routing.groupKindUrltest,
+      auto_selector: dict.routing.groupKindAutoSelector,
+      selector: dict.routing.groupKindSelector,
+    }),
+    [dict.routing],
+  );
+  const machineQuickFillBuckets = useMemo(
+    () => buildMachineQuickFillBuckets(nodes, dict),
+    [nodes, dict],
+  );
+  const anyGroupFailedOver = useMemo(
+    () => coreRunning && groupStates.some((s) => s.failedOver),
+    [coreRunning, groupStates],
+  );
 
   const subByName = useMemo(() => {
     const map = new Map<string, SubscriptionGroup>();
@@ -593,10 +734,16 @@ export function NodesView({
   orderedNodeGroupNamesRef.current = orderedNodeGroupNames;
 
   const groups = useMemo(() => {
-    return chains.length > 0
-      ? ["ALL", CHAINS_GROUP_ID, ...orderedNodeGroupNames]
-      : ["ALL", ...orderedNodeGroupNames];
-  }, [orderedNodeGroupNames, chains.length]);
+    const list: string[] = ["ALL"];
+    if (outboundGroups.length > 0 || Boolean(onSaveGroup)) {
+      list.push(GROUPS_GROUP_ID);
+    }
+    if (chains.length > 0) {
+      list.push(CHAINS_GROUP_ID);
+    }
+    list.push(...orderedNodeGroupNames);
+    return list;
+  }, [orderedNodeGroupNames, chains.length, outboundGroups.length, onSaveGroup]);
 
   useEffect(() => {
     return () => {
@@ -823,8 +970,19 @@ export function NodesView({
         query,
         sortMode,
         sortDirection,
+        outboundGroups,
+        groupStateById,
       ),
-    [nodes, chains, activeGroup, query, sortMode, sortDirection],
+    [
+      nodes,
+      chains,
+      activeGroup,
+      query,
+      sortMode,
+      sortDirection,
+      outboundGroups,
+      groupStateById,
+    ],
   );
 
   const regionNames = dict.routing.regions as Record<string, string>;
@@ -834,8 +992,17 @@ export function NodesView({
         regionNames,
         otherLabel: dict.nodes.groupOther,
         chainsLabel: dict.nodes.groupChains,
+        groupsLabel: dict.nodes.groupPolicyGroups,
       }),
-    [visibleEntries, subGroupMode, customGroupRule, regionNames, dict.nodes.groupOther, dict.nodes.groupChains],
+    [
+      visibleEntries,
+      subGroupMode,
+      customGroupRule,
+      regionNames,
+      dict.nodes.groupOther,
+      dict.nodes.groupChains,
+      dict.nodes.groupPolicyGroups,
+    ],
   );
 
   const isGrouped = subGroupMode !== "none" && groupingResult.sections.length > 0;
@@ -872,9 +1039,23 @@ export function NodesView({
     [visibleEntries],
   );
 
+  const visibleGroupIds = useMemo(
+    () =>
+      visibleEntries
+        .filter((e): e is { kind: "group"; group: OutboundGroup } => e.kind === "group")
+        .map((e) => e.group.id),
+    [visibleEntries],
+  );
+
   const visibleSpeedTargetIds = useMemo(
     () =>
-      visibleEntries.map((e) => (e.kind === "chain" ? `chain:${e.chain.id}` : e.node.id)),
+      visibleEntries.map((e) =>
+        e.kind === "group"
+          ? `group:${e.group.id}`
+          : e.kind === "chain"
+            ? `chain:${e.chain.id}`
+            : e.node.id,
+      ),
     [visibleEntries],
   );
 
@@ -973,14 +1154,25 @@ export function NodesView({
     if (selectedSpeedIds.length === 0) return;
     const nodeIds: string[] = [];
     const chainIds: string[] = [];
+    const groupIds: string[] = [];
     for (const id of selectedSpeedIds) {
-      if (id.startsWith("chain:")) chainIds.push(id.slice("chain:".length));
+      if (id.startsWith("group:")) groupIds.push(id.slice("group:".length));
+      else if (id.startsWith("chain:")) chainIds.push(id.slice("chain:".length));
       else nodeIds.push(id);
     }
     setBatchSpeedMode(false);
     setSelectedSpeedIds([]);
-    onRunRealDelayTest(nodeIds, chainIds);
-  }, [onRunRealDelayTest, selectedSpeedIds]);
+    if (nodeIds.length > 0 || chainIds.length > 0) {
+      onRunRealDelayTest(nodeIds, chainIds);
+    }
+    if (groupIds.length > 0 && onProbeGroupNow) {
+      void (async () => {
+        for (const gid of groupIds) {
+          await handleProbeGroup(gid);
+        }
+      })();
+    }
+  }, [handleProbeGroup, onProbeGroupNow, onRunRealDelayTest, selectedSpeedIds]);
 
   const runSelectedBandwidthTest = useCallback(() => {
     if (selectedSpeedIds.length === 0) return;
@@ -989,6 +1181,11 @@ export function NodesView({
     setSelectedSpeedIds([]);
     onRunSpeedTest(targets);
   }, [onRunSpeedTest, selectedSpeedIds]);
+
+  const effectiveMainTargetId = useMemo(
+    () => resolveEffectiveMainTargetId(mainNodeId, nodes, chains, outboundGroups),
+    [mainNodeId, nodes, chains, outboundGroups],
+  );
 
   const ruleUsageMap = useMemo(() => {
     const map = new Map<string, string[]>();
@@ -1011,17 +1208,19 @@ export function NodesView({
       }
       const res = resolveTargetExit(r.target, nodes, mainNodeId, labels, chains, outboundGroups);
       const title = presets[r.id] ?? r.title;
-      if (res.kind === "chain" && res.chain) {
+      if (res.kind === "group" && res.group) {
+        pushTag(`group:${res.group.id}`, title);
+      } else if (res.kind === "chain" && res.chain) {
         pushTag(`chain:${res.chain.id}`, title);
-      } else if (res.kind === "group") {
-        // OutboundGroup rules belong to the machine group rather than any single fallback node.
       } else if (res.node) {
         pushTag(res.node.id, title);
       }
     }
     for (const a of appRules) {
       if (!a.enabled) continue;
-      if (a.target.startsWith("chain:")) {
+      if (a.target.startsWith("group:")) {
+        pushTag(a.target, `${dict.nodes.appRefPrefix}: ${a.name}`);
+      } else if (a.target.startsWith("chain:")) {
         pushTag(a.target, `${dict.nodes.appRefPrefix}: ${a.name}`);
       } else if (a.target.startsWith("node:")) {
         pushTag(a.target.slice("node:".length), `${dict.nodes.appRefPrefix}: ${a.name}`);
@@ -1031,7 +1230,7 @@ export function NodesView({
     }
     for (const p of extraPorts) {
       if (!p.enabled) continue;
-      if (p.target.startsWith("chain:")) {
+      if (p.target.startsWith("group:") || p.target.startsWith("chain:")) {
         pushTag(p.target, `${dict.nodes.portRefPrefix}: :${p.port}`);
       } else {
         const clean = p.target.replace(/^node:/, "");
@@ -1046,8 +1245,71 @@ export function NodesView({
         pushTag(hopId, refLabel);
       }
     }
+    for (const g of outboundGroups) {
+      const refLabel = `${dict.nodes.groupRefPrefix}: ${g.name}`;
+      for (const rawMember of g.members) {
+        const clean = cleanGroupMemberId(rawMember);
+        pushTag(clean, refLabel);
+      }
+    }
+    // Direct Remote DNS detour attribution
+    if (
+      dnsRemoteDetour &&
+      dnsRemoteDetour !== "main" &&
+      dnsRemoteDetour !== "direct" &&
+      !dnsRemoteDetour.startsWith("auto:")
+    ) {
+      if (dnsRemoteDetour.startsWith("group:") || dnsRemoteDetour.startsWith("chain:")) {
+        pushTag(dnsRemoteDetour, dict.nodes.dnsRefTag);
+      } else {
+        const clean = dnsRemoteDetour.replace(/^node:/, "");
+        if (nodeById.has(clean)) {
+          pushTag(clean, dict.nodes.dnsRefTag);
+        }
+      }
+    }
+    // Main Exit references (default fallback + explicit follow/main rules/apps/ports/DNS)
+    if (effectiveMainTargetId) {
+      const mainRefs = computeMainExitReferences({
+        mainNodeId,
+        routeMode,
+        nodes,
+        chains,
+        groups: outboundGroups,
+        rules,
+        appRules,
+        extraPorts,
+        dnsRemoteDetour,
+        isRouter,
+        presetTitles: presets,
+        labels: {
+          defaultFallback: dict.nav.mainRefsDefaultFallback,
+          globalTakeover: dict.nav.mainRefsGlobalMode,
+          appRefPrefix: dict.nodes.appRefPrefix,
+          portRefPrefix: dict.nodes.portRefPrefix,
+          dnsRefLabel: dict.nodes.dnsRefTag,
+        },
+      });
+      for (const ref of mainRefs) {
+        pushTag(effectiveMainTargetId, ref.label);
+      }
+    }
     return map;
-  }, [rules, appRules, extraPorts, nodes, chains, outboundGroups, mainNodeId, nodeById, dict]);
+  }, [
+    rules,
+    appRules,
+    extraPorts,
+    nodes,
+    chains,
+    outboundGroups,
+    mainNodeId,
+    effectiveMainTargetId,
+    routeMode,
+    dnsRemoteDetour,
+    isRouter,
+    nodeById,
+    dict,
+  ]);
 
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const virtualizer = useVirtualizer({
@@ -1121,13 +1383,26 @@ export function NodesView({
         actions: dict.nodes.colAction,
       },
       nodeById,
+      chainById,
+      groupStateById,
+      coreRunning,
+      groupKindLabels: groupKindShortLabels,
       ruleUsageMap,
       xrayInstalled: xrayInfo.installed,
       needsXrayLabel: dict.nodes.needsXrayChip,
       activeBtnLabel: dict.nodes.actActive,
       useBtnLabel: dict.nodes.actUse,
     }),
-    [dict.nodes, nodeById, ruleUsageMap, xrayInfo.installed],
+    [
+      dict.nodes,
+      nodeById,
+      chainById,
+      groupStateById,
+      coreRunning,
+      groupKindShortLabels,
+      ruleUsageMap,
+      xrayInfo.installed,
+    ],
   );
 
   const handleAutoFitSingleColumn = useCallback(
@@ -1288,6 +1563,23 @@ export function NodesView({
     exitIp: ExitIpInfo;
   } | null>(() => {
     if (!exitPopover) return null;
+    if (exitPopover.targetId.startsWith("group:")) {
+      const groupId = exitPopover.targetId.slice("group:".length);
+      const grp = outboundGroups.find((g) => g.id === groupId);
+      if (!grp) return null;
+      const summary = resolveOutboundGroupSummary(
+        grp,
+        groupStateById.get(grp.id),
+        nodeById,
+        chainById,
+        coreRunning,
+      );
+      if (!summary.exitIp) return null;
+      const label = summary.activeMember
+        ? `${grp.name} \u00b7 ${summary.activeMember.info.label}`
+        : grp.name;
+      return { targetId: exitPopover.targetId, name: label, exitIp: summary.exitIp };
+    }
     if (exitPopover.targetId.startsWith("chain:")) {
       const chainId = exitPopover.targetId.slice("chain:".length);
       const chain = chains.find((c) => c.id === chainId);
@@ -1297,7 +1589,7 @@ export function NodesView({
     const node = nodeById.get(exitPopover.targetId);
     if (!node?.exitIp) return null;
     return { targetId: node.id, name: node.remark, exitIp: node.exitIp };
-  }, [chains, exitPopover, nodeById]);
+  }, [chains, chainById, coreRunning, exitPopover, groupStateById, nodeById, outboundGroups]);
 
   const openSubEditCard = (subId: string) => {
     setFocusedSubId(subId);
@@ -1514,9 +1806,22 @@ export function NodesView({
     return nodes.find((n) => n.id === id) ?? null;
   }, [testProgress?.latest?.nodeId, nodes]);
   const latestDelayMs = testProgress?.latest?.delayMs ?? null;
-  const isAnyTesting = testingLatency || testingChainId !== null;
-  const hasAnyItems = nodes.length > 0 || chains.length > 0;
-  const showToolbarStrip = hasAnyItems || subscriptions.length > 0;
+  const isAnyTesting = testingLatency || testingChainId !== null || probingGroupId !== null;
+  const hasAnyItems = nodes.length > 0 || chains.length > 0 || outboundGroups.length > 0;
+  const showToolbarStrip = hasAnyItems || subscriptions.length > 0 || Boolean(onSaveGroup);
+
+  const runVisibleLatencyTests = () => {
+    if (visibleNodeIds.length > 0 || visibleChainIds.length > 0) {
+      onRunRealDelayTest(visibleNodeIds, visibleChainIds);
+    }
+    if (visibleGroupIds.length > 0 && onProbeGroupNow) {
+      void (async () => {
+        for (const gid of visibleGroupIds) {
+          await handleProbeGroup(gid);
+        }
+      })();
+    }
+  };
 
   return (
     <section className="flex min-h-0 flex-1 flex-col overflow-hidden">
@@ -1541,7 +1846,7 @@ export function NodesView({
                 if (batchSpeedMode && selectedSpeedIds.length > 0) {
                   runSelectedLatencyTest();
                 } else {
-                  onRunRealDelayTest(visibleNodeIds, visibleChainIds);
+                  runVisibleLatencyTests();
                 }
               }}
               className={`${
@@ -1620,7 +1925,7 @@ export function NodesView({
                   disabled={isAnyTesting || visibleEntries.length === 0}
                   onClick={() => {
                     closeTestMenu(false);
-                    onRunRealDelayTest(visibleNodeIds, visibleChainIds);
+                    runVisibleLatencyTests();
                   }}
                   className="flex w-full items-start gap-2.5 rounded-[9px] px-2.5 py-2 text-left transition-colors hover:bg-[var(--bg-hover)] focus-visible:bg-[var(--bg-hover)] disabled:opacity-45 cursor-pointer disabled:cursor-not-allowed"
                 >
@@ -1747,26 +2052,96 @@ export function NodesView({
             <div className="flex min-w-0 flex-wrap items-center gap-1.5" role="tablist">
               {groups.map((g) => {
                 const active = activeGroup === g;
+                const isGroupsTab = g === GROUPS_GROUP_ID;
                 const isChainsGroup = g === CHAINS_GROUP_ID;
                 const linkedSub =
-                  g !== "ALL" && !isChainsGroup ? subByName.get(g) ?? null : null;
+                  g !== "ALL" && !isChainsGroup && !isGroupsTab ? subByName.get(g) ?? null : null;
                 const isSubRefreshing = Boolean(linkedSub && refreshingSubId === linkedSub.id);
                 const isSubFailed = Boolean(linkedSub && failedSubIds.has(linkedSub.id));
                 const isReorderable =
-                  g !== "ALL" && !isChainsGroup && orderedNodeGroupNames.length > 1;
+                  g !== "ALL" &&
+                  !isChainsGroup &&
+                  !isGroupsTab &&
+                  orderedNodeGroupNames.length > 1;
                 const isDraggingThis = activeTabDrag?.group === g;
                 const count =
                   g === "ALL"
-                    ? nodes.length + chains.length
-                    : isChainsGroup
-                      ? chains.length
-                      : nodes.filter((n) => n.group === g).length;
+                    ? nodes.length + chains.length + outboundGroups.length
+                    : isGroupsTab
+                      ? outboundGroups.length
+                      : isChainsGroup
+                        ? chains.length
+                        : nodes.filter((n) => n.group === g).length;
                 const label =
                   g === "ALL"
                     ? dict.nodes.groupAll
-                    : isChainsGroup
-                      ? dict.nodes.groupChains
-                      : g;
+                    : isGroupsTab
+                      ? dict.nodes.groupPolicyGroups
+                      : isChainsGroup
+                        ? dict.nodes.groupChains
+                        : g;
+
+                if (isGroupsTab) {
+                  return (
+                    <div
+                      key={g}
+                      role="tab"
+                      tabIndex={0}
+                      aria-selected={active}
+                      data-group-tab={g}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" || e.key === " ") {
+                          if ((e.target as HTMLElement).tagName !== "BUTTON") {
+                            e.preventDefault();
+                            setActiveGroup(g);
+                          }
+                        }
+                      }}
+                      onClick={() => setActiveGroup(g)}
+                      className={`group inline-flex select-none whitespace-nowrap items-center gap-1.5 rounded-[9px] px-2.5 py-1 text-[12px] font-medium transition-colors cursor-pointer ${
+                        active
+                          ? "border border-transparent bg-[var(--accent-primary)] text-[var(--accent-primary-fg)]"
+                          : "border border-[var(--border-hairline)] bg-[var(--bg-subtle)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                      }`}
+                    >
+                      <Layers
+                        className="h-3 w-3 shrink-0"
+                        style={{ color: active ? "currentColor" : "var(--accent-focus)" }}
+                        strokeWidth={1.6}
+                      />
+                      <span className="shrink-0 whitespace-nowrap">{label}</span>
+                      <span className="shrink-0 font-mono text-[11.5px] opacity-75 num-tabular">
+                        {count}
+                      </span>
+                      {anyGroupFailedOver && (
+                        <span
+                          aria-hidden="true"
+                          title={dict.routing.groupStatusFailedOver}
+                          className="h-1.5 w-1.5 shrink-0 rounded-full"
+                          style={{ backgroundColor: "var(--warning-dot)" }}
+                        />
+                      )}
+                      {onSaveGroup && (
+                        <button
+                          type="button"
+                          aria-label={dict.nodes.groupAddBtn}
+                          title={dict.nodes.groupAddBtn}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            openCreateGroupModal();
+                          }}
+                          className={`-mr-1 flex h-5 w-5 shrink-0 items-center justify-center rounded-[5px] transition-colors cursor-pointer ${
+                            active
+                              ? "hover:bg-[var(--bg-surface)]/15"
+                              : "text-[var(--text-secondary)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)]"
+                          }`}
+                        >
+                          <Plus className="h-3 w-3" strokeWidth={1.8} />
+                        </button>
+                      )}
+                    </div>
+                  );
+                }
 
                 if (linkedSub) {
                   return (
@@ -2307,7 +2682,55 @@ export function NodesView({
 
       {/* Empty State OR @container Virtualized Table (Flat or Grouped) */}
       {visibleEntries.length === 0 ? (
-        hasAnyItems ? (
+        activeGroup === GROUPS_GROUP_ID && !query.trim() ? (
+          <div className="flex flex-1 flex-col items-center justify-center gap-3 p-8 text-center">
+            <div className="flex h-11 w-11 items-center justify-center rounded-[14px] border border-[var(--border-hairline)] bg-[var(--bg-subtle)] text-[var(--accent-focus)]">
+              <Layers className="h-5 w-5" strokeWidth={1.6} />
+            </div>
+            <div className="text-[14px] font-semibold text-[var(--text-primary)]">
+              {dict.routing.groupsEmptyTitle}
+            </div>
+            <p className="max-w-lg text-[12px] leading-relaxed text-[var(--text-secondary)]">
+              {dict.routing.groupsEmptyDesc}
+            </p>
+            {onSaveGroup && (
+              <div className="mt-1 flex flex-wrap items-center justify-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => openCreateGroupModal()}
+                  className="ui-btn-primary h-8.5 px-3.5"
+                >
+                  <Plus className="h-3.5 w-3.5" strokeWidth={1.7} />
+                  {dict.nodes.groupAddBtn}
+                </button>
+              </div>
+            )}
+            {onSaveGroup && machineQuickFillBuckets.length > 0 && (
+              <div className="mt-2 flex flex-wrap items-center justify-center gap-1.5">
+                <span className="inline-flex items-center gap-1 text-[11px] text-[var(--text-secondary)]">
+                  <Sparkles className="h-3 w-3 text-[var(--accent-focus)]" strokeWidth={1.6} />
+                  {dict.routing.groupQuickMachineLabel}:
+                </span>
+                {machineQuickFillBuckets.slice(0, 6).map((bucket) => (
+                  <button
+                    key={bucket.key}
+                    type="button"
+                    onClick={() => openCreateGroupModal(bucket)}
+                    className="inline-flex items-center gap-1.5 rounded-[8px] border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--text-primary)] transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)] cursor-pointer"
+                  >
+                    {bucket.region && bucket.region !== "OTHER" && (
+                      <RegionFlag code={bucket.region} size="xs" />
+                    )}
+                    <span>{bucket.label}</span>
+                    <span className="font-mono text-[10.5px] text-[var(--text-secondary)] num-tabular">
+                      {bucket.nodes.length}
+                    </span>
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+        ) : hasAnyItems ? (
           <div className="flex flex-1 flex-col items-center justify-center gap-2.5 p-8 text-center">
             <div className="flex h-11 w-11 items-center justify-center rounded-[14px] border border-[var(--border-hairline)] bg-[var(--bg-subtle)] text-[var(--text-secondary)]">
               <Search className="h-5 w-5" strokeWidth={1.5} />
@@ -2584,6 +3007,7 @@ export function NodesView({
               if (headerMenu) setHeaderMenu(null);
               if (subTabMenu) setSubTabMenu(null);
               if (exitPopover) setExitPopover(null);
+              if (groupMembersPopover) setGroupMembersPopover(null);
             }}
             className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden outline-none"
           >
@@ -2653,7 +3077,16 @@ export function NodesView({
                           disabled={isAnyTesting}
                           onClick={(e) => {
                             e.stopPropagation();
-                            onRunRealDelayTest(sec.nodeIds, sec.chainIds);
+                            if (sec.nodeIds.length > 0 || sec.chainIds.length > 0) {
+                              onRunRealDelayTest(sec.nodeIds, sec.chainIds);
+                            }
+                            if (sec.groupIds && sec.groupIds.length > 0 && onProbeGroupNow) {
+                              void (async () => {
+                                for (const gid of sec.groupIds!) {
+                                  await handleProbeGroup(gid);
+                                }
+                              })();
+                            }
                           }}
                           className="ui-btn-ghost h-6 px-2 text-[11px] text-[var(--text-secondary)]"
                         >
@@ -2666,6 +3099,452 @@ export function NodesView({
                 }
 
                 const entry = rowItem.entry;
+
+                if (entry.kind === "group") {
+                  const grp = entry.group;
+                  const targetId = `group:${grp.id}`;
+                  const isMain = targetId === mainNodeId;
+                  const isContextTarget =
+                    contextMenu?.entry.kind === "group" &&
+                    contextMenu.entry.group.id === grp.id;
+                  const tags = ruleUsageMap.get(targetId) ?? [];
+                  const live = groupStateById.get(grp.id) ?? null;
+                  const summary = resolveOutboundGroupSummary(
+                    grp,
+                    live,
+                    nodeById,
+                    chainById,
+                    coreRunning,
+                  );
+                  const displayMs = summary.displayDelayMs;
+                  const isProbingThis = probingGroupId === grp.id;
+                  const kindShort = groupKindShortLabels[grp.kind];
+                  const kindFull = groupKindFullLabels[grp.kind];
+                  const grpExit = summary.exitIp;
+                  const grpRemarkIso = normalizeIsoCode(
+                    grp.region ?? summary.activeMember?.info.region ?? null,
+                  );
+                  const grpVerifiedIso = normalizeIsoCode(grpExit?.countryCode);
+                  const grpExitMismatch = Boolean(
+                    grpRemarkIso && grpVerifiedIso && grpRemarkIso !== grpVerifiedIso,
+                  );
+                  const isProbingGrpExit = probingExitTargetId === targetId;
+                  const isSpeedSelected = batchSpeedMode && selectedSpeedSet.has(targetId);
+                  const grpSpeed = summary.speedTest;
+                  const activeLabel =
+                    summary.activeMember?.info.label ??
+                    dict.gateway.groupMembersCount.replace("{count}", String(grp.members.length));
+
+                  return (
+                    <div
+                      key={targetId}
+                      tabIndex={0}
+                      onClick={() => {
+                        if (batchSpeedMode) toggleSpeedTarget(targetId);
+                      }}
+                      onDoubleClick={() => {
+                        if (!batchSpeedMode) onSelectMainNode(targetId);
+                      }}
+                      onContextMenu={(e) => openEntryContextMenu(e, entry)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") {
+                          if (batchSpeedMode) toggleSpeedTarget(targetId);
+                          else onSelectMainNode(targetId);
+                        }
+                      }}
+                      style={{
+                        position: "absolute",
+                        top: 0,
+                        left: 0,
+                        width: "100%",
+                        height: `${vRow.size}px`,
+                        transform: `translateY(${vRow.start}px)`,
+                        backgroundColor:
+                          isSpeedSelected || isMain
+                            ? "var(--accent-soft)"
+                            : isContextTarget
+                              ? "var(--bg-hover)"
+                              : undefined,
+                      }}
+                      className={`group nodes-grid relative border-b border-[var(--border-hairline)] px-4 text-[12.5px] transition-colors cursor-pointer lg:px-5 ${
+                        isSpeedSelected || isMain || isContextTarget ? "" : "hover:bg-[var(--bg-hover)]"
+                      }`}
+                    >
+                      {/* Col 1: Group Name & Status */}
+                      <div className="flex min-w-0 flex-col justify-center overflow-hidden">
+                        <div className="flex min-w-0 items-center gap-2">
+                          {batchSpeedMode ? (
+                            <span
+                              role="checkbox"
+                              aria-checked={isSpeedSelected}
+                              className={`flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded-[4px] border transition-colors ${
+                                isSpeedSelected
+                                  ? "border-[var(--accent-focus)] bg-[var(--accent-focus)] text-white"
+                                  : "border-[var(--border-strong)] bg-[var(--bg-surface)]"
+                              }`}
+                            >
+                              {isSpeedSelected && <Check className="h-2.5 w-2.5" strokeWidth={2.5} />}
+                            </span>
+                          ) : (
+                            <span
+                              className="h-1.5 w-1.5 shrink-0 rounded-full"
+                              style={{
+                                backgroundColor: summary.failedOver
+                                  ? "var(--warning-dot)"
+                                  : isMain
+                                    ? "var(--accent-focus)"
+                                    : "var(--border-strong)",
+                              }}
+                            />
+                          )}
+                          {grp.region && grp.region !== "OTHER" ? (
+                            <RegionFlag code={grp.region} size="xs" />
+                          ) : (
+                            <Layers
+                              className="h-3.5 w-3.5 shrink-0 text-[var(--accent-focus)]"
+                              strokeWidth={1.6}
+                            />
+                          )}
+                          <span
+                            className="min-w-0 flex-1 truncate font-medium text-[var(--text-primary)]"
+                            title={grp.name}
+                          >
+                            {grp.name}
+                          </span>
+                          {summary.failedOver && (
+                            <span
+                              title={dict.routing.groupStatusFailedOver}
+                              className="inline-flex shrink-0 items-center gap-1 rounded-[5px] border px-1.5 py-0.2 text-[10.5px] font-medium"
+                              style={{
+                                borderColor: "var(--warning-border)",
+                                backgroundColor: "var(--warning-bg)",
+                                color: "var(--warning-text)",
+                              }}
+                            >
+                              <ShieldAlert className="h-3 w-3 shrink-0" strokeWidth={1.7} />
+                              <span className="hidden sm:inline">
+                                {dict.routing.groupStatusFailedOver}
+                              </span>
+                            </span>
+                          )}
+                          {summary.missingCount > 0 && (
+                            <span
+                              title={dict.nodes.groupMissingMember}
+                              className="inline-flex shrink-0 items-center gap-1 rounded-[6px] border px-1.5 py-0.5 text-[11px] font-medium"
+                              style={{
+                                borderColor: "var(--danger-border)",
+                                backgroundColor: "var(--danger-bg)",
+                                color: "var(--danger-text-on-bg)",
+                              }}
+                            >
+                              <AlertTriangle className="h-3 w-3 shrink-0" strokeWidth={1.6} />
+                              <span className="hidden sm:inline">
+                                {dict.nodes.groupMissingMember}
+                              </span>
+                            </span>
+                          )}
+                          <span
+                            title={dict.nodes.groupPolicyGroups}
+                            className="hidden shrink-0 max-w-[96px] truncate rounded-[6px] border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-1.5 py-0.5 text-[11.5px] text-[var(--text-secondary)] xl:inline-block"
+                          >
+                            {dict.nodes.groupPolicyGroups}
+                          </span>
+                        </div>
+
+                        <div className="nodes-subline-meta items-center gap-1.5 pl-3.5 text-[11.5px] text-[var(--text-secondary)]">
+                          <span className="nodes-subline-proto rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-1 font-mono text-[11.5px] text-[var(--text-secondary)]">
+                            {kindShort} {grp.members.length}
+                          </span>
+                          <span className="truncate font-mono" title={activeLabel}>
+                            {activeLabel}
+                          </span>
+                        </div>
+                      </div>
+
+                      {/* Col 2: Strategy Kind + Member Count */}
+                      <div className="nodes-col-proto flex min-w-0 items-center gap-1 overflow-hidden">
+                        <span
+                          title={`${kindFull} (${grp.members.length})`}
+                          className="inline-flex shrink-0 items-center gap-1 rounded-[6px] border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-1.5 py-0.5 font-mono text-[11.5px] font-medium text-[var(--text-primary)] num-tabular"
+                        >
+                          <Layers
+                            className="h-2.5 w-2.5 shrink-0 text-[var(--accent-focus)]"
+                            strokeWidth={1.7}
+                          />
+                          <span>
+                            {kindShort} {grp.members.length}
+                          </span>
+                        </span>
+                      </div>
+
+                      {/* Col 3: Active Member & Click-to-Switch Trigger */}
+                      <div className="nodes-col-server min-w-0">
+                        <button
+                          type="button"
+                          onClick={(e) => openGroupMembersPopover(e, grp.id)}
+                          title={`${dict.nodes.groupSwitchMemberHint}: ${activeLabel}`}
+                          className="inline-flex max-w-full items-center gap-1.5 rounded-[6px] px-1.5 py-0.5 text-left text-[11.5px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)] cursor-pointer"
+                        >
+                          <span
+                            className="h-1.5 w-1.5 shrink-0 rounded-full"
+                            style={{
+                              backgroundColor: summary.failedOver
+                                ? "var(--warning-dot)"
+                                : summary.isLiveActive
+                                  ? "var(--success-dot)"
+                                  : "var(--text-tertiary)",
+                            }}
+                          />
+                          <span className="min-w-0 truncate font-mono text-[var(--text-primary)]">
+                            {activeLabel}
+                          </span>
+                          {summary.measuredCount > 0 && (
+                            <span className="shrink-0 font-mono text-[10.5px] text-[var(--text-secondary)] num-tabular">
+                              {summary.healthyCount}/{grp.members.length}
+                            </span>
+                          )}
+                          <ChevronDown
+                            className="h-3 w-3 shrink-0 text-[var(--text-tertiary)]"
+                            strokeWidth={1.7}
+                          />
+                        </button>
+                      </div>
+
+                      {/* Col 4: Rule References */}
+                      <div className="nodes-col-rules min-w-0">
+                        {tags.length > 0 ? (
+                          <div
+                            className="flex items-center gap-1"
+                            onMouseEnter={(e) => {
+                              const r = e.currentTarget.getBoundingClientRect();
+                              const placeBelow = r.top < 150;
+                              setHoveredTags({
+                                tags,
+                                x: Math.max(
+                                  140,
+                                  Math.min(r.left + r.width / 2, window.innerWidth - 140),
+                                ),
+                                y: placeBelow ? r.bottom + 6 : r.top - 6,
+                                placeBelow,
+                              });
+                            }}
+                            onMouseLeave={() => setHoveredTags(null)}
+                          >
+                            <span
+                              title={tags.join(", ")}
+                              className="max-w-[82px] truncate rounded-[6px] border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-1.5 py-0.5 text-[11.5px] text-[var(--text-secondary)]"
+                            >
+                              {compactRuleTag(tags[0])}
+                            </span>
+                            {tags.length > 1 && (
+                              <span className="shrink-0 rounded-[6px] border border-[var(--border-strong)] bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono text-[11.5px] font-medium num-tabular text-[var(--text-primary)]">
+                                +{tags.length - 1}
+                              </span>
+                            )}
+                          </div>
+                        ) : (
+                          <span
+                            className={`text-[11.5px] ${
+                              isMain
+                                ? "text-[var(--text-secondary)]"
+                                : "text-[var(--text-tertiary)]"
+                            }`}
+                          >
+                            --
+                          </span>
+                        )}
+                      </div>
+
+                      {/* Col 5: Active Member Verified Exit IP */}
+                      <div className="nodes-col-exit flex min-w-0 items-center">
+                        {grpExit ? (
+                          <button
+                            type="button"
+                            onClick={(e) => openExitDetailsPopover(e, targetId, grpRemarkIso)}
+                            title={
+                              grpExitMismatch && grpRemarkIso && grpVerifiedIso
+                                ? dict.nodes.exitMismatchWarn
+                                    .replace("{remark}", grpRemarkIso)
+                                    .replace("{actual}", grpVerifiedIso)
+                                : `${grpExit.ip}${grpExit.city ? ` (${grpExit.city})` : ""}`
+                            }
+                            className="relative inline-flex max-w-full items-center gap-1 rounded-[6px] border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-1.5 py-0.5 font-mono text-[11px] font-medium text-[var(--text-primary)] transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)] cursor-pointer"
+                          >
+                            {isProbingGrpExit ? (
+                              <Loader2
+                                className="h-3 w-3 shrink-0 animate-spin text-[var(--accent-focus)]"
+                                strokeWidth={1.8}
+                              />
+                            ) : (
+                              <RegionFlag
+                                code={grpVerifiedIso ?? grpExit.countryCode ?? "UN"}
+                                size="xs"
+                              />
+                            )}
+                            <span className="truncate">{grpVerifiedIso ?? "--"}</span>
+                            {grpExitMismatch && (
+                              <span
+                                aria-hidden="true"
+                                className="absolute -right-0.5 -top-0.5 h-2 w-2 rounded-full ring-1 ring-[var(--bg-surface)]"
+                                style={{ backgroundColor: "var(--warning-dot)" }}
+                              />
+                            )}
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            disabled={isProbingGrpExit || grp.members.length === 0}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void onProbeSingleExitIp(targetId);
+                            }}
+                            title={dict.nodes.exitProbeBtn}
+                            aria-label={dict.nodes.exitProbeBtn}
+                            className={`group/exit inline-flex h-6 items-center gap-1 rounded-[6px] px-1.5 text-[11.5px] transition-colors hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)] cursor-pointer disabled:cursor-wait ${
+                              isMain
+                                ? "text-[var(--text-secondary)]"
+                                : "text-[var(--text-tertiary)]"
+                            }`}
+                          >
+                            {isProbingGrpExit ? (
+                              <Loader2
+                                className="h-3 w-3 animate-spin text-[var(--accent-focus)]"
+                                strokeWidth={1.8}
+                              />
+                            ) : (
+                              <>
+                                <span>--</span>
+                                <Globe
+                                  className="h-3 w-3 opacity-0 transition-opacity group-hover:opacity-75 group-hover/exit:opacity-100"
+                                  strokeWidth={1.6}
+                                />
+                              </>
+                            )}
+                          </button>
+                        )}
+                      </div>
+
+                      {/* Col 6: Live / Best Delay + Speed */}
+                      <div
+                        className="relative flex items-center justify-end gap-1.5 font-mono text-[12px] font-medium num-tabular"
+                        title={
+                          displayMs != null
+                            ? `${dict.nodes.colReal}: ${formatLatency(displayMs)}`
+                            : undefined
+                        }
+                      >
+                        {isProbingThis ? (
+                          <span className="inline-flex items-center gap-1.5 text-[11.5px] text-[var(--accent-focus)]">
+                            <span
+                              className="h-1.5 w-1.5 rounded-full animate-pulse"
+                              style={{ backgroundColor: "var(--accent-focus)" }}
+                            />
+                            <span>{dict.chains.testing}</span>
+                          </span>
+                        ) : (
+                          <div className="flex flex-col items-end justify-center leading-tight">
+                            <span className="inline-flex items-center gap-1.5">
+                              <SignalBars ms={displayMs} />
+                              <span style={{ color: delayColorVar(displayMs) }}>
+                                {formatLatency(displayMs)}
+                              </span>
+                            </span>
+                            {grpSpeed?.downMbps != null && (
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  onRunSpeedTest([targetId]);
+                                }}
+                                title={dict.nodes.lastSpeedTooltip
+                                  .replace("{down}", formatSpeedTooltipValue(grpSpeed.downMbps))
+                                  .replace("{up}", formatSpeedTooltipValue(grpSpeed.upMbps))}
+                                className="font-mono text-[10px] leading-[13px] font-medium num-tabular text-[var(--accent-focus)] transition-opacity hover:opacity-80 cursor-pointer"
+                              >
+                                {`\u2193${formatSpeedMini(grpSpeed.downMbps)}`}
+                              </button>
+                            )}
+                          </div>
+                        )}
+
+                        <div className="nodes-col-actions-overlay row-actions absolute inset-y-0 right-0 items-center gap-1 bg-[var(--bg-surface)] pl-2">
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onSelectMainNode(targetId);
+                            }}
+                            className={`rounded-[7px] px-2 py-0.5 text-[11px] font-medium cursor-pointer ${
+                              isMain
+                                ? "bg-[var(--accent-primary)] text-[var(--accent-primary-fg)]"
+                                : "border border-[var(--border-strong)] bg-[var(--bg-surface)] text-[var(--text-primary)]"
+                            }`}
+                          >
+                            {isMain ? dict.nodes.actActive : dict.nodes.actUse}
+                          </button>
+                          <button
+                            type="button"
+                            aria-label={dict.nodes.actMoreMenu}
+                            title={dict.nodes.actMoreMenu}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              const rect = e.currentTarget.getBoundingClientRect();
+                              openEntryContextMenuAt(rect.right - 220, rect.bottom + 4, entry);
+                            }}
+                            className="ui-btn-ghost h-6 w-6 p-0"
+                          >
+                            <MoreHorizontal className="h-3.5 w-3.5" strokeWidth={1.6} />
+                          </button>
+                        </div>
+                      </div>
+
+                      {/* Col 7: Actions */}
+                      <div className="nodes-col-actions">
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onSelectMainNode(targetId);
+                          }}
+                          className={`rounded-[7px] px-2 py-1 text-[11.5px] font-medium transition-opacity cursor-pointer ${
+                            isMain
+                              ? "bg-[var(--accent-primary)] text-[var(--accent-primary-fg)]"
+                              : "row-actions border border-[var(--border-strong)] bg-[var(--bg-surface)] text-[var(--text-primary)] hover:bg-[var(--bg-subtle)]"
+                          }`}
+                        >
+                          {isMain ? dict.nodes.actActive : dict.nodes.actUse}
+                        </button>
+                        <button
+                          type="button"
+                          aria-label={dict.nodes.actMoreMenu}
+                          title={dict.nodes.actMoreMenu}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            const rect = e.currentTarget.getBoundingClientRect();
+                            openEntryContextMenuAt(rect.right - 220, rect.bottom + 4, entry);
+                          }}
+                          className="row-actions ui-btn-ghost h-7 w-7 p-0 text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                        >
+                          <MoreHorizontal className="h-3.5 w-3.5" strokeWidth={1.6} />
+                        </button>
+                        {onDeleteGroup && (
+                          <button
+                            type="button"
+                            aria-label={dict.nodes.ctxDeleteGroup}
+                            title={dict.nodes.ctxDeleteGroup}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void onDeleteGroup(grp.id);
+                            }}
+                            className="row-actions ui-btn-danger-ghost h-7 w-7 p-0"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" strokeWidth={1.5} />
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  );
+                }
 
                 if (entry.kind === "chain") {
                   const chain = entry.chain;
@@ -3474,7 +4353,7 @@ export function NodesView({
         </div>
       )}
 
-      {/* Desktop Row Context Menu (Unified for Nodes & Proxy Chains) */}
+      {/* Desktop Row Context Menu (Unified for Policy Groups, Proxy Chains & Nodes) */}
       {contextMenu && (
         <div
           ref={contextMenuRef}
@@ -3483,7 +4362,192 @@ export function NodesView({
           style={{ left: `${contextMenu.x}px`, top: `${contextMenu.y}px` }}
           onContextMenu={(e) => e.preventDefault()}
         >
-          {contextMenu.entry.kind === "chain" ? (
+          {contextMenu.entry.kind === "group" ? (
+            (() => {
+              const grp = contextMenu.entry.group;
+              const targetId = `group:${grp.id}`;
+              const isMain = targetId === mainNodeId;
+              const assignedCount = (ruleUsageMap.get(targetId) ?? []).length;
+              return (
+                <>
+                  <div className="mb-1 flex items-center justify-between gap-2 border-b border-[var(--border-hairline)] px-2 pb-1.5">
+                    <span
+                      className="truncate font-medium text-[var(--text-primary)]"
+                      title={grp.name}
+                    >
+                      {grp.name}
+                    </span>
+                    <span className="shrink-0 rounded-[5px] border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-1.5 py-0.5 font-mono text-[10.5px] text-[var(--text-secondary)] num-tabular">
+                      {groupKindShortLabels[grp.kind]} {grp.members.length}
+                    </span>
+                  </div>
+
+                  <button
+                    type="button"
+                    role="menuitem"
+                    disabled={isMain}
+                    onClick={() => {
+                      onSelectMainNode(targetId);
+                      setContextMenu(null);
+                    }}
+                    className="flex w-full items-center gap-2 whitespace-nowrap rounded-[8px] px-2.5 py-1.5 text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)] disabled:opacity-55 cursor-pointer disabled:cursor-default"
+                  >
+                    <Check
+                      className="h-3.5 w-3.5 shrink-0"
+                      style={{
+                        color: isMain ? "var(--accent-focus)" : "var(--text-secondary)",
+                      }}
+                      strokeWidth={1.6}
+                    />
+                    <span>{isMain ? dict.nodes.ctxIsMain : dict.nodes.ctxUseMain}</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setAssignTarget(contextMenu.entry);
+                      setContextMenu(null);
+                    }}
+                    className="flex w-full items-center justify-between gap-2 whitespace-nowrap rounded-[8px] px-2.5 py-1.5 text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)] cursor-pointer"
+                  >
+                    <span className="flex items-center gap-2">
+                      <Split
+                        className="h-3.5 w-3.5 shrink-0 text-[var(--accent-focus)]"
+                        strokeWidth={1.6}
+                      />
+                      <span>{dict.nodes.ctxAssignRouting}</span>
+                    </span>
+                    {assignedCount > 0 && (
+                      <span className="rounded-[5px] border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-1.5 py-0.2 font-mono text-[10.5px] text-[var(--text-secondary)] num-tabular">
+                        {assignedCount}
+                      </span>
+                    )}
+                  </button>
+
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      const pad = 12;
+                      const popW = 336;
+                      const popH = 340;
+                      const x = Math.max(
+                        pad,
+                        Math.min(contextMenu.x, window.innerWidth - popW - pad),
+                      );
+                      const placeAbove =
+                        contextMenu.y + popH + pad > window.innerHeight &&
+                        contextMenu.y - popH - pad > 0;
+                      setContextMenu(null);
+                      setGroupMembersPopover({
+                        groupId: grp.id,
+                        x,
+                        y: contextMenu.y,
+                        placeAbove,
+                      });
+                    }}
+                    className="flex w-full items-center gap-2 whitespace-nowrap rounded-[8px] px-2.5 py-1.5 text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)] cursor-pointer"
+                  >
+                    <Layers
+                      className="h-3.5 w-3.5 shrink-0 text-[var(--text-secondary)]"
+                      strokeWidth={1.5}
+                    />
+                    <span>{dict.nodes.ctxSwitchMember}</span>
+                  </button>
+
+                  {onProbeGroupNow && (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      disabled={probingGroupId === grp.id || grp.members.length === 0}
+                      onClick={() => {
+                        setContextMenu(null);
+                        void handleProbeGroup(grp.id);
+                      }}
+                      className="flex w-full items-center gap-2 whitespace-nowrap rounded-[8px] px-2.5 py-1.5 text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)] disabled:opacity-50 cursor-pointer disabled:cursor-not-allowed"
+                    >
+                      <Activity
+                        className="h-3.5 w-3.5 shrink-0 text-[var(--text-secondary)]"
+                        strokeWidth={1.5}
+                      />
+                      <span>{dict.nodes.ctxProbeGroup}</span>
+                    </button>
+                  )}
+
+                  <button
+                    type="button"
+                    role="menuitem"
+                    disabled={speedTestRunning || grp.members.length === 0}
+                    onClick={() => {
+                      onRunSpeedTest([targetId]);
+                      setContextMenu(null);
+                    }}
+                    className="flex w-full items-center gap-2 whitespace-nowrap rounded-[8px] px-2.5 py-1.5 text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)] disabled:opacity-50 cursor-pointer disabled:cursor-not-allowed"
+                  >
+                    <Zap
+                      className="h-3.5 w-3.5 shrink-0 text-[var(--accent-focus)]"
+                      strokeWidth={1.6}
+                    />
+                    <span>{dict.nodes.ctxSpeedTest}</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    role="menuitem"
+                    disabled={probingExitTargetId === targetId || grp.members.length === 0}
+                    onClick={() => {
+                      void onProbeSingleExitIp(targetId);
+                      setContextMenu(null);
+                    }}
+                    className="flex w-full items-center gap-2 whitespace-nowrap rounded-[8px] px-2.5 py-1.5 text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)] disabled:opacity-50 cursor-pointer disabled:cursor-not-allowed"
+                  >
+                    <Globe
+                      className="h-3.5 w-3.5 shrink-0 text-[var(--text-secondary)]"
+                      strokeWidth={1.5}
+                    />
+                    <span>{dict.nodes.exitProbeBtn}</span>
+                  </button>
+
+                  {onSaveGroup && (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setContextMenu(null);
+                        openEditGroupModal(grp);
+                      }}
+                      className="flex w-full items-center gap-2 whitespace-nowrap rounded-[8px] px-2.5 py-1.5 text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)] cursor-pointer"
+                    >
+                      <Pencil
+                        className="h-3.5 w-3.5 shrink-0 text-[var(--text-secondary)]"
+                        strokeWidth={1.5}
+                      />
+                      <span>{dict.nodes.ctxEditGroup}</span>
+                    </button>
+                  )}
+
+                  {onDeleteGroup && (
+                    <>
+                      <div className="my-1 border-t border-[var(--border-hairline)]" />
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          setContextMenu(null);
+                          void onDeleteGroup(grp.id);
+                        }}
+                        className="flex w-full items-center gap-2 whitespace-nowrap rounded-[8px] px-2.5 py-1.5 text-[var(--text-primary)] transition-colors hover:bg-[var(--danger-bg-hover)] hover:text-[var(--danger-text-on-bg)] cursor-pointer"
+                      >
+                        <Trash2 className="h-3.5 w-3.5 shrink-0" strokeWidth={1.5} />
+                        <span>{dict.nodes.ctxDeleteGroup}</span>
+                      </button>
+                    </>
+                  )}
+                </>
+              );
+            })()
+          ) : contextMenu.entry.kind === "chain" ? (
             (() => {
               const chain = contextMenu.entry.chain;
               const targetId = `chain:${chain.id}`;
@@ -4449,6 +5513,240 @@ export function NodesView({
         </div>
       )}
 
+      {/* Floating Policy Group Member Quick-Switcher Popover */}
+      {groupMembersPopover &&
+        (() => {
+          const grp = outboundGroups.find((g) => g.id === groupMembersPopover.groupId);
+          if (!grp) return null;
+          const live = groupStateById.get(grp.id) ?? null;
+          const summary = resolveOutboundGroupSummary(
+            grp,
+            live,
+            nodeById,
+            chainById,
+            coreRunning,
+          );
+          const autoTag = autoGroupTag(grp.id);
+          const canSelect =
+            coreRunning &&
+            Boolean(onSelectGroupMember) &&
+            (grp.kind === "fallback" || grp.kind === "selector" || grp.kind === "auto_selector");
+          return (
+            <div
+              ref={groupMembersPopoverRef}
+              role="dialog"
+              aria-label={dict.nodes.groupMembersTitle}
+              className="ui-popover fixed z-50 w-[336px] space-y-2.5 p-3 text-[12px]"
+              style={{
+                left: `${groupMembersPopover.x}px`,
+                top: `${groupMembersPopover.y}px`,
+                transform: groupMembersPopover.placeAbove ? "translateY(-100%)" : undefined,
+              }}
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="flex items-center justify-between gap-2 border-b border-[var(--border-hairline)] pb-2">
+                <div className="flex min-w-0 items-center gap-1.5">
+                  {grp.region && grp.region !== "OTHER" ? (
+                    <RegionFlag code={grp.region} size="xs" />
+                  ) : (
+                    <Layers
+                      className="h-3.5 w-3.5 shrink-0 text-[var(--accent-focus)]"
+                      strokeWidth={1.6}
+                    />
+                  )}
+                  <span className="truncate font-semibold text-[var(--text-primary)]" title={grp.name}>
+                    {grp.name}
+                  </span>
+                  <span className="shrink-0 rounded-[5px] border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-1.5 py-0.2 text-[10.5px] font-medium text-[var(--text-secondary)]">
+                    {groupKindFullLabels[grp.kind]}
+                  </span>
+                </div>
+                <div className="flex shrink-0 items-center gap-0.5">
+                  {onProbeGroupNow && grp.members.length > 0 && (
+                    <button
+                      type="button"
+                      disabled={probingGroupId === grp.id}
+                      onClick={() => void handleProbeGroup(grp.id)}
+                      title={dict.routing.groupProbeNow}
+                      aria-label={dict.routing.groupProbeNow}
+                      className="ui-btn-ghost h-6 w-6 p-0 text-[var(--text-secondary)]"
+                    >
+                      <Activity
+                        className={`h-3.5 w-3.5 ${
+                          probingGroupId === grp.id ? "animate-pulse text-[var(--accent-focus)]" : ""
+                        }`}
+                        strokeWidth={1.6}
+                      />
+                    </button>
+                  )}
+                  {onSaveGroup && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setGroupMembersPopover(null);
+                        openEditGroupModal(grp);
+                      }}
+                      title={dict.nodes.ctxEditGroup}
+                      aria-label={dict.nodes.ctxEditGroup}
+                      className="ui-btn-ghost h-6 w-6 p-0 text-[var(--text-secondary)]"
+                    >
+                      <Pencil className="h-3.5 w-3.5" strokeWidth={1.5} />
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setGroupMembersPopover(null)}
+                    aria-label={dict.nodes.cancel}
+                    className="ui-btn-ghost h-6 w-6 p-0 text-[var(--text-secondary)]"
+                  >
+                    <X className="h-3.5 w-3.5" strokeWidth={1.6} />
+                  </button>
+                </div>
+              </div>
+
+              <div className="max-h-[240px] space-y-1 overflow-y-auto overscroll-contain pr-0.5">
+                {grp.kind === "auto_selector" && canSelect && onSelectGroupMember && (
+                  <button
+                    type="button"
+                    disabled={switchingGroupKey !== null}
+                    onClick={async () => {
+                      const key = `${grp.id}:${autoTag}`;
+                      setSwitchingGroupKey(key);
+                      try {
+                        await onSelectGroupMember(grp.id, autoTag);
+                      } finally {
+                        setSwitchingGroupKey(null);
+                      }
+                    }}
+                    className={`flex w-full items-center justify-between gap-2 rounded-[8px] border px-2.5 py-1.5 text-left text-[11.5px] font-medium transition-colors cursor-pointer ${
+                      live?.activeMember === autoTag
+                        ? "border-[var(--accent-primary)] bg-[var(--accent-primary)] text-[var(--accent-primary-fg)]"
+                        : "border-[var(--border-hairline)] bg-[var(--bg-subtle)] text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+                    }`}
+                  >
+                    <span>{dict.routing.groupAutoOption}</span>
+                    {live?.activeMember === autoTag && <Check className="h-3.5 w-3.5" strokeWidth={2} />}
+                  </button>
+                )}
+
+                {summary.members.map((m, idx) => {
+                  const isFailed = m.isUnhealthy || (m.effectiveDelay != null && m.effectiveDelay < 0);
+                  const key = `${grp.id}:${m.outboundTag}`;
+                  return (
+                    <button
+                      key={`${m.raw}-${idx}`}
+                      type="button"
+                      disabled={!canSelect || switchingGroupKey !== null}
+                      onClick={async () => {
+                        if (!canSelect || !onSelectGroupMember) return;
+                        setSwitchingGroupKey(key);
+                        try {
+                          await onSelectGroupMember(grp.id, m.outboundTag);
+                        } finally {
+                          setSwitchingGroupKey(null);
+                        }
+                      }}
+                      className={`flex w-full items-center justify-between gap-2 rounded-[8px] border px-2.5 py-1.5 text-left text-[11.5px] transition-colors ${
+                        canSelect ? "cursor-pointer" : "cursor-default"
+                      } ${
+                        m.isActive
+                          ? "border-[var(--accent-focus)] bg-[var(--accent-soft)] font-medium text-[var(--text-primary)]"
+                          : m.isUnhealthy
+                            ? "border-[var(--danger-border)] bg-[var(--danger-bg)] text-[var(--danger-text-on-bg)] opacity-85"
+                            : "border-[var(--border-hairline)] bg-[var(--bg-subtle)] text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+                      }`}
+                    >
+                      <span className="flex min-w-0 items-center gap-1.5">
+                        {grp.kind === "fallback" && (
+                          <span className="w-5 shrink-0 font-mono text-[10px] text-[var(--text-secondary)] num-tabular">
+                            #{idx + 1}
+                          </span>
+                        )}
+                        <span
+                          className="h-1.5 w-1.5 shrink-0 rounded-full"
+                          style={{
+                            backgroundColor: isFailed
+                              ? "var(--danger-dot)"
+                              : m.isActive
+                                ? "var(--success-dot)"
+                                : m.effectiveDelay != null && m.effectiveDelay > 0
+                                  ? delayColorVar(m.effectiveDelay)
+                                  : "var(--text-tertiary)",
+                          }}
+                        />
+                        {m.info.isChain ? (
+                          <Waypoints
+                            className="h-3 w-3 shrink-0 text-[var(--accent-focus)]"
+                            strokeWidth={1.6}
+                          />
+                        ) : m.info.region ? (
+                          <RegionFlag code={m.info.region} size="xs" />
+                        ) : null}
+                        <span className={`truncate ${m.isUnhealthy ? "line-through" : ""}`}>
+                          {m.info.label}
+                        </span>
+                      </span>
+                      <span className="flex shrink-0 items-center gap-1.5 font-mono text-[10.5px] num-tabular">
+                        <span className="text-[var(--text-secondary)]">{m.info.proto}</span>
+                        <span
+                          className="min-w-[40px] text-right font-medium"
+                          style={{
+                            color: m.isUnhealthy
+                              ? "var(--danger-text-on-bg)"
+                              : delayColorVar(m.effectiveDelay),
+                          }}
+                        >
+                          {formatLatency(m.effectiveDelay)}
+                        </span>
+                        {m.isActive && (
+                          <Check className="h-3 w-3 text-[var(--accent-focus)]" strokeWidth={2} />
+                        )}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+
+              <div className="flex items-center justify-between gap-2 border-t border-[var(--border-hairline)] pt-2 text-[11px] text-[var(--text-secondary)]">
+                <span className="truncate">
+                  {!coreRunning
+                    ? dict.nodes.groupCoreStoppedHint
+                    : grp.kind !== "selector"
+                      ? dict.routing.groupIntervalMeta.replace(
+                          "{interval}",
+                          grp.interval || (grp.kind === "fallback" ? "30s" : "3m"),
+                        )
+                      : groupKindFullLabels[grp.kind]}
+                </span>
+                {summary.measuredCount > 0 && (
+                  <span className="shrink-0 font-mono num-tabular">
+                    {dict.routing.groupHealthSummary
+                      .replace("{healthy}", String(summary.healthyCount))
+                      .replace("{total}", String(grp.members.length))}
+                  </span>
+                )}
+              </div>
+            </div>
+          );
+        })()}
+
+      {/* Policy Group Create / Edit Modal */}
+      {onSaveGroup && (
+        <OutboundGroupEditorModal
+          open={groupModalOpen}
+          dict={dict}
+          nodes={nodes}
+          chains={chains}
+          groups={outboundGroups}
+          groupStates={groupStates}
+          coreRunning={coreRunning}
+          editingGroup={editingGroup}
+          seedMachine={seedGroupMachine}
+          onSaveGroup={onSaveGroup}
+          onClose={() => setGroupModalOpen(false)}
+        />
+      )}
+
       {/* Right-Click Multi-Select Routing Assignment Modal */}
       <NodeRoutingAssignModal
         open={Boolean(assignTarget)}
@@ -4457,6 +5755,8 @@ export function NodesView({
         nodes={nodes}
         chains={chains}
         groups={outboundGroups}
+        groupStates={groupStates}
+        coreRunning={coreRunning}
         rules={rules}
         appRules={appRules}
         extraPorts={extraPorts}

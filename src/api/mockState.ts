@@ -2756,8 +2756,18 @@ export const mockBackend = {
 
   deleteGroup(id: string): GroupMutationResult {
     ensureInit();
+    const targetRef = `group:${id}`;
     store.groups = store.groups.filter((g) => g.id !== id);
     store.liveGroupStates = store.liveGroupStates.filter((s) => s.groupId !== id);
+    if (store.settings.dnsRemoteDetour === targetRef) {
+      store.settings = { ...store.settings, dnsRemoteDetour: "main" };
+    }
+    if (store.settings.mainNodeId === targetRef) {
+      store.settings = {
+        ...store.settings,
+        mainNodeId: store.nodes[0]?.id ?? null,
+      };
+    }
     return {
       groups: store.groups.map((g) => ({ ...g, members: [...g.members] })),
       compiled: buildCompiled(),
@@ -4827,6 +4837,21 @@ export const mockBackend = {
   probeSingleExitIp(targetId: string): ExitIpInfo {
     ensureInit();
     const prov = store.settings.exitIpProvider || "ipwho_is";
+    if (targetId.startsWith("group:")) {
+      const gid = targetId.slice("group:".length);
+      const grp = store.groups.find((g) => g.id === gid);
+      const live = store.liveGroupStates.find((s) => s.groupId === gid);
+      const resolvedMember =
+        (live?.activeMember && !live.activeMember.startsWith("auto-")
+          ? live.activeMember
+          : live?.autoWinner) ||
+        grp?.defaultMember ||
+        grp?.members[0];
+      if (resolvedMember) {
+        return this.probeSingleExitIp(resolvedMember);
+      }
+      return buildMockExitIp(grp?.region ?? "US", prov, Date.now() % 50);
+    }
     if (targetId.startsWith("chain:")) {
       const cid = targetId.slice("chain:".length);
       const chain = store.chains.find((c) => c.id === cid);

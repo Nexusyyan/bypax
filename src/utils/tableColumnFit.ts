@@ -1,4 +1,4 @@
-import type { NodeIR } from "../types";
+import type { LiveGroupStatus, NodeIR, OutboundGroupKind, ProxyChain } from "../types";
 import {
   chainRequiresXraySidecar,
   formatLatency,
@@ -8,6 +8,7 @@ import {
   summarizeChainHops,
   type NodesListEntry,
 } from "./nodes";
+import { resolveOutboundGroupSummary, shortGroupKindBadge } from "./outboundGroups";
 
 export type FixedNodesColumn = "proto" | "server" | "rules" | "exit" | "delay" | "actions";
 
@@ -57,6 +58,10 @@ export interface ColumnBudgetOptions {
 export interface AutoFitContext {
   headers: Record<FixedNodesColumn, string>;
   nodeById: Map<string, NodeIR>;
+  chainById?: Map<string, ProxyChain>;
+  groupStateById?: Map<string, LiveGroupStatus>;
+  coreRunning?: boolean;
+  groupKindLabels?: Record<OutboundGroupKind, string>;
   ruleUsageMap: Map<string, string[]>;
   xrayInstalled: boolean;
   needsXrayLabel: string;
@@ -267,9 +272,18 @@ export function computeAutoFitColumnWidth(
   const headerExtra = col === "delay" ? 24 : 16;
   let best = measureTextWidth(headerText, FONT_HEADER) + headerExtra;
 
+  const emptyChains = ctx.chainById ?? new Map<string, ProxyChain>();
+  const coreRunning = Boolean(ctx.coreRunning);
+
   for (const entry of entries) {
     if (col === "proto") {
-      if (entry.kind === "chain") {
+      if (entry.kind === "group") {
+        const label =
+          ctx.groupKindLabels?.[entry.group.kind] ?? shortGroupKindBadge(entry.group.kind);
+        const badge = `${label} ${entry.group.members.length}`;
+        const w = measureTextWidth(badge, FONT_MONO_SM) + 34;
+        if (w > best) best = w;
+      } else if (entry.kind === "chain") {
         const badge = `${entry.chain.hops.length}H`;
         // Badge padding + Waypoints icon
         let w = measureTextWidth(badge, FONT_MONO_SM) + 32;
@@ -296,7 +310,18 @@ export function computeAutoFitColumnWidth(
         if (w > best) best = w;
       }
     } else if (col === "server") {
-      if (entry.kind === "chain") {
+      if (entry.kind === "group") {
+        const summary = resolveOutboundGroupSummary(
+          entry.group,
+          ctx.groupStateById?.get(entry.group.id),
+          ctx.nodeById,
+          emptyChains,
+          coreRunning,
+        );
+        const activeText = summary.activeMember?.info.label ?? `${entry.group.members.length}`;
+        const w = measureTextWidth(activeText, FONT_MONO_SM) + 56;
+        if (w > best) best = w;
+      } else if (entry.kind === "chain") {
         const summary = summarizeChainHops(entry.chain, ctx.nodeById);
         // Flags + arrow + shortPath
         const w = measureTextWidth(summary.shortPath, FONT_MONO_SM) + 52;
@@ -307,7 +332,12 @@ export function computeAutoFitColumnWidth(
         if (w > best) best = w;
       }
     } else if (col === "rules") {
-      const key = entry.kind === "chain" ? `chain:${entry.chain.id}` : entry.node.id;
+      const key =
+        entry.kind === "group"
+          ? `group:${entry.group.id}`
+          : entry.kind === "chain"
+            ? `chain:${entry.chain.id}`
+            : entry.node.id;
       const tags = ctx.ruleUsageMap.get(key) ?? [];
       if (tags.length > 0) {
         const first = compactRuleTag(tags[0]);
@@ -318,14 +348,36 @@ export function computeAutoFitColumnWidth(
         if (w > best) best = w;
       }
     } else if (col === "exit") {
-      const exitIp = entry.kind === "chain" ? entry.chain.exitIp : entry.node.exitIp;
+      const exitIp =
+        entry.kind === "group"
+          ? resolveOutboundGroupSummary(
+              entry.group,
+              ctx.groupStateById?.get(entry.group.id),
+              ctx.nodeById,
+              emptyChains,
+              coreRunning,
+            ).exitIp
+          : entry.kind === "chain"
+            ? entry.chain.exitIp
+            : entry.node.exitIp;
       if (exitIp?.countryCode) {
         // Flag (16px) + gap (5px) + 2-letter ISO + pill padding (14px) + mismatch dot allowance (6px)
         const w = measureTextWidth(exitIp.countryCode.toUpperCase(), FONT_MONO_SM) + 42;
         if (w > best) best = w;
       }
     } else if (col === "delay") {
-      const ms = entry.kind === "chain" ? entry.chain.realDelayMs : entry.node.realDelayMs;
+      const ms =
+        entry.kind === "group"
+          ? resolveOutboundGroupSummary(
+              entry.group,
+              ctx.groupStateById?.get(entry.group.id),
+              ctx.nodeById,
+              emptyChains,
+              coreRunning,
+            ).displayDelayMs
+          : entry.kind === "chain"
+            ? entry.chain.realDelayMs
+            : entry.node.realDelayMs;
       const label = formatLatency(ms);
       // SignalBars (16px) + gap (6px) + text + right slack
       const w = measureTextWidth(label, FONT_MONO_MED) + 28;

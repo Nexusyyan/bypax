@@ -11,12 +11,13 @@ import {
   X,
 } from "lucide-react";
 import { DraggableDialog } from "../../components/DraggableDialog";
-import { NodeLabel } from "../../components/RegionFlag";
+import { NodeLabel, RegionFlag } from "../../components/RegionFlag";
 import type { Dict } from "../../i18n";
 import type {
   AppProxyRule,
   BatchAssignRoutingPayload,
   InboundPort,
+  LiveGroupStatus,
   NodeIR,
   OutboundGroup,
   ProxyChain,
@@ -28,17 +29,21 @@ import {
   PROTO_BADGES,
   resolveTargetExit,
 } from "../../utils/nodes";
+import { resolveOutboundGroupSummary, shortGroupKindBadge } from "../../utils/outboundGroups";
 
 interface NodeRoutingAssignModalProps {
   open: boolean;
   dict: Dict;
   target:
+    | { kind: "group"; group: OutboundGroup }
     | { kind: "node"; node: NodeIR }
     | { kind: "chain"; chain: ProxyChain }
     | null;
   nodes: NodeIR[];
   chains: ProxyChain[];
   groups?: OutboundGroup[];
+  groupStates?: LiveGroupStatus[];
+  coreRunning?: boolean;
   rules: SimpleRoutingRule[];
   appRules: AppProxyRule[];
   extraPorts: InboundPort[];
@@ -55,6 +60,8 @@ export function NodeRoutingAssignModal({
   nodes,
   chains,
   groups = [],
+  groupStates = [],
+  coreRunning = false,
   rules,
   appRules,
   extraPorts,
@@ -72,14 +79,18 @@ export function NodeRoutingAssignModal({
   const [saving, setSaving] = useState(false);
 
   const routingTargetVal = target
-    ? target.kind === "chain"
-      ? `chain:${target.chain.id}`
-      : target.node.id
+    ? target.kind === "group"
+      ? `group:${target.group.id}`
+      : target.kind === "chain"
+        ? `chain:${target.chain.id}`
+        : target.node.id
     : "";
   const appTargetVal = target
-    ? target.kind === "chain"
-      ? `chain:${target.chain.id}`
-      : `node:${target.node.id}`
+    ? target.kind === "group"
+      ? `group:${target.group.id}`
+      : target.kind === "chain"
+        ? `chain:${target.chain.id}`
+        : `node:${target.node.id}`
     : "";
 
   const initialState = useMemo(() => {
@@ -93,7 +104,7 @@ export function NodeRoutingAssignModal({
       };
     }
     const normRuleTarget = (t: string) =>
-      target.kind === "chain" ? t : t.replace(/^node:/, "");
+      target.kind === "node" ? t.replace(/^node:/, "") : t;
     return {
       isMain: mainNodeId === routingTargetVal,
       isDns: dnsRemoteDetour === routingTargetVal,
@@ -296,8 +307,17 @@ export function NodeRoutingAssignModal({
   if (!target) return null;
 
   const hasSecondaryPane = appRules.length > 0 || extraPorts.length > 0;
-  const targetDelayMs =
-    target.kind === "chain" ? target.chain.realDelayMs ?? null : target.node.realDelayMs ?? null;
+  const targetDelayMs = (() => {
+    if (target.kind === "group") {
+      const nodeById = new Map(nodes.map((n) => [n.id, n]));
+      const chainById = new Map(chains.map((c) => [c.id, c]));
+      const live = groupStates.find((s) => s.groupId === target.group.id) ?? null;
+      return resolveOutboundGroupSummary(target.group, live, nodeById, chainById, coreRunning)
+        .displayDelayMs;
+    }
+    if (target.kind === "chain") return target.chain.realDelayMs ?? null;
+    return target.node.realDelayMs ?? null;
+  })();
 
   return (
     <DraggableDialog
@@ -344,7 +364,21 @@ export function NodeRoutingAssignModal({
         {/* Target Banner */}
         <div className="flex items-center justify-between gap-3 rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-3 py-2">
           <div className="flex min-w-0 items-center gap-2">
-            {target.kind === "chain" ? (
+            {target.kind === "group" ? (
+              <>
+                {target.group.region && target.group.region !== "OTHER" ? (
+                  <RegionFlag code={target.group.region} size="xs" />
+                ) : (
+                  <Layers
+                    className="h-4 w-4 shrink-0 text-[var(--accent-focus)]"
+                    strokeWidth={1.6}
+                  />
+                )}
+                <span className="truncate text-[13px] font-semibold text-[var(--text-primary)]">
+                  {target.group.name}
+                </span>
+              </>
+            ) : target.kind === "chain" ? (
               <>
                 <Waypoints
                   className="h-4 w-4 shrink-0 text-[var(--accent-focus)]"
@@ -373,9 +407,11 @@ export function NodeRoutingAssignModal({
               </span>
             )}
             <span className="rounded-[6px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 py-0.5 font-mono text-[11px] font-medium text-[var(--text-secondary)]">
-              {target.kind === "chain"
-                ? `${target.chain.hops.length}H`
-                : PROTO_BADGES[target.node.protocol]}
+              {target.kind === "group"
+                ? `${shortGroupKindBadge(target.group.kind)} ${target.group.members.length}`
+                : target.kind === "chain"
+                  ? `${target.chain.hops.length}H`
+                  : PROTO_BADGES[target.node.protocol]}
             </span>
           </div>
         </div>

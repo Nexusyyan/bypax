@@ -7,6 +7,7 @@ import { SpeedTestModal } from "./components/SpeedTestModal";
 import { TitleBar } from "./components/TitleBar";
 import { WebAuthModal } from "./components/WebAuthModal";
 import { NodesView } from "./features/nodes/NodesView";
+import { NodeRoutingAssignModal } from "./features/nodes/NodeRoutingAssignModal";
 
 const AppsView = lazy(() =>
   import("./features/apps/AppsView").then((m) => ({ default: m.AppsView })),
@@ -98,7 +99,12 @@ import type {
   XraySidecarInfo,
 } from "./types";
 import { publishLiveTraffic } from "./utils/liveTrafficStore";
-import { buildTakeoverSummary, resolveActiveRecoveryFault } from "./utils/nodes";
+import {
+  buildTakeoverSummary,
+  computeMainExitReferences,
+  resolveActiveRecoveryFault,
+  type NodesListEntry,
+} from "./utils/nodes";
 
 const AUTO_CHECK_INTERVAL_MS = 12 * 60 * 60 * 1000;
 
@@ -973,6 +979,57 @@ export default function App() {
     if (mainGroup || mainChain) return null;
     return nodes.find((n) => n.id === settings.mainNodeId) ?? nodes[0] ?? null;
   }, [mainChain, mainGroup, nodes, settings.mainNodeId]);
+
+  const [mainAssignOpen, setMainAssignOpen] = useState(false);
+
+  const mainExitAssignTarget = useMemo<NodesListEntry | null>(() => {
+    if (mainGroup) return { kind: "group", group: mainGroup };
+    if (mainChain) return { kind: "chain", chain: mainChain };
+    if (mainNode) return { kind: "node", node: mainNode };
+    return null;
+  }, [mainChain, mainGroup, mainNode]);
+
+  const mainExitRefs = useMemo(
+    () =>
+      computeMainExitReferences({
+        mainNodeId: settings.mainNodeId,
+        routeMode: settings.routeMode,
+        nodes,
+        chains,
+        groups,
+        rules,
+        appRules,
+        extraPorts,
+        dnsRemoteDetour: settings.dnsRemoteDetour,
+        isRouter: runtimeKind === "router",
+        presetTitles: dict.routing.presetTitles as Record<string, string>,
+        labels: {
+          defaultFallback: dict.nav.mainRefsDefaultFallback,
+          globalTakeover: dict.nav.mainRefsGlobalMode,
+          appRefPrefix: dict.nodes.appRefPrefix,
+          portRefPrefix: dict.nodes.portRefPrefix,
+          dnsRefLabel: dict.nodes.dnsRefTag,
+        },
+      }),
+    [
+      appRules,
+      chains,
+      dict.nav.mainRefsDefaultFallback,
+      dict.nav.mainRefsGlobalMode,
+      dict.nodes.appRefPrefix,
+      dict.nodes.dnsRefTag,
+      dict.nodes.portRefPrefix,
+      dict.routing.presetTitles,
+      extraPorts,
+      groups,
+      nodes,
+      rules,
+      runtimeKind,
+      settings.dnsRemoteDetour,
+      settings.mainNodeId,
+      settings.routeMode,
+    ],
+  );
 
   const enabledAppCount = useMemo(
     () => appRules.filter((r) => r.enabled).length,
@@ -2252,10 +2309,22 @@ export default function App() {
 
   const handleDeleteGroup = async (id: string) => {
     try {
+      const targetRef = `group:${id}`;
+      const hadDanglingSettings =
+        settings.dnsRemoteDetour === targetRef || settings.mainNodeId === targetRef;
       const res = await api.deleteGroup(id);
       setGroups(res.groups);
       setCompiled(res.compiled);
       setGroupStates((prev) => prev.filter((s) => s.groupId !== id));
+      if (hadDanglingSettings) {
+        setSettings((prev) => ({
+          ...prev,
+          dnsRemoteDetour: prev.dnsRemoteDetour === targetRef ? "main" : prev.dnsRemoteDetour,
+          mainNodeId:
+            prev.mainNodeId === targetRef ? (nodes[0]?.id ?? null) : prev.mainNodeId,
+        }));
+        void reloadBootstrap();
+      }
       if (runtimeKind === "router") {
         void api.getGatewayStatus().then((gw) => {
           setGatewayStatus(gw);
@@ -2897,6 +2966,10 @@ export default function App() {
           mainGroup={mainGroup}
           mainGroupState={mainGroupState}
           mainGroupActiveLabel={mainGroupActiveLabel}
+          mainExitRefs={mainExitRefs}
+          onManageMainRefs={
+            mainExitAssignTarget ? () => setMainAssignOpen(true) : undefined
+          }
           mainNodeTesting={mainNodeTesting}
           onRetestMainNode={() => void handleProbeMainNode()}
           onSpeedTestMain={() =>
@@ -2939,11 +3012,15 @@ export default function App() {
           {activeTab === "nodes" && (
             <NodesView
               dict={dict}
+              routeMode={settings.routeMode}
+              isRouter={runtimeKind === "router"}
               coreInfo={coreInfo}
               xrayInfo={xrayInfo}
               nodes={nodes}
               chains={chains}
               outboundGroups={groups}
+              groupStates={groupStates}
+              coreRunning={coreInfo.running}
               subscriptions={subscriptions}
               subscriptionUndos={subscriptionUndos}
               rules={rules}
@@ -2975,6 +3052,10 @@ export default function App() {
                 setActiveTab("chains");
               }}
               onTestChainDelay={(id) => void handleTestChainDelay(id)}
+              onSaveGroup={handleSaveGroup}
+              onDeleteGroup={handleDeleteGroup}
+              onSelectGroupMember={handleSelectGroupMember}
+              onProbeGroupNow={handleProbeGroupNow}
               onProbeSingleExitIp={handleProbeSingleExitIp}
               onOpenCoreView={() => setActiveTab("core")}
               onOpenExitIpSettings={() => {
@@ -3094,11 +3175,6 @@ export default function App() {
               onSaveRule={(r) => void handleSaveRule(r)}
               onBatchSaveRules={(batch) => void handleBatchSaveRules(batch)}
               onDeleteRule={(id) => void handleDeleteRule(id)}
-              onSaveGroup={handleSaveGroup}
-              onDeleteGroup={handleDeleteGroup}
-              onSelectGroupMember={handleSelectGroupMember}
-              onProbeGroupNow={handleProbeGroupNow}
-              onSelectMainNode={(id) => void handleSelectMainNode(id)}
               onSyncRuleSets={handleSyncRuleSets}
               onCloseRuleSetSyncModal={() => setRuleSetSyncModalOpen(false)}
               onCancelRuleSetSync={handleCancelRuleSetSync}
@@ -3125,6 +3201,7 @@ export default function App() {
               settings={settings}
               nodes={nodes}
               chains={chains}
+              outboundGroups={groups}
               onUpdateSettings={(s) => void handleUpdateSettings(s)}
             />
           )}
@@ -3239,6 +3316,25 @@ export default function App() {
           </Suspense>
         </main>
       </div>
+
+      {/* Main Exit Rule Assignment Modal (triggered from Sidebar Main Exit Card) */}
+      <NodeRoutingAssignModal
+        open={mainAssignOpen && Boolean(mainExitAssignTarget)}
+        dict={dict}
+        target={mainExitAssignTarget}
+        nodes={nodes}
+        chains={chains}
+        groups={groups}
+        groupStates={groupStates}
+        coreRunning={coreInfo.running}
+        rules={rules}
+        appRules={appRules}
+        extraPorts={extraPorts}
+        mainNodeId={settings.mainNodeId}
+        dnsRemoteDetour={settings.dnsRemoteDetour}
+        onApply={handleBatchAssignRouting}
+        onClose={() => setMainAssignOpen(false)}
+      />
 
       {/* Exit IP Checker Modal */}
       <ExitIpModal

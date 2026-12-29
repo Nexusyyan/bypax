@@ -1,9 +1,16 @@
 import { useEffect, useMemo, useState } from "react";
-import { ArrowRight, Check, Plus, Trash2, Waypoints } from "lucide-react";
+import { ArrowRight, Check, Layers, Pencil, Plus, Trash2, Waypoints, X } from "lucide-react";
 import { CustomSelect, type SelectGroup } from "../../components/CustomSelect";
 import { RegionFlag, parseFlagText } from "../../components/RegionFlag";
 import type { Dict } from "../../i18n";
-import type { AppSettings, DnsHostEntry, DnsRuleItem, NodeIR, ProxyChain } from "../../types";
+import type {
+  AppSettings,
+  DnsHostEntry,
+  DnsRuleItem,
+  NodeIR,
+  OutboundGroup,
+  ProxyChain,
+} from "../../types";
 import { computeAvailableRegions } from "../../utils/nodes";
 
 interface DnsViewProps {
@@ -11,6 +18,7 @@ interface DnsViewProps {
   settings: AppSettings;
   nodes: NodeIR[];
   chains: ProxyChain[];
+  outboundGroups?: OutboundGroup[];
   onUpdateSettings: (next: AppSettings) => void;
 }
 
@@ -46,7 +54,31 @@ function detectDnsProtocol(spec: string): string {
   return "UDP";
 }
 
-export function DnsView({ dict, settings, nodes, chains, onUpdateSettings }: DnsViewProps) {
+function dnsSpecUsesHostname(spec: string): boolean {
+  const raw = spec.trim();
+  if (!raw) return false;
+  let host = raw;
+  const schemeIdx = raw.indexOf("://");
+  if (schemeIdx >= 0) {
+    host = raw.slice(schemeIdx + 3);
+  }
+  const slashIdx = host.indexOf("/");
+  if (slashIdx >= 0) host = host.slice(0, slashIdx);
+  if (host.startsWith("[")) return false; // IPv6 literal
+  const colonIdx = host.indexOf(":");
+  if (colonIdx >= 0) host = host.slice(0, colonIdx);
+  if (!host || /^\d{1,3}(\.\d{1,3}){3}$/.test(host)) return false;
+  return true;
+}
+
+export function DnsView({
+  dict,
+  settings,
+  nodes,
+  chains,
+  outboundGroups = [],
+  onUpdateSettings,
+}: DnsViewProps) {
   const [savedTick, setSavedTick] = useState(false);
 
   const [localDraft, setLocalDraft] = useState(settings.dnsLocalServer);
@@ -60,6 +92,7 @@ export function DnsView({ dict, settings, nodes, chains, onUpdateSettings }: Dns
   const [hostDomain, setHostDomain] = useState("");
   const [hostIps, setHostIps] = useState("");
 
+  const [editingRuleId, setEditingRuleId] = useState<string | null>(null);
   const [ruleTitle, setRuleTitle] = useState("");
   const [ruleDomains, setRuleDomains] = useState("");
   const [ruleSetTag, setRuleSetTag] = useState("");
@@ -122,6 +155,21 @@ export function DnsView({ dict, settings, nodes, chains, onUpdateSettings }: Dns
       });
       groups.push({ label: dict.routing.optAutoGroup, options: autoOpts });
     }
+    if (outboundGroups.length > 0) {
+      groups.push({
+        label: dict.routing.optGroupsGroup,
+        options: outboundGroups.map((g) => ({
+          value: `group:${g.id}`,
+          label: g.name,
+          meta: String(g.members.length),
+          icon: g.region && g.region !== "OTHER" ? (
+            <RegionFlag code={g.region} size="xs" />
+          ) : (
+            <Layers className="h-3 w-3 shrink-0 text-[var(--accent-focus)]" strokeWidth={1.6} />
+          ),
+        })),
+      });
+    }
     if (chains.length > 0) {
       groups.push({
         label: dict.routing.optChainsGroup,
@@ -147,16 +195,17 @@ export function DnsView({ dict, settings, nodes, chains, onUpdateSettings }: Dns
       });
     }
     return groups;
-  }, [availableRegions, chains, nodes, dict, regionNames]);
+  }, [availableRegions, chains, nodes, outboundGroups, dict, regionNames]);
 
   const dnsRuleServerGroups: SelectGroup[] = useMemo(() => {
     const opts = [
       { value: "dns-local", label: dict.dns.ruleServerLocal },
+      { value: "dns-system", label: dict.dns.ruleServerSystem },
       { value: "dns-remote", label: dict.dns.ruleServerRemote },
       { value: "reject", label: dict.dns.ruleServerReject },
     ];
     if (settings.dnsFakeIp) {
-      opts.splice(2, 0, { value: "dns-fakeip", label: dict.dns.ruleServerFakeip });
+      opts.splice(3, 0, { value: "dns-fakeip", label: dict.dns.ruleServerFakeip });
     }
     return [{ label: dict.dns.secRules, options: opts }];
   }, [dict, settings.dnsFakeIp]);
@@ -181,13 +230,46 @@ export function DnsView({ dict, settings, nodes, chains, onUpdateSettings }: Dns
     commit({ dnsHosts: settings.dnsHosts.filter((h) => h.domain !== domain) });
   };
 
-  const handleAddDnsRule = () => {
+  const resetRuleForm = () => {
+    setEditingRuleId(null);
+    setRuleTitle("");
+    setRuleDomains("");
+    setRuleSetTag("");
+    setRuleServer("dns-local");
+  };
+
+  const handleStartEditDnsRule = (r: DnsRuleItem) => {
+    setEditingRuleId(r.id);
+    setRuleTitle(r.title);
+    setRuleDomains(r.domains.join(", "));
+    setRuleSetTag(r.ruleSet ?? "");
+    setRuleServer(r.server);
+  };
+
+  const handleSaveDnsRule = () => {
     const doms = ruleDomains
       .split(/[,\s]+/)
       .map((s) => s.trim().toLowerCase())
       .filter(Boolean);
     const rs = ruleSetTag.trim() || null;
     if (doms.length === 0 && !rs) return;
+    if (editingRuleId) {
+      commit({
+        dnsCustomRules: settings.dnsCustomRules.map((r) =>
+          r.id === editingRuleId
+            ? {
+                ...r,
+                title: ruleTitle.trim() || rs || doms[0],
+                domains: doms,
+                ruleSet: rs,
+                server: ruleServer,
+              }
+            : r,
+        ),
+      });
+      resetRuleForm();
+      return;
+    }
     const item: DnsRuleItem = {
       id: `dr-${Date.now()}`,
       title: ruleTitle.trim() || rs || doms[0],
@@ -197,9 +279,7 @@ export function DnsView({ dict, settings, nodes, chains, onUpdateSettings }: Dns
       enabled: true,
     };
     commit({ dnsCustomRules: [...settings.dnsCustomRules, item] });
-    setRuleTitle("");
-    setRuleDomains("");
-    setRuleSetTag("");
+    resetRuleForm();
   };
 
   const handleToggleDnsRule = (id: string) => {
@@ -211,6 +291,7 @@ export function DnsView({ dict, settings, nodes, chains, onUpdateSettings }: Dns
   };
 
   const handleDeleteDnsRule = (id: string) => {
+    if (editingRuleId === id) resetRuleForm();
     commit({
       dnsCustomRules: settings.dnsCustomRules.filter((r) => r.id !== id),
     });
@@ -218,12 +299,40 @@ export function DnsView({ dict, settings, nodes, chains, onUpdateSettings }: Dns
 
   const serverLabel = (srv: string) => {
     if (srv === "dns-local") return dict.dns.ruleServerLocal;
+    if (srv === "dns-system") return dict.dns.ruleServerSystem;
     if (srv === "dns-fakeip") return dict.dns.ruleServerFakeip;
     if (srv === "reject") return dict.dns.ruleServerReject;
     return dict.dns.ruleServerRemote;
   };
 
+  const remoteDetourMeta = useMemo(() => {
+    const val = settings.dnsRemoteDetour;
+    if (val === "direct") return dict.routing.optDirect;
+    if (val === "main") return dict.routing.optMain;
+    if (val.startsWith("group:")) {
+      const grp = outboundGroups.find((g) => g.id === val.slice("group:".length));
+      return grp ? grp.name : val;
+    }
+    if (val.startsWith("chain:")) {
+      const ch = chains.find((c) => c.id === val.slice("chain:".length));
+      return ch ? ch.name : val;
+    }
+    if (val.startsWith("auto:")) {
+      const code = val.slice("auto:".length);
+      return code === "ALL" ? dict.routing.optAutoAll : `${dict.routing.optAutoRegionPrefix} ${regionNames[code] ?? code}`;
+    }
+    const clean = val.replace(/^node:/, "");
+    const n = nodes.find((x) => x.id === clean);
+    return n ? parseFlagText(n.remark, n.region).cleanText : val;
+  }, [chains, dict.routing, nodes, outboundGroups, regionNames, settings.dnsRemoteDetour]);
+
+  const usesBootstrap =
+    dnsSpecUsesHostname(settings.dnsLocalServer) || dnsSpecUsesHostname(settings.dnsRemoteServer);
+
   const flowSteps = [
+    ...(usesBootstrap
+      ? [{ label: dict.dns.flowBootstrap, meta: settings.dnsBootstrapServer || "223.5.5.5" }]
+      : []),
     ...(settings.dnsHosts.length > 0
       ? [{ label: dict.dns.flowHosts, meta: `${settings.dnsHosts.length}` }]
       : []),
@@ -236,6 +345,10 @@ export function DnsView({ dict, settings, nodes, chains, onUpdateSettings }: Dns
         ]
       : []),
     {
+      label: dict.dns.flowSystem,
+      meta: "local",
+    },
+    {
       label: dict.dns.flowDirect,
       meta: detectDnsProtocol(settings.dnsLocalServer),
     },
@@ -244,7 +357,7 @@ export function DnsView({ dict, settings, nodes, chains, onUpdateSettings }: Dns
       : []),
     {
       label: dict.dns.flowFinal,
-      meta: detectDnsProtocol(settings.dnsRemoteServer),
+      meta: `${detectDnsProtocol(settings.dnsRemoteServer)} \u00b7 ${remoteDetourMeta}`,
     },
   ];
 
@@ -694,7 +807,18 @@ export function DnsView({ dict, settings, nodes, chains, onUpdateSettings }: Dns
                       .join(", ")}
                   </div>
                 </div>
-                <div className="flex items-center gap-2">
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => handleStartEditDnsRule(r)}
+                    title={dict.dns.ruleEditBtn}
+                    aria-label={dict.dns.ruleEditBtn}
+                    className={`ui-btn-ghost h-7 w-7 p-0 ${
+                      editingRuleId === r.id ? "bg-[var(--accent-soft)] text-[var(--accent-focus)]" : ""
+                    }`}
+                  >
+                    <Pencil className="h-3.5 w-3.5" strokeWidth={1.5} />
+                  </button>
                   <button
                     type="button"
                     role="switch"
@@ -737,7 +861,7 @@ export function DnsView({ dict, settings, nodes, chains, onUpdateSettings }: Dns
               value={ruleSetTag}
               onChange={(e) => setRuleSetTag(e.target.value)}
               placeholder={dict.dns.ruleSetPh}
-              className="ui-input h-7 w-40 bg-[var(--bg-surface)] px-2.5 font-mono text-[12px]"
+              className="ui-input h-7 w-48 bg-[var(--bg-surface)] px-2.5 font-mono text-[12px]"
             />
             <CustomSelect
               value={ruleServer}
@@ -746,13 +870,27 @@ export function DnsView({ dict, settings, nodes, chains, onUpdateSettings }: Dns
               size="sm"
               className="w-32 bg-[var(--bg-surface)]"
             />
+            {editingRuleId && (
+              <button
+                type="button"
+                onClick={resetRuleForm}
+                className="ui-btn-secondary h-7 px-2.5 text-[11.5px]"
+              >
+                <X className="h-3.5 w-3.5" strokeWidth={1.5} />
+                {dict.dns.ruleEditCancel}
+              </button>
+            )}
             <button
               type="button"
-              onClick={handleAddDnsRule}
+              onClick={handleSaveDnsRule}
               className="ui-btn-primary h-7 px-3"
             >
-              <Plus className="h-3.5 w-3.5" strokeWidth={1.5} />
-              {dict.routing.btnAdd}
+              {editingRuleId ? (
+                <Check className="h-3.5 w-3.5" strokeWidth={1.7} />
+              ) : (
+                <Plus className="h-3.5 w-3.5" strokeWidth={1.5} />
+              )}
+              {editingRuleId ? dict.dns.ruleEditSave : dict.routing.btnAdd}
             </button>
           </div>
         </div>

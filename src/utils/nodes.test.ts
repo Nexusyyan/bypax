@@ -1,12 +1,14 @@
 import { describe, expect, it } from "vitest";
 import en from "../locales/en.json";
 import zhCN from "../locales/zh-CN.json";
-import type { NodeIR, ProxyChain, SimpleRoutingRule } from "../types";
+import type { NodeIR, OutboundGroup, ProxyChain, SimpleRoutingRule } from "../types";
 import {
   buildTakeoverSummary,
   CHAINS_GROUP_ID,
+  GROUPS_GROUP_ID,
   chainRequiresXraySidecar,
   computeAvailableRegions,
+  computeMainExitReferences,
   delayColorVar,
   evaluateRouteSimulation,
   filterAndSortNodes,
@@ -41,6 +43,7 @@ import {
   renameInGroupOrder,
   reorderGroupList,
 } from "./nodeGrouping";
+import { resolveOutboundGroupSummary } from "./outboundGroups";
 import {
   findLinkedPresetRule,
   sortPresets,
@@ -262,9 +265,14 @@ describe("Bypax frontend utilities, brand hygiene & i18n parity", () => {
       },
     ];
 
+    const entryKey = (e: (typeof allDefault)[number]) =>
+      e.kind === "group" ? `group:${e.group.id}` : e.kind === "chain" ? `chain:${e.chain.id}` : e.node.id;
+    const entryRawId = (e: (typeof allDefault)[number]) =>
+      e.kind === "group" ? e.group.id : e.kind === "chain" ? e.chain.id : e.node.id;
+
     // Default sort in ALL pins chains at top followed by regular nodes
     const allDefault = filterAndSortNodesAndChains(SAMPLE_NODES, chains, "ALL", "", "default");
-    expect(allDefault.map((e) => (e.kind === "chain" ? `chain:${e.chain.id}` : e.node.id))).toEqual(
+    expect(allDefault.map(entryKey)).toEqual(
       ["chain:c-hk-us", "chain:c-triple", "n-jp-1", "n-us-1", "n-hk-1"],
     );
 
@@ -276,18 +284,18 @@ describe("Bypax frontend utilities, brand hygiene & i18n parity", () => {
       "",
       "default",
     );
-    expect(chainsOnly.map((e) => (e.kind === "chain" ? e.chain.id : e.node.id))).toEqual([
+    expect(chainsOnly.map(entryRawId)).toEqual([
       "c-hk-us",
       "c-triple",
     ]);
 
     // Specific node group excludes chains
     const vpsOnly = filterAndSortNodesAndChains(SAMPLE_NODES, chains, "VPS", "", "default");
-    expect(vpsOnly.map((e) => (e.kind === "chain" ? e.chain.id : e.node.id))).toEqual(["n-jp-1"]);
+    expect(vpsOnly.map(entryRawId)).toEqual(["n-jp-1"]);
 
     // Delay sort ranks positive latencies ascending across nodes + chains, failed -1ms last
     const byDelay = filterAndSortNodesAndChains(SAMPLE_NODES, chains, "ALL", "", "delay");
-    expect(byDelay.map((e) => (e.kind === "chain" ? `chain:${e.chain.id}` : e.node.id))).toEqual([
+    expect(byDelay.map(entryKey)).toEqual([
       "n-hk-1",
       "n-jp-1",
       "chain:c-hk-us",
@@ -1280,5 +1288,170 @@ describe("Bypax frontend utilities, brand hygiene & i18n parity", () => {
     unsubCancel();
     expect(cancelledRes.cancelled).toBe(true);
     expect(cancelPhases[cancelPhases.length - 1]).toBe("cancelled");
+  });
+
+  it("includes OutboundGroups in NodesList filtering, sorting, and active summary", () => {
+    const n1: NodeIR = {
+      id: "n-au-1",
+      protocol: "vless",
+      remark: "AU Primary",
+      server: "au1.example.com",
+      port: 443,
+      group: "Self",
+      region: "AU",
+      wgLocalAddress: [],
+      realDelayMs: 185,
+      createdAt: "2026-01-01T00:00:00Z",
+    };
+    const n2: NodeIR = {
+      id: "n-au-2",
+      protocol: "anytls",
+      remark: "AU Backup",
+      server: "au2.example.com",
+      port: 443,
+      group: "Self",
+      region: "AU",
+      wgLocalAddress: [],
+      realDelayMs: 240,
+      createdAt: "2026-01-01T00:00:00Z",
+    };
+    const grp: OutboundGroup = {
+      id: "au-failover",
+      name: "AU Failover",
+      kind: "fallback",
+      members: ["n-au-1", "n-au-2"],
+      defaultMember: "n-au-1",
+      region: "AU",
+      autoFailback: true,
+    };
+
+    const allEntries = filterAndSortNodesAndChains([n1, n2], [], "ALL", "", "default", "asc", [grp]);
+    expect(allEntries[0]).toEqual({ kind: "group", group: grp });
+    expect(allEntries.length).toBe(3);
+
+    const groupOnly = filterAndSortNodesAndChains(
+      [n1, n2],
+      [],
+      GROUPS_GROUP_ID,
+      "",
+      "default",
+      "asc",
+      [grp],
+    );
+    expect(groupOnly).toEqual([{ kind: "group", group: grp }]);
+
+    const summary = resolveOutboundGroupSummary(
+      grp,
+      {
+        groupId: "au-failover",
+        outboundTag: "grp-au-failover",
+        activeMember: "n-au-2",
+        delayMs: 230,
+        failedOver: true,
+        unhealthyMembers: ["n-au-1"],
+        memberDelays: { "n-au-2": 230 },
+      },
+      new Map([
+        [n1.id, n1],
+        [n2.id, n2],
+      ]),
+      new Map(),
+      true,
+    );
+    expect(summary.failedOver).toBe(true);
+    expect(summary.displayDelayMs).toBe(230);
+    expect(summary.activeMember?.info.clean).toBe("n-au-2");
+    expect(summary.healthyCount).toBe(1);
+  });
+
+  it("computes unified Main Exit references across fallback, rules, apps, ports, and DNS", () => {
+    const n1: NodeIR = {
+      id: "n-main",
+      protocol: "vless",
+      remark: "AU Main",
+      server: "au.example.com",
+      port: 443,
+      group: "Self",
+      region: "AU",
+      wgLocalAddress: [],
+      createdAt: "2026-01-01T00:00:00Z",
+    };
+    const refs = computeMainExitReferences({
+      mainNodeId: "n-main",
+      routeMode: "rule",
+      nodes: [n1],
+      chains: [],
+      groups: [],
+      rules: [
+        {
+          id: "r-ai",
+          title: "AI Services",
+          titleEn: "AI Services",
+          description: "openai.com",
+          patterns: ["openai.com"],
+          processNames: [],
+          target: "main",
+          enabled: true,
+          priority: 10,
+        },
+        {
+          id: "r-direct",
+          title: "CN Direct",
+          titleEn: "CN Direct",
+          description: "cn",
+          patterns: ["cn"],
+          processNames: [],
+          target: "direct",
+          enabled: true,
+          priority: 20,
+        },
+      ],
+      appRules: [
+        {
+          id: "app-tg",
+          name: "Telegram",
+          enabled: true,
+          priority: 10,
+          processNames: ["Telegram"],
+          pathPrefixes: [],
+          pathContains: [],
+          macBundlePaths: [],
+          ignoredExternalChildren: [],
+          includeChildren: true,
+          domains: [],
+          dstCidrs: [],
+          dstPorts: [],
+          protocols: [],
+          target: "follow",
+        },
+      ],
+      extraPorts: [
+        {
+          id: "p-1",
+          port: 10809,
+          note: "LAN",
+          noteEn: "LAN",
+          target: "main",
+          enabled: true,
+          allowLan: false,
+        },
+      ],
+      dnsRemoteDetour: "main",
+      presetTitles: {},
+      labels: {
+        defaultFallback: "Default Fallback",
+        globalTakeover: "Global Mode",
+        appRefPrefix: "App",
+        portRefPrefix: "Port",
+        dnsRefLabel: "Remote DNS",
+      },
+    });
+    expect(refs.map((r) => `${r.kind}:${r.label}`)).toEqual([
+      "fallback:Default Fallback",
+      "rule:AI Services",
+      "app:App: Telegram",
+      "port:Port: :10809",
+      "dns:Remote DNS",
+    ]);
   });
 });
