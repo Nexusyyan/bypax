@@ -1,10 +1,13 @@
 import type { LiveGroupStatus, NodeIR, OutboundGroupKind, ProxyChain } from "../types";
 import {
+  buildLiveMemberDelayMap,
   chainRequiresXraySidecar,
   formatLatency,
   nodeRequiresXraySidecar,
   nodeXrayMicroTags,
   PROTO_BADGES,
+  resolveEffectiveChainDelay,
+  resolveEffectiveNodeDelay,
   summarizeChainHops,
   type NodesListEntry,
 } from "./nodes";
@@ -274,6 +277,10 @@ export function computeAutoFitColumnWidth(
 
   const emptyChains = ctx.chainById ?? new Map<string, ProxyChain>();
   const coreRunning = Boolean(ctx.coreRunning);
+  const liveMemberDelayByTag =
+    col === "delay"
+      ? buildLiveMemberDelayMap(ctx.groupStateById?.values(), coreRunning)
+      : null;
 
   for (const entry of entries) {
     if (col === "proto") {
@@ -376,8 +383,8 @@ export function computeAutoFitColumnWidth(
               coreRunning,
             ).displayDelayMs
           : entry.kind === "chain"
-            ? entry.chain.realDelayMs
-            : entry.node.realDelayMs;
+            ? resolveEffectiveChainDelay(entry.chain, liveMemberDelayByTag)
+            : resolveEffectiveNodeDelay(entry.node, liveMemberDelayByTag);
       const label = formatLatency(ms);
       // SignalBars (16px) + gap (6px) + text + right slack
       const w = measureTextWidth(label, FONT_MONO_MED) + 28;

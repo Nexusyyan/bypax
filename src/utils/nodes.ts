@@ -367,6 +367,97 @@ export function formatLatency(ms?: number | null): string {
   return `${ms} ms`;
 }
 
+export function chainIdToOutboundTag(chainId: string): string {
+  const clean = chainId
+    .trim()
+    .replace(/[^a-zA-Z0-9_-]/g, "-")
+    .replace(/^-+|-+$/g, "");
+  return clean ? `chain-${clean}` : "chain-default";
+}
+
+export function buildLiveMemberDelayMap(
+  groupStates: Iterable<LiveGroupStatus> | null | undefined,
+  coreRunning: boolean,
+): Map<string, number> {
+  const map = new Map<string, number>();
+  if (!coreRunning || !groupStates) return map;
+
+  const unhealthy = new Set<string>();
+  for (const st of groupStates) {
+    const groupUnhealthy = new Set(st.unhealthyMembers ?? []);
+    for (const tag of groupUnhealthy) {
+      unhealthy.add(tag);
+    }
+    if (st.memberDelays) {
+      for (const [tag, ms] of Object.entries(st.memberDelays)) {
+        if (groupUnhealthy.has(tag)) continue;
+        if (typeof ms === "number" && ms > 0) {
+          const prev = map.get(tag);
+          if (prev == null || ms < prev) {
+            map.set(tag, ms);
+          }
+        }
+      }
+    }
+    if (st.delayMs != null && st.delayMs > 0) {
+      const autoTag = `auto-${st.outboundTag}`;
+      const activeTag =
+        st.activeMember === autoTag
+          ? (st.autoWinner ?? st.activeMember)
+          : st.activeMember;
+      if (activeTag && !groupUnhealthy.has(activeTag)) {
+        const prev = map.get(activeTag);
+        if (prev == null || st.delayMs < prev) {
+          map.set(activeTag, st.delayMs);
+        }
+      }
+    }
+  }
+
+  for (const tag of unhealthy) {
+    if (!map.has(tag)) {
+      map.set(tag, -1);
+    }
+  }
+  return map;
+}
+
+export function resolveEffectiveMemberDelay(
+  storedDelayMs: number | null | undefined,
+  outboundTag: string,
+  liveMemberDelayByTag?: ReadonlyMap<string, number> | null,
+): number | null {
+  if (storedDelayMs != null && storedDelayMs > 0) {
+    return storedDelayMs;
+  }
+  const live = liveMemberDelayByTag?.get(outboundTag);
+  if (live != null && live > 0) {
+    return live;
+  }
+  if (storedDelayMs != null) {
+    return storedDelayMs;
+  }
+  return live ?? null;
+}
+
+export function resolveEffectiveChainDelay(
+  chain: ProxyChain,
+  liveMemberDelayByTag?: ReadonlyMap<string, number> | null,
+): number | null {
+  return resolveEffectiveMemberDelay(
+    chain.realDelayMs,
+    chainIdToOutboundTag(chain.id),
+    liveMemberDelayByTag,
+  );
+}
+
+export function resolveEffectiveNodeDelay(
+  node: NodeIR,
+  liveMemberDelayByTag?: ReadonlyMap<string, number> | null,
+): number | null {
+  return resolveEffectiveMemberDelay(node.realDelayMs, node.id, liveMemberDelayByTag);
+}
+
 export interface ChainProtocolWarning {
   hopIndex: number;
   relayRemark: string;
@@ -507,24 +598,34 @@ export function filterAndSortNodesAndChains(
   sortDirection: SortDirection = "asc",
   outboundGroups: OutboundGroup[] = [],
   groupStateById?: Map<string, LiveGroupStatus>,
+  coreRunning = true,
 ): NodesListEntry[] {
   const q = query.trim().toLowerCase();
   const nodeById = new Map(nodes.map((n) => [n.id, n]));
   const chainById = new Map(chains.map((c) => [c.id, c]));
+  const liveMemberDelayByTag = buildLiveMemberDelayMap(
+    groupStateById?.values(),
+    coreRunning,
+  );
 
   const includeGroups = group === "ALL" || group === GROUPS_GROUP_ID;
   const includeChains = group === "ALL" || group === CHAINS_GROUP_ID;
   const includeNodes = group !== CHAINS_GROUP_ID && group !== GROUPS_GROUP_ID;
 
   const groupDelayForSort = (g: OutboundGroup): number | null => {
-    const live = groupStateById?.get(g.id);
+    const live = coreRunning ? groupStateById?.get(g.id) : undefined;
     if (live?.delayMs != null && live.delayMs > 0) return live.delayMs;
     let best: number | null = null;
     for (const raw of g.members) {
       const clean = raw.startsWith("node:") ? raw.slice("node:".length) : raw;
-      const ms = clean.startsWith("chain:")
-        ? chainById.get(clean.slice("chain:".length))?.realDelayMs ?? null
-        : nodeById.get(clean)?.realDelayMs ?? null;
+      let ms: number | null = null;
+      if (clean.startsWith("chain:")) {
+        const c = chainById.get(clean.slice("chain:".length));
+        ms = c ? resolveEffectiveChainDelay(c, liveMemberDelayByTag) : null;
+      } else {
+        const n = nodeById.get(clean);
+        ms = n ? resolveEffectiveNodeDelay(n, liveMemberDelayByTag) : null;
+      }
       if (ms != null && ms > 0 && (best === null || ms < best)) {
         best = ms;
       }
@@ -621,8 +722,8 @@ export function filterAndSortNodesAndChains(
 
   const entryDelay = (e: NodesListEntry): number | null | undefined => {
     if (e.kind === "group") return groupDelayForSort(e.group);
-    if (e.kind === "chain") return e.chain.realDelayMs;
-    return e.node.realDelayMs;
+    if (e.kind === "chain") return resolveEffectiveChainDelay(e.chain, liveMemberDelayByTag);
+    return resolveEffectiveNodeDelay(e.node, liveMemberDelayByTag);
   };
   const entryName = (e: NodesListEntry): string => {
     if (e.kind === "group") return e.group.name;

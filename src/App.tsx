@@ -2,6 +2,7 @@ import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } fro
 import { api, isWebAuthError } from "./api/client";
 import { BootstrapScreen } from "./components/BootstrapScreen";
 import { ExitIpModal, type ExitIpModalRequest } from "./components/ExitIpModal";
+import { parseFlagText } from "./components/RegionFlag";
 import { Sidebar } from "./components/Sidebar";
 import { SpeedTestModal } from "./components/SpeedTestModal";
 import { TitleBar } from "./components/TitleBar";
@@ -100,11 +101,15 @@ import type {
 } from "./types";
 import { publishLiveTraffic } from "./utils/liveTrafficStore";
 import {
+  buildLiveMemberDelayMap,
   buildTakeoverSummary,
   computeMainExitReferences,
   resolveActiveRecoveryFault,
+  resolveEffectiveChainDelay,
+  resolveEffectiveNodeDelay,
   type NodesListEntry,
 } from "./utils/nodes";
+import { resolveGroupActiveMemberDisplay } from "./utils/outboundGroups";
 
 const AUTO_CHECK_INTERVAL_MS = 12 * 60 * 60 * 1000;
 
@@ -952,21 +957,15 @@ export default function App() {
     return groupStates.find((s) => s.groupId === mainGroup.id) ?? null;
   }, [groupStates, mainGroup]);
 
-  const mainGroupActiveLabel = useMemo(() => {
-    if (!mainGroup || !mainGroupState) return null;
-    const rawTag =
-      mainGroupState.activeMember &&
-      mainGroupState.activeMember.startsWith("auto-") &&
-      mainGroupState.autoWinner
-        ? mainGroupState.autoWinner
-        : mainGroupState.activeMember;
-    if (!rawTag) return null;
-    const matchedNode = nodes.find((n) => n.id === rawTag);
-    if (matchedNode) return matchedNode.remark;
-    const matchedChain = chains.find((c) => `chain-${c.id}` === rawTag || c.id === rawTag);
-    if (matchedChain) return matchedChain.name;
-    return rawTag;
-  }, [chains, mainGroup, mainGroupState, nodes]);
+  const mainGroupActiveInfo = useMemo(
+    () => (mainGroup ? resolveGroupActiveMemberDisplay(mainGroupState, nodes, chains) : null),
+    [chains, mainGroup, mainGroupState, nodes],
+  );
+
+  const liveMemberDelayByTag = useMemo(
+    () => buildLiveMemberDelayMap(groupStates, coreInfo.running),
+    [coreInfo.running, groupStates],
+  );
 
   const mainChain = useMemo(() => {
     if (mainGroup) return null;
@@ -979,6 +978,13 @@ export default function App() {
     if (mainGroup || mainChain) return null;
     return nodes.find((n) => n.id === settings.mainNodeId) ?? nodes[0] ?? null;
   }, [mainChain, mainGroup, nodes, settings.mainNodeId]);
+
+  const mainExitDelayMs = useMemo(() => {
+    if (mainGroup) return mainGroupState?.delayMs ?? null;
+    if (mainChain) return resolveEffectiveChainDelay(mainChain, liveMemberDelayByTag);
+    if (mainNode) return resolveEffectiveNodeDelay(mainNode, liveMemberDelayByTag);
+    return null;
+  }, [liveMemberDelayByTag, mainChain, mainGroup, mainGroupState, mainNode]);
 
   const [mainAssignOpen, setMainAssignOpen] = useState(false);
 
@@ -1993,20 +1999,29 @@ export default function App() {
 
   const resolveSpeedTargetPreview = useCallback(
     (targetId: string): { label: string; region: string | null; protocol: string | null } => {
+      const resolveChainPreview = (chain: ProxyChain) => {
+        const lastHopId = chain.hops[chain.hops.length - 1];
+        const lastHop = lastHopId ? nodes.find((n) => n.id === lastHopId) : undefined;
+        const fallbackRegion = lastHop && lastHop.region !== "OTHER" ? lastHop.region : null;
+        const parsed = parseFlagText(chain.name, fallbackRegion);
+        return { label: parsed.cleanText, region: parsed.isoCode, protocol: "CHAIN" };
+      };
       if (targetId === "direct") {
         return { label: dict.speedTest.directTargetTitle, region: null, protocol: "DIRECT" };
       }
       if (targetId === "active") {
         if (mainGroup) {
-          return { label: mainGroup.name, region: mainGroup.region ?? null, protocol: "GROUP" };
+          const parsed = parseFlagText(mainGroup.name, mainGroup.region);
+          return { label: parsed.cleanText, region: parsed.isoCode, protocol: "GROUP" };
         }
         if (mainChain) {
-          return { label: mainChain.name, region: null, protocol: "CHAIN" };
+          return resolveChainPreview(mainChain);
         }
         if (mainNode) {
+          const parsed = parseFlagText(mainNode.remark, mainNode.region);
           return {
-            label: mainNode.remark,
-            region: mainNode.region ?? null,
+            label: parsed.cleanText,
+            region: parsed.isoCode,
             protocol: mainNode.protocol.toUpperCase(),
           };
         }
@@ -2015,17 +2030,25 @@ export default function App() {
       if (targetId.startsWith("chain:")) {
         const cid = targetId.slice(6);
         const chain = chains.find((c) => c.id === cid);
-        return { label: chain?.name ?? cid, region: null, protocol: "CHAIN" };
+        return chain
+          ? resolveChainPreview(chain)
+          : { label: cid, region: null, protocol: "CHAIN" };
       }
       if (targetId.startsWith("group:")) {
         const gid = targetId.slice(6);
         const grp = groups.find((g) => g.id === gid);
-        return { label: grp?.name ?? gid, region: grp?.region ?? null, protocol: "GROUP" };
+        const parsed = grp ? parseFlagText(grp.name, grp.region) : null;
+        return {
+          label: parsed?.cleanText ?? gid,
+          region: parsed?.isoCode ?? null,
+          protocol: "GROUP",
+        };
       }
       const node = nodes.find((n) => n.id === targetId);
+      const parsed = node ? parseFlagText(node.remark, node.region) : null;
       return {
-        label: node?.remark ?? targetId,
-        region: node?.region ?? null,
+        label: parsed?.cleanText ?? targetId,
+        region: parsed?.isoCode ?? null,
         protocol: node ? node.protocol.toUpperCase() : null,
       };
     },
@@ -2965,7 +2988,9 @@ export default function App() {
           mainChain={mainChain}
           mainGroup={mainGroup}
           mainGroupState={mainGroupState}
-          mainGroupActiveLabel={mainGroupActiveLabel}
+          mainGroupActiveLabel={mainGroupActiveInfo?.label ?? null}
+          mainGroupActiveRegion={mainGroupActiveInfo?.region ?? null}
+          mainExitDelayMs={mainExitDelayMs}
           mainExitRefs={mainExitRefs}
           onManageMainRefs={
             mainExitAssignTarget ? () => setMainAssignOpen(true) : undefined

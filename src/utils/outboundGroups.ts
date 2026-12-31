@@ -8,7 +8,7 @@ import type {
   SpeedTestInfo,
 } from "../types";
 import { parseFlagText } from "../components/RegionFlag";
-import { PROTO_BADGES } from "./nodes";
+import { chainIdToOutboundTag, PROTO_BADGES } from "./nodes";
 
 export function cleanGroupMemberId(raw: string): string {
   const t = raw.trim();
@@ -112,13 +112,15 @@ export function describeGroupMember(
     const cid = clean.slice("chain:".length);
     const c = chainById.get(cid);
     const lastHop = c?.hops.length ? nodeById.get(c.hops[c.hops.length - 1]) : undefined;
+    const fallbackRegion = lastHop && lastHop.region !== "OTHER" ? lastHop.region : null;
+    const parsed = c ? parseFlagText(c.name, fallbackRegion) : null;
     return {
       raw,
       clean,
       outboundTag,
-      label: c?.name ?? clean,
+      label: parsed ? parsed.cleanText : clean,
       proto: c ? `${c.hops.length}H` : "CHAIN",
-      region: lastHop && lastHop.region !== "OTHER" ? lastHop.region : null,
+      region: parsed?.isoCode ?? fallbackRegion,
       delay: c?.realDelayMs ?? null,
       endpoint: null,
       exitIp: c?.exitIp ?? null,
@@ -281,4 +283,50 @@ export function resolveOutboundGroupSummary(
     isLiveActive: Boolean(coreRunning && liveMatched),
     members,
   };
+}
+
+export interface GroupActiveMemberDisplay {
+  label: string;
+  region: string | null;
+}
+
+export function resolveGroupActiveMemberDisplay(
+  live: LiveGroupStatus | null | undefined,
+  nodes: NodeIR[],
+  chains: ProxyChain[],
+): GroupActiveMemberDisplay | null {
+  if (!live) return null;
+  const rawTag =
+    live.activeMember && live.activeMember.startsWith("auto-") && live.autoWinner
+      ? live.autoWinner
+      : live.activeMember;
+  if (!rawTag) return null;
+
+  const cleanTag = cleanGroupMemberId(rawTag);
+  const matchedNode = nodes.find((n) => n.id === rawTag || n.id === cleanTag);
+  if (matchedNode) {
+    return {
+      label: matchedNode.remark,
+      region: matchedNode.region !== "OTHER" ? matchedNode.region : null,
+    };
+  }
+
+  const matchedChain = chains.find(
+    (c) =>
+      chainIdToOutboundTag(c.id) === rawTag ||
+      `chain:${c.id}` === rawTag ||
+      `chain-${c.id}` === rawTag ||
+      c.id === rawTag ||
+      c.id === cleanTag,
+  );
+  if (matchedChain) {
+    const lastHopId = matchedChain.hops[matchedChain.hops.length - 1];
+    const lastHop = lastHopId ? nodes.find((n) => n.id === lastHopId) : undefined;
+    return {
+      label: matchedChain.name,
+      region: lastHop && lastHop.region !== "OTHER" ? lastHop.region : null,
+    };
+  }
+
+  return { label: rawTag, region: null };
 }

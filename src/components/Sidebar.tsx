@@ -32,7 +32,7 @@ import {
   PROTO_BADGES,
   type MainExitRefItem,
 } from "../utils/nodes";
-import { NodeLabel } from "./RegionFlag";
+import { NodeLabel, parseFlagText } from "./RegionFlag";
 import { SignalBars } from "./SignalBars";
 
 interface SidebarProps {
@@ -54,6 +54,8 @@ interface SidebarProps {
   mainGroup?: OutboundGroup | null;
   mainGroupState?: LiveGroupStatus | null;
   mainGroupActiveLabel?: string | null;
+  mainGroupActiveRegion?: string | null;
+  mainExitDelayMs?: number | null;
   mainExitRefs?: MainExitRefItem[];
   onManageMainRefs?: () => void;
   mainNodeTesting: boolean;
@@ -111,6 +113,8 @@ export function Sidebar({
   mainGroup = null,
   mainGroupState = null,
   mainGroupActiveLabel = null,
+  mainGroupActiveRegion = null,
+  mainExitDelayMs,
   mainExitRefs = [],
   onManageMainRefs,
   mainNodeTesting,
@@ -278,13 +282,19 @@ export function Sidebar({
       : mainNode
         ? mainNode.remark
         : "";
-  const delay = mainGroup
-    ? mainGroupState?.delayMs ?? null
-    : mainChain
-      ? mainChain.realDelayMs ?? null
-      : mainNode
-        ? mainNode.realDelayMs ?? null
-        : null;
+  const cleanActiveExitName = activeExitName
+    ? parseFlagText(activeExitName).cleanText
+    : "";
+  const delay =
+    mainExitDelayMs !== undefined
+      ? mainExitDelayMs
+      : mainGroup
+        ? mainGroupState?.delayMs ?? null
+        : mainChain
+          ? mainChain.realDelayMs ?? null
+          : mainNode
+            ? mainNode.realDelayMs ?? null
+            : null;
   const beaconColorVar = mainNodeTesting
     ? "var(--accent-focus)"
     : delay != null
@@ -391,8 +401,8 @@ export function Sidebar({
               onClick={onRetestMainNode}
               title={
                 delay != null
-                  ? `${activeExitName} (${formatLatency(delay)}) - ${retestTitle}`
-                  : `${activeExitName} - ${retestTitle}`
+                  ? `${cleanActiveExitName} (${formatLatency(delay)}) - ${retestTitle}`
+                  : `${cleanActiveExitName} - ${retestTitle}`
               }
               aria-label={retestTitle}
               className="flex h-7 w-7 items-center justify-center rounded-full transition-colors hover:bg-[var(--bg-hover)] cursor-pointer disabled:cursor-wait"
@@ -514,7 +524,7 @@ export function Sidebar({
 
           <div
             className="flex min-w-0 text-[12.5px] font-semibold text-[var(--text-primary)]"
-            title={hasActiveExit ? activeExitName : dict.nav.noNodeSelected}
+            title={hasActiveExit ? cleanActiveExitName : dict.nav.noNodeSelected}
           >
             {mainGroup ? (
               <span className="flex min-w-0 items-center gap-1.5">
@@ -522,7 +532,7 @@ export function Sidebar({
                   className="h-3.5 w-3.5 shrink-0 text-[var(--accent-focus)]"
                   strokeWidth={1.6}
                 />
-                <span className="truncate">{mainGroup.name}</span>
+                <NodeLabel remark={mainGroup.name} size="sm" className="min-w-0 flex-1" />
               </span>
             ) : mainChain ? (
               <span className="flex min-w-0 items-center gap-1.5">
@@ -530,7 +540,7 @@ export function Sidebar({
                   className="h-3.5 w-3.5 shrink-0 text-[var(--accent-focus)]"
                   strokeWidth={1.6}
                 />
-                <span className="truncate">{mainChain.name}</span>
+                <NodeLabel remark={mainChain.name} size="sm" className="min-w-0 flex-1" />
               </span>
             ) : mainNode ? (
               <NodeLabel
@@ -548,10 +558,15 @@ export function Sidebar({
 
           {mainGroup && mainGroupActiveLabel && (
             <div
-              className="truncate text-[11px] text-[var(--text-secondary)]"
-              title={mainGroupActiveLabel}
+              className="flex min-w-0 text-[11px] text-[var(--text-secondary)]"
+              title={parseFlagText(mainGroupActiveLabel, mainGroupActiveRegion).cleanText}
             >
-              {mainGroupActiveLabel}
+              <NodeLabel
+                remark={mainGroupActiveLabel}
+                region={mainGroupActiveRegion}
+                size="xs"
+                className="w-full"
+              />
             </div>
           )}
 
@@ -685,9 +700,9 @@ export function Sidebar({
               </div>
               <div
                 className="mt-0.5 truncate text-[11px] text-[var(--text-secondary)]"
-                title={activeExitName}
+                title={cleanActiveExitName}
               >
-                {activeExitName}
+                {cleanActiveExitName}
               </div>
             </div>
             <button

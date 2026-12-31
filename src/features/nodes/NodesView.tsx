@@ -80,6 +80,7 @@ import {
 import {
   CHAINS_GROUP_ID,
   GROUPS_GROUP_ID,
+  buildLiveMemberDelayMap,
   chainRequiresXraySidecar,
   computeMainExitReferences,
   delayColorVar,
@@ -89,7 +90,9 @@ import {
   nodeRequiresXraySidecar,
   nodeXrayMicroTags,
   PROTO_BADGES,
+  resolveEffectiveChainDelay,
   resolveEffectiveMainTargetId,
+  resolveEffectiveNodeDelay,
   resolveTargetExit,
   SAMPLE_SHARE_URIS,
   summarizeChainHops,
@@ -676,6 +679,10 @@ export function NodesView({
     () => new Map(groupStates.map((s) => [s.groupId, s])),
     [groupStates],
   );
+  const liveMemberDelayByTag = useMemo(
+    () => buildLiveMemberDelayMap(groupStates, coreRunning),
+    [coreRunning, groupStates],
+  );
   const groupKindShortLabels = useMemo<Record<OutboundGroupKind, string>>(
     () => ({
       fallback: dict.nodes.groupKindShortFallback,
@@ -976,6 +983,7 @@ export function NodesView({
         sortDirection,
         outboundGroups,
         groupStateById,
+        coreRunning,
       ),
     [
       nodes,
@@ -986,6 +994,7 @@ export function NodesView({
       sortDirection,
       outboundGroups,
       groupStateById,
+      coreRunning,
     ],
   );
 
@@ -997,6 +1006,7 @@ export function NodesView({
         otherLabel: dict.nodes.groupOther,
         chainsLabel: dict.nodes.groupChains,
         groupsLabel: dict.nodes.groupPolicyGroups,
+        liveMemberDelayByTag,
       }),
     [
       visibleEntries,
@@ -1006,6 +1016,7 @@ export function NodesView({
       dict.nodes.groupOther,
       dict.nodes.groupChains,
       dict.nodes.groupPolicyGroups,
+      liveMemberDelayByTag,
     ],
   );
 
@@ -1244,13 +1255,13 @@ export function NodesView({
       }
     }
     for (const c of chains) {
-      const refLabel = `${dict.nodes.chainRefPrefix}: ${c.name}`;
+      const refLabel = `${dict.nodes.chainRefPrefix}: ${parseFlagText(c.name).cleanText}`;
       for (const hopId of c.hops) {
         pushTag(hopId, refLabel);
       }
     }
     for (const g of outboundGroups) {
-      const refLabel = `${dict.nodes.groupRefPrefix}: ${g.name}`;
+      const refLabel = `${dict.nodes.groupRefPrefix}: ${parseFlagText(g.name, g.region).cleanText}`;
       for (const rawMember of g.members) {
         const clean = cleanGroupMemberId(rawMember);
         pushTag(clean, refLabel);
@@ -1579,20 +1590,29 @@ export function NodesView({
         coreRunning,
       );
       if (!summary.exitIp) return null;
+      const cleanGrpName = parseFlagText(grp.name, grp.region).cleanText;
       const label = summary.activeMember
-        ? `${grp.name} \u00b7 ${summary.activeMember.info.label}`
-        : grp.name;
+        ? `${cleanGrpName} \u00b7 ${summary.activeMember.info.label}`
+        : cleanGrpName;
       return { targetId: exitPopover.targetId, name: label, exitIp: summary.exitIp };
     }
     if (exitPopover.targetId.startsWith("chain:")) {
       const chainId = exitPopover.targetId.slice("chain:".length);
       const chain = chains.find((c) => c.id === chainId);
       if (!chain?.exitIp) return null;
-      return { targetId: exitPopover.targetId, name: chain.name, exitIp: chain.exitIp };
+      return {
+        targetId: exitPopover.targetId,
+        name: parseFlagText(chain.name).cleanText,
+        exitIp: chain.exitIp,
+      };
     }
     const node = nodeById.get(exitPopover.targetId);
     if (!node?.exitIp) return null;
-    return { targetId: node.id, name: node.remark, exitIp: node.exitIp };
+    return {
+      targetId: node.id,
+      name: parseFlagText(node.remark, node.region).cleanText,
+      exitIp: node.exitIp,
+    };
   }, [chains, chainById, coreRunning, exitPopover, groupStateById, nodeById, outboundGroups]);
 
   const openSubEditCard = (subId: string) => {
@@ -3202,19 +3222,33 @@ export function NodesView({
                             />
                           )}
                           {grp.region && grp.region !== "OTHER" ? (
-                            <RegionFlag code={grp.region} size="xs" />
+                            <>
+                              <RegionFlag code={grp.region} size="xs" />
+                              <span
+                                className="min-w-0 flex-1 truncate font-medium text-[var(--text-primary)]"
+                                title={parseFlagText(grp.name, grp.region).cleanText}
+                              >
+                                {parseFlagText(grp.name, grp.region).cleanText}
+                              </span>
+                            </>
                           ) : (
-                            <Layers
-                              className="h-3.5 w-3.5 shrink-0 text-[var(--accent-focus)]"
-                              strokeWidth={1.6}
-                            />
+                            <>
+                              <Layers
+                                className="h-3.5 w-3.5 shrink-0 text-[var(--accent-focus)]"
+                                strokeWidth={1.6}
+                              />
+                              <div
+                                className="min-w-0 flex-1"
+                                title={parseFlagText(grp.name).cleanText}
+                              >
+                                <NodeLabel
+                                  remark={grp.name}
+                                  size="xs"
+                                  className="font-medium text-[var(--text-primary)]"
+                                />
+                              </div>
+                            </>
                           )}
-                          <span
-                            className="min-w-0 flex-1 truncate font-medium text-[var(--text-primary)]"
-                            title={grp.name}
-                          >
-                            {grp.name}
-                          </span>
                           {summary.failedOver && (
                             <span
                               title={dict.routing.groupStatusFailedOver}
@@ -3558,7 +3592,7 @@ export function NodesView({
                     contextMenu?.entry.kind === "chain" &&
                     contextMenu.entry.chain.id === chain.id;
                   const tags = ruleUsageMap.get(targetId) ?? [];
-                  const displayMs = chain.realDelayMs ?? null;
+                  const displayMs = resolveEffectiveChainDelay(chain, liveMemberDelayByTag);
                   const isTestingThisChain = testingChainId === chain.id;
                   const summary = summarizeChainHops(chain, nodeById);
                   const hopBadge = `${chain.hops.length}H`;
@@ -3636,12 +3670,16 @@ export function NodesView({
                             className="h-3.5 w-3.5 shrink-0 text-[var(--accent-focus)]"
                             strokeWidth={1.6}
                           />
-                          <span
-                            className="min-w-0 flex-1 truncate font-medium text-[var(--text-primary)]"
-                            title={chain.name}
+                          <div
+                            className="min-w-0 flex-1"
+                            title={parseFlagText(chain.name).cleanText}
                           >
-                            {chain.name}
-                          </span>
+                            <NodeLabel
+                              remark={chain.name}
+                              size="md"
+                              className="font-medium text-[var(--text-primary)]"
+                            />
+                          </div>
                           {summary.missingCount > 0 && (
                             <span
                               title={dict.chains.warnMissingHop}
@@ -3966,7 +4004,7 @@ export function NodesView({
                 const isContextTarget =
                   contextMenu?.entry.kind === "node" && contextMenu.entry.node.id === n.id;
                 const tags = ruleUsageMap.get(n.id) ?? [];
-                const displayMs = n.realDelayMs ?? null;
+                const displayMs = resolveEffectiveNodeDelay(n, liveMemberDelayByTag);
                 const addrText = `${n.server}:${n.port}`;
                 const nodeNeedsXray = nodeRequiresXraySidecar(n);
                 const xrayMicroTags = nodeXrayMicroTags(n);
@@ -4561,12 +4599,16 @@ export function NodesView({
               return (
                 <>
                   <div className="mb-1 flex items-center justify-between gap-2 border-b border-[var(--border-hairline)] px-2 pb-1.5">
-                    <span
-                      className="truncate font-medium text-[var(--text-primary)]"
-                      title={chain.name}
+                    <div
+                      className="min-w-0 flex-1"
+                      title={parseFlagText(chain.name).cleanText}
                     >
-                      {chain.name}
-                    </span>
+                      <NodeLabel
+                        remark={chain.name}
+                        size="sm"
+                        className="font-medium text-[var(--text-primary)]"
+                      />
+                    </div>
                     <span className="shrink-0 rounded-[5px] border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-1.5 py-0.5 font-mono text-[10.5px] text-[var(--text-secondary)] num-tabular">
                       {chain.hops.length}H
                     </span>
@@ -5680,10 +5722,13 @@ export function NodesView({
                           }}
                         />
                         {m.info.isChain ? (
-                          <Waypoints
-                            className="h-3 w-3 shrink-0 text-[var(--accent-focus)]"
-                            strokeWidth={1.6}
-                          />
+                          <>
+                            <Waypoints
+                              className="h-3 w-3 shrink-0 text-[var(--accent-focus)]"
+                              strokeWidth={1.6}
+                            />
+                            {m.info.region && <RegionFlag code={m.info.region} size="xs" />}
+                          </>
                         ) : m.info.region ? (
                           <RegionFlag code={m.info.region} size="xs" />
                         ) : null}

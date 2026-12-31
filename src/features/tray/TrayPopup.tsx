@@ -15,7 +15,7 @@ import {
 } from "lucide-react";
 import { api } from "../../api/client";
 import { BrandLogo } from "../../components/BrandLogo";
-import { NodeLabel } from "../../components/RegionFlag";
+import { NodeLabel, parseFlagText } from "../../components/RegionFlag";
 import { SegmentedControl } from "../../components/SegmentedControl";
 import { SignalBars } from "../../components/SignalBars";
 import {
@@ -448,7 +448,11 @@ export function TrayPopup() {
           <div className="flex items-center justify-between gap-2">
             <div
               className="min-w-0 flex-1 text-[12.5px] font-medium text-[var(--text-primary)]"
-              title={mainTarget ? mainTarget.label : dict.tray.noNode}
+              title={
+                mainTarget
+                  ? parseFlagText(mainTarget.label, mainTarget.region).cleanText
+                  : dict.tray.noNode
+              }
             >
               {mainTarget?.kind === "chain" ? (
                 <span className="flex min-w-0 items-center gap-1.5">
@@ -456,7 +460,12 @@ export function TrayPopup() {
                     className="h-3.5 w-3.5 shrink-0 text-[var(--accent-focus)]"
                     strokeWidth={1.6}
                   />
-                  <span className="truncate">{mainTarget.label}</span>
+                  <NodeLabel
+                    remark={mainTarget.label}
+                    region={mainTarget.region}
+                    size="sm"
+                    className="min-w-0 flex-1"
+                  />
                 </span>
               ) : mainTarget?.kind === "group" ? (
                 <span className="flex min-w-0 items-center gap-1.5">
@@ -464,7 +473,12 @@ export function TrayPopup() {
                     className="h-3.5 w-3.5 shrink-0 text-[var(--accent-focus)]"
                     strokeWidth={1.6}
                   />
-                  <span className="truncate">{mainTarget.label}</span>
+                  <NodeLabel
+                    remark={mainTarget.label}
+                    region={mainTarget.region}
+                    size="sm"
+                    className="min-w-0 flex-1"
+                  />
                 </span>
               ) : mainTarget ? (
                 <NodeLabel remark={mainTarget.label} region={mainTarget.region} size="sm" />

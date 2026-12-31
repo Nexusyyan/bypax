@@ -173,12 +173,22 @@ export function DnsView({
     if (chains.length > 0) {
       groups.push({
         label: dict.routing.optChainsGroup,
-        options: chains.map((c) => ({
-          value: `chain:${c.id}`,
-          label: c.name,
-          meta: `${c.hops.length}H`,
-          icon: <Waypoints className="h-3 w-3 shrink-0 text-[var(--accent-focus)]" strokeWidth={1.6} />,
-        })),
+        options: chains.map((c) => {
+          const parsed = parseFlagText(c.name);
+          return {
+            value: `chain:${c.id}`,
+            label: parsed.cleanText,
+            meta: `${c.hops.length}H`,
+            icon: parsed.isoCode ? (
+              <span className="inline-flex shrink-0 items-center gap-1">
+                <Waypoints className="h-3 w-3 shrink-0 text-[var(--accent-focus)]" strokeWidth={1.6} />
+                <RegionFlag code={parsed.isoCode} size="xs" />
+              </span>
+            ) : (
+              <Waypoints className="h-3 w-3 shrink-0 text-[var(--accent-focus)]" strokeWidth={1.6} />
+            ),
+          };
+        }),
       });
     }
     if (nodes.length > 0) {

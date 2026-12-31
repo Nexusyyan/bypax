@@ -1,5 +1,11 @@
 import type { NodeIR, NodeSubGroupMode } from "../types";
-import { latencySortKey, PROTO_BADGES, type NodesListEntry } from "./nodes";
+import {
+  latencySortKey,
+  PROTO_BADGES,
+  resolveEffectiveChainDelay,
+  resolveEffectiveNodeDelay,
+  type NodesListEntry,
+} from "./nodes";
 
 export interface NodeSubGroupSection {
   key: string;
@@ -423,6 +429,7 @@ export function groupEntriesByDimension(
     otherLabel: string;
     chainsLabel: string;
     groupsLabel?: string;
+    liveMemberDelayByTag?: ReadonlyMap<string, number>;
   },
 ): GroupingResult {
   if (mode === "none" || entries.length === 0) {
@@ -469,7 +476,7 @@ export function groupEntriesByDimension(
       const sec = ensureSection("chains", options.chainsLabel);
       sec.entries.push(entry);
       sec.chainIds.push(entry.chain.id);
-      const ms = entry.chain.realDelayMs;
+      const ms = resolveEffectiveChainDelay(entry.chain, options.liveMemberDelayByTag);
       if (ms != null && ms > 0 && (sec.bestDelayMs == null || ms < sec.bestDelayMs)) {
         sec.bestDelayMs = ms;
       }
@@ -517,7 +524,7 @@ export function groupEntriesByDimension(
     const sec = ensureSection(key, label, meta, regionCode);
     sec.entries.push(entry);
     sec.nodeIds.push(node.id);
-    const ms = node.realDelayMs;
+    const ms = resolveEffectiveNodeDelay(node, options.liveMemberDelayByTag);
     if (ms != null && ms > 0 && (sec.bestDelayMs == null || ms < sec.bestDelayMs)) {
       sec.bestDelayMs = ms;
     }

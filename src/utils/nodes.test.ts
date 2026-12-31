@@ -3,9 +3,11 @@ import en from "../locales/en.json";
 import zhCN from "../locales/zh-CN.json";
 import type { NodeIR, OutboundGroup, ProxyChain, SimpleRoutingRule } from "../types";
 import {
+  buildLiveMemberDelayMap,
   buildTakeoverSummary,
   CHAINS_GROUP_ID,
   GROUPS_GROUP_ID,
+  chainIdToOutboundTag,
   chainRequiresXraySidecar,
   computeAvailableRegions,
   computeMainExitReferences,
@@ -27,6 +29,8 @@ import {
   PROTO_BADGES,
   pushRingBuffer,
   resolveActiveRecoveryFault,
+  resolveEffectiveChainDelay,
+  resolveEffectiveNodeDelay,
   resolveTargetExit,
   summarizeChainHops,
   validateChainHops,
@@ -43,7 +47,11 @@ import {
   renameInGroupOrder,
   reorderGroupList,
 } from "./nodeGrouping";
-import { resolveOutboundGroupSummary } from "./outboundGroups";
+import {
+  describeGroupMember,
+  resolveGroupActiveMemberDisplay,
+  resolveOutboundGroupSummary,
+} from "./outboundGroups";
 import {
   findLinkedPresetRule,
   sortPresets,
@@ -1453,5 +1461,187 @@ describe("Bypax frontend utilities, brand hygiene & i18n parity", () => {
       "port:Port: :10809",
       "dns:Remote DNS",
     ]);
+  });
+
+  it("strips Unicode flag emojis from chain group members and preserves ISO region code", () => {
+    const twFlag = "\u{1F1F9}\u{1F1FC}";
+    const krNode: NodeIR = {
+      id: "n-kr-hy2",
+      protocol: "hysteria2",
+      remark: "KR Relay",
+      server: "kr.example.com",
+      port: 443,
+      group: "Self",
+      region: "KR",
+      wgLocalAddress: [],
+      createdAt: "2026-01-01T00:00:00Z",
+    };
+    const twNode: NodeIR = {
+      id: "n-tw-01",
+      protocol: "vless",
+      remark: "TW Exit",
+      server: "tw.example.com",
+      port: 443,
+      group: "Self",
+      region: "TW",
+      wgLocalAddress: [],
+      createdAt: "2026-01-01T00:00:00Z",
+    };
+    const twChain: ProxyChain = {
+      id: "relay-tw-01",
+      name: `${twFlag} KR Relay -> TW Exit`,
+      hops: [krNode.id, twNode.id],
+      enabled: true,
+      realDelayMs: null,
+      createdAt: "2026-01-01T00:00:00Z",
+    };
+
+    const described = describeGroupMember(
+      "chain:relay-tw-01",
+      new Map([
+        [krNode.id, krNode],
+        [twNode.id, twNode],
+      ]),
+      new Map([[twChain.id, twChain]]),
+    );
+    expect(described.isChain).toBe(true);
+    expect(described.label).toBe("KR Relay -> TW Exit");
+    expect(described.region).toBe("TW");
+    expect(described.outboundTag).toBe("chain-relay-tw-01");
+
+    // Sidebar active member resolution must handle both `chain-<id>` outbound tags and `chain:<id>` raw refs.
+    for (const activeTag of ["chain-relay-tw-01", "chain:relay-tw-01", "relay-tw-01"]) {
+      const activeInfo = resolveGroupActiveMemberDisplay(
+        {
+          groupId: "daily-tw",
+          outboundTag: "grp-daily-tw",
+          activeMember: activeTag,
+          delayMs: 223,
+        },
+        [krNode, twNode],
+        [twChain],
+      );
+      expect(activeInfo).toEqual({
+        label: `${twFlag} KR Relay -> TW Exit`,
+        region: "TW",
+      });
+    }
+  });
+
+  it("falls back chain and node delays to live Watchdog member delays when persisted delay is missing", () => {
+    const chainA: ProxyChain = {
+      id: "relay-tw-01",
+      name: "\u{1F1F9}\u{1F1FC} KR -> TW",
+      hops: ["n-kr", "n-tw"],
+      enabled: true,
+      realDelayMs: null,
+      createdAt: "2026-01-01T00:00:00Z",
+    };
+    const chainB: ProxyChain = {
+      id: "relay-hk-01",
+      name: "\u{1F1ED}\u{1F1F0} KR -> HK",
+      hops: ["n-kr", "n-hk"],
+      enabled: true,
+      realDelayMs: -1,
+      createdAt: "2026-01-01T00:00:00Z",
+    };
+    const chainC: ProxyChain = {
+      id: "relay-us-01",
+      name: "\u{1F1FA}\u{1F1F8} KR -> US",
+      hops: ["n-kr", "n-us"],
+      enabled: true,
+      realDelayMs: null,
+      createdAt: "2026-01-01T00:00:00Z",
+    };
+    const chainDead: ProxyChain = {
+      id: "relay-au-01",
+      name: "\u{1F1E6}\u{1F1FA} KR -> AU",
+      hops: ["n-kr", "n-au"],
+      enabled: true,
+      realDelayMs: null,
+      createdAt: "2026-01-01T00:00:00Z",
+    };
+
+    const groupStates = [
+      {
+        groupId: "daily-tw",
+        outboundTag: "grp-daily-tw",
+        activeMember: "chain-relay-tw-01",
+        delayMs: 223,
+        failedOver: false,
+        unhealthyMembers: ["chain-relay-au-01"],
+        memberDelays: {
+          "chain-relay-tw-01": 223,
+          "chain-relay-hk-01": 195,
+          // Stale Clash delay on an unhealthy member must be ignored.
+          "chain-relay-au-01": 310,
+        },
+      },
+    ];
+
+    expect(chainIdToOutboundTag("relay-tw-01")).toBe("chain-relay-tw-01");
+
+    const liveWhenRunning = buildLiveMemberDelayMap(groupStates, true);
+    expect(resolveEffectiveChainDelay(chainA, liveWhenRunning)).toBe(223);
+    // Live positive Watchdog RTT overrides stale -1 stored delay.
+    expect(resolveEffectiveChainDelay(chainB, liveWhenRunning)).toBe(195);
+    // Untested chain not in any group stays null.
+    expect(resolveEffectiveChainDelay(chainC, liveWhenRunning)).toBeNull();
+    // Unhealthy Watchdog member reports -1 even if stale memberDelays existed.
+    expect(resolveEffectiveChainDelay(chainDead, liveWhenRunning)).toBe(-1);
+
+    // Explicit positive stored delay is preserved over older Watchdog value.
+    const chainFresh: ProxyChain = { ...chainA, realDelayMs: 180 };
+    expect(resolveEffectiveChainDelay(chainFresh, liveWhenRunning)).toBe(180);
+
+    // When core is stopped, live Watchdog map must be empty.
+    const liveWhenStopped = buildLiveMemberDelayMap(groupStates, false);
+    expect(resolveEffectiveChainDelay(chainA, liveWhenStopped)).toBeNull();
+    expect(resolveEffectiveChainDelay(chainB, liveWhenStopped)).toBe(-1);
+
+    // Delay sorting in Nodes list uses live Watchdog fallback delays.
+    const sorted = filterAndSortNodesAndChains(
+      [],
+      [chainC, chainDead, chainA, chainB],
+      CHAINS_GROUP_ID,
+      "",
+      "delay",
+      "asc",
+      [],
+      new Map(groupStates.map((s) => [s.groupId, s])),
+      true,
+    );
+    expect(sorted.map((e) => (e.kind === "chain" ? e.chain.id : ""))).toEqual([
+      "relay-hk-01", // 195ms
+      "relay-tw-01", // 223ms
+      "relay-us-01", // null (untested)
+      "relay-au-01", // -1 (failed)
+    ]);
+
+    // Node helper also falls back cleanly when stored delay is missing.
+    const untestedNode: NodeIR = {
+      id: "n-live-only",
+      protocol: "vless",
+      remark: "Live Node",
+      server: "live.example.com",
+      port: 443,
+      group: "Self",
+      region: "HK",
+      wgLocalAddress: [],
+      realDelayMs: null,
+      createdAt: "2026-01-01T00:00:00Z",
+    };
+    const nodeMap = buildLiveMemberDelayMap(
+      [
+        {
+          groupId: "g1",
+          outboundTag: "grp-g1",
+          activeMember: "n-live-only",
+          delayMs: 88,
+        },
+      ],
+      true,
+    );
+    expect(resolveEffectiveNodeDelay(untestedNode, nodeMap)).toBe(88);
   });
 });

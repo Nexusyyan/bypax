@@ -23,9 +23,12 @@ import type {
 } from "../../types";
 import { groupEntriesByDimension } from "../../utils/nodeGrouping";
 import {
+  buildLiveMemberDelayMap,
   delayColorVar,
   formatLatency,
   PROTO_BADGES,
+  resolveEffectiveChainDelay,
+  resolveEffectiveNodeDelay,
   type NodesListEntry,
 } from "../../utils/nodes";
 import {
@@ -122,6 +125,10 @@ export function OutboundGroupEditorModal({
   const stateMap = useMemo(
     () => new Map(groupStates.map((s) => [s.groupId, s])),
     [groupStates],
+  );
+  const liveMemberDelayByTag = useMemo(
+    () => buildLiveMemberDelayMap(groupStates, coreRunning),
+    [coreRunning, groupStates],
   );
   const machineBuckets = useMemo(
     () => buildMachineQuickFillBuckets(nodes, dict),
@@ -682,12 +689,15 @@ export function OutboundGroupEditorModal({
                         </span>
                         <div className="min-w-0 flex-1">
                           <div className="flex items-start gap-1.5">
-                            <span className="mt-0.5 shrink-0">
+                            <span className="mt-0.5 inline-flex shrink-0 items-center gap-1">
                               {info.isChain ? (
-                                <Waypoints
-                                  className="h-3.5 w-3.5 text-[var(--accent-focus)]"
-                                  strokeWidth={1.6}
-                                />
+                                <>
+                                  <Waypoints
+                                    className="h-3.5 w-3.5 text-[var(--accent-focus)]"
+                                    strokeWidth={1.6}
+                                  />
+                                  {info.region && <RegionFlag code={info.region} size="xs" />}
+                                </>
                               ) : info.region ? (
                                 <RegionFlag code={info.region} size="xs" />
                               ) : null}
@@ -815,6 +825,8 @@ export function OutboundGroupEditorModal({
                   const key = `chain:${c.id}`;
                   const rank = memberRankMap.get(key);
                   const checked = rank !== undefined;
+                  const parsed = parseFlagText(c.name);
+                  const chainDelay = resolveEffectiveChainDelay(c, liveMemberDelayByTag);
                   return (
                     <label
                       key={key}
@@ -833,8 +845,9 @@ export function OutboundGroupEditorModal({
                           className="h-3.5 w-3.5 shrink-0 text-[var(--accent-focus)]"
                           strokeWidth={1.6}
                         />
+                        {parsed.isoCode && <RegionFlag code={parsed.isoCode} size="xs" />}
                         <span className="min-w-0 break-words text-[12px] leading-snug text-[var(--text-primary)]">
-                          {c.name}
+                          {parsed.cleanText}
                         </span>
                         {rank !== undefined && (
                           <span className="shrink-0 rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1 font-mono text-[10px] font-medium text-[var(--accent-focus)] num-tabular">
@@ -844,8 +857,8 @@ export function OutboundGroupEditorModal({
                       </span>
                       <span className="flex shrink-0 items-center gap-1.5 font-mono text-[10.5px] num-tabular">
                         <span className="text-[var(--text-secondary)]">{c.hops.length}H</span>
-                        <span style={{ color: delayColorVar(c.realDelayMs) }}>
-                          {formatLatency(c.realDelayMs)}
+                        <span style={{ color: delayColorVar(chainDelay) }}>
+                          {formatLatency(chainDelay)}
                         </span>
                       </span>
                     </label>
@@ -855,6 +868,7 @@ export function OutboundGroupEditorModal({
                   const rank = memberRankMap.get(n.id);
                   const checked = rank !== undefined;
                   const parsed = parseFlagText(n.remark, n.region);
+                  const nodeDelay = resolveEffectiveNodeDelay(n, liveMemberDelayByTag);
                   return (
                     <label
                       key={n.id}
@@ -888,9 +902,9 @@ export function OutboundGroupEditorModal({
                         </span>
                         <span
                           className="min-w-[44px] text-right font-medium"
-                          style={{ color: delayColorVar(n.realDelayMs) }}
+                          style={{ color: delayColorVar(nodeDelay) }}
                         >
-                          {formatLatency(n.realDelayMs)}
+                          {formatLatency(nodeDelay)}
                         </span>
                       </span>
                     </label>

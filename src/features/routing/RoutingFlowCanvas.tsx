@@ -47,7 +47,7 @@ import {
   type BypaxFlowEdge,
   type FlowEdgeVariant,
 } from "../../components/flow/FlowEdge";
-import { NodeLabel, RegionFlag } from "../../components/RegionFlag";
+import { NodeLabel, RegionFlag, parseFlagText } from "../../components/RegionFlag";
 import { SignalBars } from "../../components/SignalBars";
 import type { Dict } from "../../i18n";
 import type {
@@ -381,9 +381,13 @@ function RoutingExitCard({ data }: NodeProps<Node<ExitNodeData, "routingExit">>)
           <div className="min-w-0">
             <div
               className="truncate text-[12.5px] font-semibold text-[var(--text-primary)]"
-              title={data.title}
+              title={parseFlagText(data.title, data.regionCode).cleanText}
             >
-              {data.title}
+              {data.kind === "chain" || data.kind === "group" ? (
+                <NodeLabel remark={data.title} size="xs" />
+              ) : (
+                parseFlagText(data.title, data.regionCode).cleanText
+              )}
             </div>
             {data.subtitle && (
               <div
@@ -1672,10 +1676,14 @@ function RoutingFlowInner({
                             />
                           )}
                           <span
-                            className="truncate font-medium text-[var(--text-primary)]"
-                            title={item.title}
+                            className="min-w-0 truncate font-medium text-[var(--text-primary)]"
+                            title={parseFlagText(item.title, item.regionCode).cleanText}
                           >
-                            {item.title}
+                            {item.kind === "chain" || item.kind === "group" ? (
+                              <NodeLabel remark={item.title} size="xs" />
+                            ) : (
+                              parseFlagText(item.title, item.regionCode).cleanText
+                            )}
                           </span>
                         </div>
                         <div className="mt-0.5 flex items-center gap-1.5 font-mono text-[10.5px] text-[var(--text-secondary)]">

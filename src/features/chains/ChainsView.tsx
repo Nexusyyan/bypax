@@ -1101,7 +1101,7 @@ function ChainsStudioInner({
                   }`}
                 >
                   <Waypoints className="h-3 w-3 shrink-0" strokeWidth={1.6} />
-                  <span className="max-w-[140px] truncate">{c.name}</span>
+                  <NodeLabel remark={c.name} size="xs" className="max-w-[140px]" />
                   <span className="font-mono text-[11px] opacity-80 num-tabular">
                     {c.hops.length}H
                   </span>

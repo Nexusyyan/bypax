@@ -23,7 +23,7 @@ import {
   X,
 } from "lucide-react";
 import { CustomSelect, type SelectGroup } from "../../components/CustomSelect";
-import { RegionFlag } from "../../components/RegionFlag";
+import { RegionFlag, parseFlagText } from "../../components/RegionFlag";
 import { SegmentedControl } from "../../components/SegmentedControl";
 import type { Dict } from "../../i18n";
 import type {
@@ -304,22 +304,29 @@ export function GatewayView({
     if (chains.length > 0) {
       out.push({
         label: dict.routing.optChainsGroup,
-        options: chains.map((c) => ({
-          value: `chain:${c.id}`,
-          label: c.name,
-          meta: `${c.hops.length}H`,
-        })),
+        options: chains.map((c) => {
+          const parsed = parseFlagText(c.name);
+          return {
+            value: `chain:${c.id}`,
+            label: parsed.cleanText,
+            meta: `${c.hops.length}H`,
+            icon: parsed.isoCode ? <RegionFlag code={parsed.isoCode} size="xs" /> : undefined,
+          };
+        }),
       });
     }
     if (nodes.length > 0) {
       out.push({
         label: dict.routing.optNodesGroup,
-        options: nodes.map((n) => ({
-          value: n.id,
-          label: n.remark,
-          meta: PROTO_BADGES[n.protocol],
-          icon: n.region && n.region !== "OTHER" ? <RegionFlag code={n.region} size="xs" /> : undefined,
-        })),
+        options: nodes.map((n) => {
+          const parsed = parseFlagText(n.remark, n.region);
+          return {
+            value: n.id,
+            label: parsed.cleanText,
+            meta: PROTO_BADGES[n.protocol],
+            icon: parsed.isoCode ? <RegionFlag code={parsed.isoCode} size="xs" /> : undefined,
+          };
+        }),
       });
     }
     return out;
@@ -341,11 +348,15 @@ export function GatewayView({
     if (chains.length > 0) {
       out.push({
         label: dict.routing.optChainsGroup,
-        options: chains.map((c) => ({
-          value: `chain:${c.id}`,
-          label: c.name,
-          meta: `${c.hops.length}H`,
-        })),
+        options: chains.map((c) => {
+          const parsed = parseFlagText(c.name);
+          return {
+            value: `chain:${c.id}`,
+            label: parsed.cleanText,
+            meta: `${c.hops.length}H`,
+            icon: parsed.isoCode ? <RegionFlag code={parsed.isoCode} size="xs" /> : undefined,
+          };
+        }),
       });
     }
     out.push({
@@ -355,12 +366,15 @@ export function GatewayView({
     if (nodes.length > 0) {
       out.push({
         label: dict.routing.optNodesGroup,
-        options: nodes.map((n) => ({
-          value: n.id,
-          label: n.remark,
-          meta: PROTO_BADGES[n.protocol],
-          icon: n.region && n.region !== "OTHER" ? <RegionFlag code={n.region} size="xs" /> : undefined,
-        })),
+        options: nodes.map((n) => {
+          const parsed = parseFlagText(n.remark, n.region);
+          return {
+            value: n.id,
+            label: parsed.cleanText,
+            meta: PROTO_BADGES[n.protocol],
+            icon: parsed.isoCode ? <RegionFlag code={parsed.isoCode} size="xs" /> : undefined,
+          };
+        }),
       });
     }
     return out;

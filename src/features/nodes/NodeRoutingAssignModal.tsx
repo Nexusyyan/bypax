@@ -11,7 +11,7 @@ import {
   X,
 } from "lucide-react";
 import { DraggableDialog } from "../../components/DraggableDialog";
-import { NodeLabel, RegionFlag } from "../../components/RegionFlag";
+import { NodeLabel, RegionFlag, parseFlagText } from "../../components/RegionFlag";
 import type { Dict } from "../../i18n";
 import type {
   AppProxyRule,
@@ -24,9 +24,12 @@ import type {
   SimpleRoutingRule,
 } from "../../types";
 import {
+  buildLiveMemberDelayMap,
   delayColorVar,
   formatLatency,
   PROTO_BADGES,
+  resolveEffectiveChainDelay,
+  resolveEffectiveNodeDelay,
   resolveTargetExit,
 } from "../../utils/nodes";
 import { resolveOutboundGroupSummary, shortGroupKindBadge } from "../../utils/outboundGroups";
@@ -308,6 +311,7 @@ export function NodeRoutingAssignModal({
 
   const hasSecondaryPane = appRules.length > 0 || extraPorts.length > 0;
   const targetDelayMs = (() => {
+    const liveMemberDelayByTag = buildLiveMemberDelayMap(groupStates, coreRunning);
     if (target.kind === "group") {
       const nodeById = new Map(nodes.map((n) => [n.id, n]));
       const chainById = new Map(chains.map((c) => [c.id, c]));
@@ -315,8 +319,10 @@ export function NodeRoutingAssignModal({
       return resolveOutboundGroupSummary(target.group, live, nodeById, chainById, coreRunning)
         .displayDelayMs;
     }
-    if (target.kind === "chain") return target.chain.realDelayMs ?? null;
-    return target.node.realDelayMs ?? null;
+    if (target.kind === "chain") {
+      return resolveEffectiveChainDelay(target.chain, liveMemberDelayByTag);
+    }
+    return resolveEffectiveNodeDelay(target.node, liveMemberDelayByTag);
   })();
 
   return (
@@ -367,16 +373,25 @@ export function NodeRoutingAssignModal({
             {target.kind === "group" ? (
               <>
                 {target.group.region && target.group.region !== "OTHER" ? (
-                  <RegionFlag code={target.group.region} size="xs" />
+                  <>
+                    <RegionFlag code={target.group.region} size="xs" />
+                    <span className="truncate text-[13px] font-semibold text-[var(--text-primary)]">
+                      {parseFlagText(target.group.name, target.group.region).cleanText}
+                    </span>
+                  </>
                 ) : (
-                  <Layers
-                    className="h-4 w-4 shrink-0 text-[var(--accent-focus)]"
-                    strokeWidth={1.6}
-                  />
+                  <>
+                    <Layers
+                      className="h-4 w-4 shrink-0 text-[var(--accent-focus)]"
+                      strokeWidth={1.6}
+                    />
+                    <NodeLabel
+                      remark={target.group.name}
+                      size="md"
+                      className="text-[13px] font-semibold text-[var(--text-primary)]"
+                    />
+                  </>
                 )}
-                <span className="truncate text-[13px] font-semibold text-[var(--text-primary)]">
-                  {target.group.name}
-                </span>
               </>
             ) : target.kind === "chain" ? (
               <>
@@ -384,9 +399,11 @@ export function NodeRoutingAssignModal({
                   className="h-4 w-4 shrink-0 text-[var(--accent-focus)]"
                   strokeWidth={1.6}
                 />
-                <span className="truncate text-[13px] font-semibold text-[var(--text-primary)]">
-                  {target.chain.name}
-                </span>
+                <NodeLabel
+                  remark={target.chain.name}
+                  size="md"
+                  className="text-[13px] font-semibold text-[var(--text-primary)]"
+                />
               </>
             ) : (
               <NodeLabel
